@@ -1,0 +1,7 @@
+build/
+*.o
+*.so
+*.xclbin
+*.xsa
+*.log
+.DS_Store
