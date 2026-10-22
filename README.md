@@ -13,7 +13,12 @@ This is not a fork of `strix.cpp`. It is a separate engine designed around the S
 
 ## Status
 
-**Active — architecture phase.**
+**P1 complete — `.sx` v1 format and pinned dual-view loader are implemented and tested.**
+
+- one `.sx` file, one mmap;
+- weights copied once into a pinned arena;
+- GPU gets `hipHostGetDevicePointer`, NPU imports the same arena as `xrt::bo(host_only, userptr)`;
+- GPU readback matches the file; CRC validation catches corruption.
 
 P0 established the constraints. It did not cancel the project.
 

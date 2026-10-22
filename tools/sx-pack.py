@@ -41,7 +41,7 @@ def main(out_path):
 
     table_off = HEADER_SIZE
     table_size = 2 * TENSOR_SIZE
-    weights_off = align(table_off + table_size)
+    weights_off = align(table_off + table_size, 4096)
     t0_off = weights_off
     t1_off = t0_off + len(t0)
     weights_end = t1_off + len(t1)

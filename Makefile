@@ -2,17 +2,24 @@ CXX ?= g++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Iinclude
 
 SX_SRC := src/sx/loader.cpp
+SX_VIEWS_SRC := src/sx/loader.cpp src/sx/views.cpp
 
-all: sx-info
+all: sx-info sx-views
 
 sx-info: $(SX_SRC) tools/sx-info.cpp include/sx/format.h
 	$(CXX) $(CXXFLAGS) -o $@ $(SX_SRC) tools/sx-info.cpp
+
+sx-views: $(SX_VIEWS_SRC) tools/sx-views.cpp include/sx/format.h include/sx/views.h
+	hipcc -std=c++17 -O2 -DSX_WITH_HIP -DSX_WITH_XRT -Iinclude \
+		-I/opt/xilinx/xrt/include \
+		-o $@ $(SX_VIEWS_SRC) tools/sx-views.cpp \
+		-L/opt/xilinx/xrt/lib -lxrt_coreutil -luuid
 
 test: sx-info
 	python3 tools/sx-pack.py /tmp/test.sx
 	./sx-info /tmp/test.sx
 
 clean:
-	rm -f sx-info
+	rm -f sx-info sx-views
 
 .PHONY: all test clean

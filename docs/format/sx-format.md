@@ -4,12 +4,12 @@
 
 ## Layout
 
-All integers are little-endian. Offsets are absolute from the start of the file. Sections are 64-byte aligned.
+All integers are little-endian. Offsets are absolute from the start of the file. The weights section starts on a **4096-byte boundary**; other sections are 64-byte aligned.
 
 ```text
 0                    header (256 bytes)
 256                  tensor table (tensor_count × 128 bytes)
-align(64)            weights
+align(4096)          weights
 align(64)            GPU artifact
 align(64)            NPU artifact
 align(64)            tokenizer
@@ -75,9 +75,12 @@ v1 fixes the common weight layout to **row-major, contiguous, INT8 symmetric per
 1. `mmap` the file read-only.
 2. Validate magic, version, header size, endianness, tensor count and all ranges.
 3. Verify CRC-32 for tensors that declare one.
-4. Pin the weight range once; hand the GPU a mapped device pointer and the NPU an XRT `host_only` userptr.
-5. Do **not** dequantize, repack, or convert.
-6. Each backend loads its own artifact and references tensor offsets.
+4. Copy the weights range **once** into a pinned shared arena (`hipHostMallocMapped` when the GPU is present; page-aligned host memory otherwise).
+5. Hand the GPU a mapped device pointer and the NPU an XRT `host_only` userptr for that same arena.
+6. Do **not** dequantize, repack, or convert.
+7. Each backend loads its own artifact and references tensor offsets.
+
+A direct `mmap` of the file cannot be imported by XRT: file-backed pages are rejected with `DRM_IOCTL_AMDXDNA_CREATE_BO ... Bad address`. The pinned arena is the DMA-able handoff point.
 
 ## Versioning
 

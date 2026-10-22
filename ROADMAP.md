@@ -23,9 +23,9 @@
 
 These numbers define where NPU is useful and where it is not. They do not cancel the engine.
 
-## P1 — `.sx` format and loader
+## P1 — `.sx` format and loader — COMPLETE
 
-**Goal:** one file, one mmap, no conversion.
+**Result:** v1 container, mmap loader, CRC validator, synthetic packer and dual-view test are in the repo. The same pinned arena is exposed to the GPU (`hipHostGetDevicePointer`) and imported by the NPU (`xrt::bo` with `host_only` userptr). GPU readback matches the file.
 
 Deliverables:
 
