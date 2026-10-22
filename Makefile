@@ -15,6 +15,10 @@ sx-views: $(SX_VIEWS_SRC) tools/sx-views.cpp include/sx/format.h include/sx/view
 		-o $@ $(SX_VIEWS_SRC) tools/sx-views.cpp \
 		-L/opt/xilinx/xrt/lib -lxrt_coreutil -luuid
 
+sx-layer0: $(SX_VIEWS_SRC) tools/sx-layer0.cpp include/sx/format.h include/sx/views.h
+	hipcc -std=c++17 -O2 -DSX_WITH_HIP -Iinclude \
+		-o $@ $(SX_VIEWS_SRC) tools/sx-layer0.cpp
+
 test: sx-info
 	python3 tools/sx-pack.py /tmp/test.sx
 	./sx-info /tmp/test.sx

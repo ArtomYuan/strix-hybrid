@@ -41,9 +41,13 @@ Gate:
 - GPU and NPU read the same tensor offsets;
 - checksum and shape validation pass.
 
-## P2 — one layer, both backends
+## P2 — one layer, both backends — IN PROGRESS
 
 **Goal:** Qwen3-1.7B layer 0 prefill on NPU, decode step on GPU, KV handoff.
+
+**P2a complete:** Qwen3-1.7B converted to `.sx` (311 tensors, 2.04 GB). GPU layer-0 RMSNorm + QKV runs from the pinned arena with `max_abs=2.15e-06` against a CPU reference. See `docs/bench/p2-qwen3-1.7b-layer0.md`.
+
+**P2b blocked:** NPU layer-0 cannot run yet. XRT 2.25.37 loads the IRON xclbin but the kernel returns status 8; XRT 2.21.75 userspace sees zero devices. IRON v1.4.4 has no matching wheel.
 
 Deliverables:
 

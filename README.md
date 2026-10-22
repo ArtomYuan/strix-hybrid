@@ -13,12 +13,12 @@ This is not a fork of `strix.cpp`. It is a separate engine designed around the S
 
 ## Status
 
-**P1 complete — `.sx` v1 format and pinned dual-view loader are implemented and tested.**
+**P1 complete. P2a complete; P2b blocked.**
 
-- one `.sx` file, one mmap;
-- weights copied once into a pinned arena;
-- GPU gets `hipHostGetDevicePointer`, NPU imports the same arena as `xrt::bo(host_only, userptr)`;
-- GPU readback matches the file; CRC validation catches corruption.
+- `.sx` v1 format and pinned dual-view loader are implemented and tested.
+- Qwen3-1.7B converted to `.sx`: 311 tensors, 2.04 GB.
+- GPU layer-0 RMSNorm + QKV runs from the `.sx` arena: `max_abs=2.1e-06`.
+- NPU layer-0 is blocked by XRT/IRON alignment: XRT 2.25 cannot run the IRON xclbin; XRT 2.21 sees no device.
 
 P0 established the constraints. It did not cancel the project.
 
