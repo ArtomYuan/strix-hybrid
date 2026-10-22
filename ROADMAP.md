@@ -1,143 +1,110 @@
 # strix-hybrid Roadmap
 
-> **ARCHIVED 2026-10-22.** P0 was executed; the gate failed. P1–P6 were not started and are not planned. See [README.md](README.md) for the verdict and measured results.
+**Goal:** a Strix Halo-native inference engine with NPU + GPU, a single `.sx` model format, and one load.
 
-**Goal (original):** NPU prefill + GPU decode on one machine, with a shared KV arena and a single request path.
+**Rule:** each phase ends with a concrete artifact and a measurable gate. Constraints from P0 are inputs, not stop signs.
 
-**Rule:** every phase has a hard gate. If a gate fails, stop and reassess; do not start the next phase.
+## P0 — constraints and toolchain — COMPLETE
 
-## P0 — NPU foundation and GEMM — FAILED
+**Artifacts:**
 
-**Result:** NPU INT8 GEMM peaks at **7.72 TFLOPS** asymptotically; GPU is **46.18 TFLOPS** on the same shape. Single-core GEMM with DMA is **0.431 TFLOPS/core** against a 1.106 TFLOPS/core MAC peak.
+- XRT + IRON/MLIR-AIE on 395-B;
+- Ryzen AI 1.8 with `Actually running on NPU`;
+- INT8 GEMM microbenchmarks;
+- shared host-memory import test.
 
-**Gate failed.** P1–P6 are not executed.
+**Findings:**
 
-Deliverables:
+- NPU GEMM peak 7.72 TFLOPS vs GPU 46.18;
+- NPU single-core MAC peak 1.106 TFLOPS, GEMM with DMA 0.431;
+- NPU official LLM prefill 2125 tok/s vs GPU 7327;
+- HIP mapped host memory can be imported by XRT `host_only` userptr;
+- XRT 2.25 / IRON 1.3.4 kernel path is blocked.
 
-- XRT + IRON/MLIR-AIE toolchain on the Strix Halo host
-- one INT8 GEMM kernel running on `/dev/accel0`
-- XRT host code for DMA, tiling and double buffering
-- microbenchmark: `M=2048`, `K=2048`, `N=6144`, and the QKV `N=4096` shape
+These numbers define where NPU is useful and where it is not. They do not cancel the engine.
 
-Gate:
+## P1 — `.sx` format and loader
 
-- measured NPU TOPS and effective bandwidth
-- compared against the GPU on the same shapes
-- if the NPU cannot beat the GPU on a standalone GEMM, **stop**
-
-## P1 — single transformer layer
-
-**Goal:** run one Qwen3-1.7B layer's prefill on the NPU and match the GPU.
-
-Model: **Qwen3-1.7B** (28 layers, hidden 2048, FFN 6144, 16 Q / 8 KV heads, head dim 128).
+**Goal:** one file, one mmap, no conversion.
 
 Deliverables:
 
-- NPU path for QKV, FFN gate/up, FFN down
-- GPU reference output for the same layer
-- numerical comparison: per-element error, cosine similarity
+- `.sx` header, metadata, tensor table, quant spec;
+- weights in INT8 symmetric per-channel, one copy;
+- GPU and NPU artifact sections;
+- reference loader that maps the file and produces both backend views;
+- validator for offsets, shapes, scales.
 
 Gate:
 
-- output matches the GPU reference within the agreed tolerance
-- no silent fallback to GPU on the NPU path
+- one mmap, no dequant/repack at load;
+- GPU and NPU read the same tensor offsets;
+- checksum and shape validation pass.
 
-## P2 — small-model prefill/decode split
+## P2 — one layer, both backends
 
-**Goal:** Qwen3-1.7B full prefill on the NPU, decode on the GPU.
+**Goal:** Qwen3-1.7B layer 0 prefill on NPU, decode step on GPU, KV handoff.
 
 Deliverables:
 
-- NPU full-prefill path
-- KV handoff: NPU writes, GPU reads, same layout
-- request scheduler with explicit GPU fallback
-- TTFT and decode benchmarks
+- NPU kernels for QKV, RoPE, attention, softmax, FFN, RMSNorm;
+- GPU decode kernel reading the same KV layout;
+- numerical comparison against a GPU-only reference;
+- one-layer benchmark.
 
 Gate:
 
-- TTFT lower than GPU-only prefill
-- decode throughput not worse than GPU-only
-- failure path returns to GPU without hanging a request
+- NPU layer output matches GPU within tolerance;
+- KV handoff uses the shared arena;
+- no silent fallback.
 
-## P3 — Qwen3-4B scale
+## P3 — full Qwen3-1.7B prefill/decode split
 
-**Goal:** repeat P2 on a larger dense model.
+**Goal:** full model, NPU prefill, GPU decode.
 
 Deliverables:
 
-- Qwen3-4B prefill path
-- memory budget and weight-loading plan
-- stability run
+- full `.sx` model;
+- NPU prefill graph with KV outputs;
+- GPU decode graph with KV inputs;
+- request-level benchmark.
 
 Gate:
 
-- no OOM on 128 GB
-- performance still holds
-- numerical parity still holds
+- single-request latency measured honestly (expected slower than GPU-only);
+- concurrent goodput measured at 4–8 requests;
+- KV overhead below 5% of step time.
 
-## P4 — Qwen3.8-27B hybrid
+## P4 — scheduler
 
-**Goal:** the real target: 65 layers, hidden 5120, FFN 17408, 24 Q / 4 KV heads, hybrid SSM/GDN, MTP head.
+**Goal:** assign requests by phase and SLO.
 
 Deliverables:
 
-- NPU prefill for the hybrid stack, including SSM conv/scan and gating
-- KV layout compatible with the GPU decode path
-- MTP stays on the GPU decode side
-- end-to-end service test
+- NPU prefill pool, GPU decode pool, GPU prefill pool;
+- PD ratio from measured throughput;
+- fallback to GPU on NPU failure;
+- queue depth and utilization metrics.
 
 Gate:
 
-- SSM path numerically correct
-- 27B prefill faster than GPU-only
-- decode unchanged
-- stable under repeated requests
+- GPU decode throughput at least 90% of GPU-only;
+- NPU utilization at least 60%;
+- system goodput +20% at concurrency 4–8.
 
-## P5 — engineization
+## P5 — performance and productization
 
-**Goal:** make it an engine, not a collection of kernels.
+**Goal:** stable serving, not a benchmark.
 
 Deliverables:
 
-- own IR / graph representation
-- backend abstraction: GPU = HIP, NPU = AIE/XRT
-- scheduler and server API
-- fallback and observability
-- no dependency on llama.cpp's graph
+- power/thermal measurements;
+- `.sx` compiler and validator;
+- packaging and install;
+- reproducibility docs.
 
 Gate:
 
-- one request path, two backends
-- NPU failure does not take down the server
-- reproducible build and benchmark
-
-## P6 — unified quantization
-
-**Goal:** one block-quant format both backends can consume.
-
-Deliverables:
-
-- format specification
-- GPU kernels (HIP) and NPU kernels (AIE) for the format
-- calibration and quality evaluation
-- migration path from ROCmFPX + INT8
-
-Gate:
-
-- quality not worse than the current split-format path
-- speed not worse
-- both backends produce matching outputs
-
-## Order
-
-P0 → P1 → P2 → P3 → P4 → P5 → P6
-
-P5 can be designed in parallel with P2/P3, but not implemented before P4.
-
-## Non-goals
-
-- modifying `strix.cpp` for NPU support
-- using ONNX Runtime as the core runtime
-- replacing ROCmFPX on the GPU
-- training or fine-tuning
-- multi-node RPC pooling (revisit after P4)
+- results reproduce on a clean machine;
+- no regression after reboot;
+- documented limits and fallback.

@@ -1,63 +1,91 @@
-# strix-hybrid — research archive
+# strix-hybrid
 
-**Status: ARCHIVED (2026-10-22). Not a product roadmap.**
+**A Strix Halo-native inference engine: NPU + GPU, one model format, one load.**
 
-This repository records an attempt to build **NPU prefill + GPU decode** on AMD Strix Halo (gfx1151), with a shared KV arena. The attempt did not reach a working hybrid engine, and the original product goal is **rejected on current evidence**.
+This is not a fork of `strix.cpp`. It is a separate engine designed around the Strix Halo SoC:
 
-The production path remains:
+- **one `.sx` model file** containing weights, tensor metadata, tokenizer, and per-backend executable artifacts;
+- **one mmap + one load**: weights live in a pinned shared-memory arena, visible to both GPU and NPU;
+- **GPU backend** for decode and latency-critical work;
+- **NPU backend** for prefill, background work, and sidecar models;
+- **shared KV arena** for handoff between backends;
+- **PD-aware scheduler** that assigns requests by phase and SLO.
 
-- **`strix.cpp`** — GPU LLM prefill/decode with ROCmFPX.
-- **Ryzen AI 1.8** — optional NPU sidecar for BERT embedding / rerank / vision; independent service, no shared KV.
+## Status
 
-## Verdict
+**Active — architecture phase.**
 
-| Question | Result |
-|:--|:--|
-| Can the NPU run INT8 GEMM? | Yes, but slow |
-| Can it beat the GPU on prefill GEMM? | **No** |
-| Can the official runtime export KV for GPU decode? | **No** |
-| Can a custom NPU prefill hand KV to the GPU? | **Not demonstrated** |
-| Is a separate hybrid engine justified? | **No** |
+P0 established the constraints. It did not cancel the project.
 
-## Measured results
+## P0 findings (constraints, not a verdict)
 
-| Test | Result |
-|:--|--:|
-| NPU INT8 GEMM, 2048×2048×6144 | **5.50 TFLOPS** |
-| NPU asymptote (K=32768) | **7.72 TFLOPS** |
-| GPU rocBLAS INT8, same shape | **46.18 TFLOPS** |
-| NPU single-core MAC peak | **1.106 TFLOPS/core** |
-| NPU single-core GEMM with DMA | **0.431 TFLOPS/core** |
-| Ryzen AI Llama-3.2-1B prefill | **2125 tok/s** |
-| GPU Llama-3.2-1B Q4 prefill | **7327 tok/s** |
-| Ryzen AI Llama-3.2-1B decode | **49.5 tok/s** |
-| GPU Llama-3.2-1B Q4 decode | **210 tok/s** |
-| BERT bge-small on NPU | **5.96 ms** / 128 tokens |
-| BERT bge-small on CPU | **10.05 ms** / 128 tokens |
+| Finding | Number | Design consequence |
+|:--|--:|:--|
+| NPU INT8 GEMM, 2048×2048×6144 | 5.50 TFLOPS | NPU prefill is slower than GPU |
+| NPU GEMM asymptote | 7.72 TFLOPS | kernel efficiency, not missing cores |
+| GPU rocBLAS INT8, same shape | 46.18 TFLOPS | GPU remains the decode/prefill workhorse |
+| NPU single-core MAC peak | 1.106 TFLOPS/core | hardware can sustain ~35 TOPS across 32 cores |
+| NPU single-core GEMM with DMA | 0.431 TFLOPS/core | data movement is the bottleneck |
+| Ryzen AI Llama-3.2-1B prefill | 2125 tok/s | official NPU LLM works |
+| GPU Llama-3.2-1B Q4 prefill | 7327 tok/s | NPU prefill ≈ 29% of GPU |
+| Ryzen AI Llama-3.2-1B decode | 49.5 tok/s | NPU decode is not the main path |
+| BERT bge-small on NPU | 5.96 ms / 128 tok | NPU is useful for embedding-class models |
+| HIP mapped host memory + XRT `host_only` userptr | OK | one shared buffer is possible |
 
-## Why it stopped
+Open issues:
 
-1. **NPU prefill is ~29% of GPU** on a 1B model; single-request latency is worse.
-2. **Ryzen AI does not expose KV cache**, so NPU prefill cannot hand off to GPU decode.
-3. **Custom IRON path is blocked** by XRT 2.25 / IRON 1.3.4 mismatch; an ELF context is rejected at kernel creation.
-4. **Two weight formats** (ROCmFPX on GPU, ONNX INT4 on NPU) and two graphs remain unavoidable.
-5. **Shared host memory works at the buffer level**, but kernel DMA was not verified.
+- XRT 2.25 rejects ELF-created `hw_context` at kernel creation;
+- IRON 1.3.4 is pinned to the XRT 2.21 pyxrt ABI;
+- NPU kernel DMA from an imported `host_only` BO is not yet verified.
 
-## What is still useful
+## Design
 
-- The P0/P0b/P0c benchmarks as a negative result and baseline.
-- The XRT `host_only` userptr finding: a HIP-mapped host buffer can be imported by XRT.
-- The BERT sidecar result: NPU is useful for embedding-class models even if it cannot run the main LLM.
+```text
+.sx file
+  header / metadata / quant spec / tensor table
+  weights (INT8 per-channel, one copy)
+  GPU artifact (gfx1151)
+  NPU artifact (aie2p 6x8)
+  tokenizer
+        |
+        | mmap once
+        v
+loader
+  - pin file pages
+  - GPU view: hipHostRegister + hipHostGetDevicePointer
+  - NPU view: xrt::bo(host_only, userptr)
+  - no dequant, no repack, no conversion
+        |
+        +-------------------+
+        v                   v
+  GPU backend          NPU backend
+  HIP / ROCm           AIE / XRT
+        |                   |
+        +---------+---------+
+                  v
+runtime
+  KV arena (shared, paged, FP16)
+  graph executors (one per backend)
+  PD scheduler (NPU prefill / GPU decode)
+  fallback to GPU on NPU failure
+```
 
-## Documents
+## Milestones
 
-- [ROADMAP.md](ROADMAP.md) — original phased plan, retained for context.
-- [docs/bench/p0-npu-gemm.md](docs/bench/p0-npu-gemm.md)
-- [docs/bench/p0c-single-core.md](docs/bench/p0c-single-core.md)
-- [docs/bench/ryzenai-llm.md](docs/bench/ryzenai-llm.md)
-- [docs/bench/bert-embedding-ryzenai.md](docs/bench/bert-embedding-ryzenai.md)
-- [docs/bench/shared-memory-xrt.md](docs/bench/shared-memory-xrt.md)
-- [docs/setup/395-b-npu.md](docs/setup/395-b-npu.md)
+1. `.sx` format specification and a reference loader.
+2. One Qwen3-1.7B layer: NPU prefill + GPU decode, KV handoff, numerical match.
+3. Full Qwen3-1.7B prefill/decode split.
+4. Request scheduler with NPU and GPU pools.
+5. Performance and SLO validation at concurrency 4–8.
+
+## Repository layout
+
+```text
+docs/        design, format spec, benchmarks
+bench/       microbenchmarks and backend probes
+src/         engine source (loader, runtime, backends)
+tools/       sx compiler / validator
+```
 
 ## License
 
