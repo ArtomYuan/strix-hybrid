@@ -78,6 +78,8 @@ runtime
 4. Request scheduler with NPU and GPU pools.
 5. Performance and SLO validation at concurrency 4–8.
 
+Format specification: [docs/format/sx-format.md](docs/format/sx-format.md).
+
 ## Repository layout
 
 ```text
