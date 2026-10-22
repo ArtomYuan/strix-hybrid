@@ -1,12 +1,16 @@
 # strix-hybrid Roadmap
 
-**Goal:** NPU prefill + GPU decode on one machine, with a shared KV arena and a single request path.
+> **ARCHIVED 2026-10-22.** P0 was executed; the gate failed. P1–P6 were not started and are not planned. See [README.md](README.md) for the verdict and measured results.
+
+**Goal (original):** NPU prefill + GPU decode on one machine, with a shared KV arena and a single request path.
 
 **Rule:** every phase has a hard gate. If a gate fails, stop and reassess; do not start the next phase.
 
-## P0 — NPU foundation and GEMM
+## P0 — NPU foundation and GEMM — FAILED
 
-**Goal:** prove the NPU can do useful INT8 GEMM before writing an engine.
+**Result:** NPU INT8 GEMM peaks at **7.72 TFLOPS** asymptotically; GPU is **46.18 TFLOPS** on the same shape. Single-core GEMM with DMA is **0.431 TFLOPS/core** against a 1.106 TFLOPS/core MAC peak.
+
+**Gate failed.** P1–P6 are not executed.
 
 Deliverables:
 
