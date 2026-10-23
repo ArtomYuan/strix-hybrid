@@ -523,6 +523,42 @@ int main(int argc, char** argv) {
                 dr[(size_t)t * HIDDEN + o] = (float)s;
             }
 
+        for (int t = 0; t < REF_T; ++t) {
+            float xm = 0, nm = 0, gm = 0, um = 0, am = 0;
+            double dm = 0;
+            for (int i = 0; i < HIDDEN; ++i) {
+                xm = std::max(xm, std::fabs(x[(size_t)t * HIDDEN + i]));
+                nm = std::max(nm, std::fabs(n2a[(size_t)t * HIDDEN + i]));
+            }
+            for (int i = 0; i < INTER; ++i) {
+                gm = std::max(gm, std::fabs(gate_raw[(size_t)t * INTER + i]));
+                um = std::max(um, std::fabs(up_raw[(size_t)t * INTER + i]));
+                am = std::max(am, std::fabs(gate_a[(size_t)t * INTER + i]));
+            }
+            for (int i = 0; i < HIDDEN; ++i)
+                dm = std::max(dm, (double)std::fabs((double)down_a[(size_t)t * HIDDEN + i] - (double)dr[(size_t)t * HIDDEN + i]));
+            std::printf("  tok %d x=%.4g n2=%.4g gate=%.4g up=%.4g act=%.4g down_err=%.4g\n",
+                        t, xm, nm, gm, um, am, dm);
+        }
+
+        // int16 activation simulation for down_proj.
+        double d16 = 0.0;
+        for (int t = 0; t < REF_T; ++t) {
+            float amax = 0.0f;
+            for (int k = 0; k < INTER; ++k) amax = std::max(amax, std::fabs(gate_a[(size_t)t * INTER + k]));
+            float sc = std::max(amax, 1e-12f) / 32767.0f;
+            for (int o = 0; o < HIDDEN; ++o) {
+                double s16 = 0.0;
+                for (int k = 0; k < INTER; ++k) {
+                    int16_t qv = (int16_t)std::lround(gate_a[(size_t)t * INTER + k] / sc);
+                    s16 += (double)qv * (double)dq[(size_t)o * INTER + k];
+                }
+                s16 *= (double)sc * (double)half_to_float(dsc[o]);
+                d16 += std::fabs(s16 - dr[(size_t)t * HIDDEN + o]);
+            }
+        }
+        std::printf("  down_int16    mean_abs=%.6g\n", d16 / ((double)REF_T * HIDDEN));
+
         report("mlp_gate", gate_raw, gr_raw, INTER, REF_T);
         report("mlp_up", up_raw, ur_raw, INTER, REF_T);
         report("mlp_act", gate_a, gr, INTER, REF_T);
