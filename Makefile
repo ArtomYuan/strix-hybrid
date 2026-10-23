@@ -15,10 +15,10 @@ sx-views: $(SX_VIEWS_SRC) tools/sx-views.cpp include/sx/format.h include/sx/view
 		-o $@ $(SX_VIEWS_SRC) tools/sx-views.cpp \
 		-L/opt/xilinx/xrt/lib -lxrt_coreutil -luuid
 
-sx-npu-smoke: tools/sx-npu-smoke.cpp
+sx-npu-smoke: tools/sx-npu-smoke.cpp src/backends/npu_xrt.cpp include/sx/npu_backend.h
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Iinclude \
 		-I/opt/xilinx/xrt/include \
-		-o $@ tools/sx-npu-smoke.cpp \
+		-o $@ tools/sx-npu-smoke.cpp src/backends/npu_xrt.cpp \
 		-L/opt/xilinx/xrt/lib -lxrt_coreutil -luuid
 
 sx-layer0: $(SX_VIEWS_SRC) tools/sx-layer0.cpp include/sx/format.h include/sx/views.h
