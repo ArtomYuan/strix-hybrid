@@ -1,5 +1,6 @@
 #include "sx/format.h"
 #include "sx/npu_backend.h"
+#include "sx/kv_cache.h"
 
 #include <algorithm>
 #include <chrono>
@@ -253,6 +254,16 @@ int main(int argc, char** argv) {
         amean /= (double)attn_a.size();
         std::printf("attn tokens=%d heads=16 kv_heads=8 head_dim=128 max_abs=%.6g mean_abs=%.6g\n",
                     TOKENS, amax, amean);
+
+        sx::KvCache cache;
+        cache.reset(TOKENS, 8, 128);
+        cache.k = Ka;
+        cache.v = Va;
+        double kv_sum = 0.0;
+        for (float xv : cache.k) kv_sum += xv;
+        for (float xv : cache.v) kv_sum += xv;
+        std::printf("kv_cache tokens=%d kv_heads=%d head_dim=%d bytes=%zu checksum=%.6g\n",
+                    cache.tokens, cache.kv_heads, cache.head_dim, cache.bytes(), kv_sum);
 
         // o_proj + residual
         const sx::Tensor* ow = find_tensor(f, "model.layers.0.self_attn.o_proj.weight");
