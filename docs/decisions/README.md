@@ -18,6 +18,7 @@ Revisit trigger
 
 | ID | Decision | Status |
 |:--|:--|:--|
+| [Tree](tree.md) / [YAML](tree.yaml) | Stateful branch map with current status per node | live |
 | [0001](0001-npu-runtime-path.md) | Bootstrap with XRT hwctx + own `EXEC_CMD`; replace with direct DRM later | accepted |
 | [0002](0002-scope-and-p0-gate.md) | Treat P0 as a go/no-go gate and archive the project on failure | superseded by 0004 |
 | [0003](0003-production-path-strix-cpp-plus-ryzenai.md) | Keep production on `strix.cpp` + Ryzen AI sidecar | accepted |

@@ -1,0 +1,141 @@
+goal: Strix Halo-native engine with own format, one load, NPU + GPU
+updated: 2026-10-23
+states: [active, passed, failed, blocked, untested, rejected, superseded, pending]
+
+nodes:
+  - id: G0
+    question: Build a Strix Halo engine with own format and one load?
+    state: active
+    evidence:
+      - .sx v1 format and loader
+      - Qwen3-1.7B 2.04 GB, 311 tensors
+      - GPU layer-0 QKV max_abs 2.15e-06
+    next: D9
+
+  - id: D1
+    question: Route every request through NPU prefill?
+    state: superseded
+    evidence:
+      - NPU 2125 tok/s vs GPU 7327 tok/s
+    replaced_by: D2
+
+  - id: D2
+    question: NPU as a second prefill pool?
+    state: passed
+    evidence:
+      - P0 INT8 GEMM 7.72 TFLOPS
+      - PD ratio analysis
+    next: scheduler after G2
+
+  - id: D3
+    question: XRT 2.25.37 + IRON xclbin?
+    state: failed
+    evidence:
+      - kernel status 8
+
+  - id: D4
+    question: XRT 2.25.37 + IRON full ELF?
+    state: failed
+    evidence:
+      - xrt::ext::kernel(ctx, main) segfaults
+
+  - id: D5
+    question: XRT 2.27.0 upstream?
+    state: failed
+    evidence:
+      - 0 devices
+      - AMD amdxdna plugin is not upstream
+
+  - id: D6
+    question: XRT 2.21.75 userspace + current kernel?
+    state: failed
+    evidence:
+      - 0 devices
+      - userspace/driver ABI mismatch
+
+  - id: D7
+    question: Direct amdxdna DRM GET_INFO + CREATE_BO?
+    state: passed
+    evidence:
+      - firmware 1.1.2 build 65
+      - BO handle and xdna address returned
+
+  - id: D8
+    question: Direct amdxdna DRM CREATE_HWCTX?
+    state: blocked
+    evidence:
+      - aie2_map_host_buf failed
+      - firmware status 0x4000003
+    next_test: compare heap DMA/UVA state with XRT first-open heap
+
+  - id: D9
+    question: XRT hwctx/BO + own EXEC_CMD (Stage B)?
+    state: untested
+    entry: XRT 2.25.37
+    gate: G1 one AIE kernel executes
+
+  - id: D10
+    question: Direct DRM only (Stage A)?
+    state: pending
+    entry: D9 G1 passes
+    gate: G3 no libxrt_coreutil
+
+  - id: D11
+    question: Vitis AI / ONNX as engine backend?
+    state: rejected
+    evidence:
+      - operator coverage not controllable
+
+  - id: D12
+    question: Pin XRT 2.21 + old kernel?
+    state: rejected
+    evidence:
+      - system-wide kernel downgrade
+      - conflicts with GPU stack
+
+edges:
+  - from: G0
+    to: D3
+    condition: try XRT path
+  - from: G0
+    to: D7
+    condition: try direct DRM path
+  - from: D3
+    to: D4
+    condition: xclbin execution failed
+  - from: D4
+    to: D5
+    condition: full ELF API failed
+  - from: D5
+    to: D6
+    condition: upstream XRT has no NPU plugin
+  - from: D6
+    to: D7
+    condition: old userspace cannot bind to current driver
+  - from: D7
+    to: D8
+    condition: query and BO passed
+  - from: D8
+    to: D9
+    condition: hwctx blocked
+  - from: D9
+    to: D10
+    condition: G1 passed
+  - from: D9
+    to: D8
+    condition: EXEC_CMD path fails
+  - from: D8
+    to: D10
+    condition: direct hwctx starts working
+
+reopen_rules:
+  - event: AMD XRT fixes full-ELF xrt::ext::kernel
+    node: D4
+  - event: AMD ships XRT with upstream-compatible NPU plugin
+    node: D5
+  - event: Direct DRM CREATE_HWCTX passes
+    nodes: [D8, D10]
+  - event: NPU prefill beats GPU per request
+    node: D1
+  - event: XRT 2.25 hwctx breaks after driver update
+    node: D8
