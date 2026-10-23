@@ -278,16 +278,57 @@ int main(int argc, char** argv) {
 
         std::vector<float> n2a;
         rmsnorm(xa, g2, n2a, TOKENS, HIDDEN, EPS);
-        std::vector<float> n2_scale;
-        std::vector<int8_t> n2_q;
-        quantize(n2a, TOKENS, HIDDEN, n2_scale, n2_q);
-        auto n2_tiles = activation_tiles(n2_q, TOKENS, HIDDEN, TILE);
+        std::vector<float> n2_tile_scale((size_t)TOKENS * 4);
+        std::vector<int8_t> n2_tile_q((size_t)TOKENS * HIDDEN);
+        for (int t = 0; t < TOKENS; ++t)
+            for (int kt = 0; kt < 4; ++kt) {
+                float amax = 0.0f;
+                for (int k = 0; k < TILE; ++k)
+                    amax = std::max(amax, std::fabs(n2a[(size_t)t * HIDDEN + kt * TILE + k]));
+                float sc = amax / 127.0f;
+                n2_tile_scale[(size_t)t * 4 + kt] = sc;
+                for (int k = 0; k < TILE; ++k)
+                    n2_tile_q[(size_t)t * HIDDEN + kt * TILE + k] =
+                        (int8_t)std::lround(n2a[(size_t)t * HIDDEN + kt * TILE + k] / sc);
+            }
+        std::vector<std::vector<int8_t>> n2_tiles(4);
+        for (int kt = 0; kt < 4; ++kt) {
+            n2_tiles[kt].assign((size_t)TILE * TILE, 0);
+            for (int t = 0; t < TOKENS; ++t)
+                for (int k = 0; k < TILE; ++k)
+                    n2_tiles[kt][(size_t)t * TILE + k] = n2_tile_q[(size_t)t * HIDDEN + kt * TILE + k];
+        }
+
+        std::vector<int32_t> C((size_t)TILE * TILE);
+        std::vector<int32_t> acc_t((size_t)TOKENS * TILE);
+        auto run_tiled = [&](const std::vector<int8_t>& b, int out_dim,
+                             const uint16_t* ws2, std::vector<float>& out) {
+            const int nt = out_dim / TILE;
+            out.assign((size_t)TOKENS * out_dim, 0.0f);
+            for (int n = 0; n < nt; ++n) {
+                std::fill(acc_t.begin(), acc_t.end(), 0);
+                for (int kt = 0; kt < 4; ++kt) {
+                    const int8_t* bb = b.data() + ((size_t)n * 4 + kt) * TILE * TILE;
+                    auto t0 = std::chrono::steady_clock::now();
+                    bool ok = backend.run(TILE, TILE, TILE, n2_tiles[kt].data(), bb, C.data(), &error);
+                    auto t1 = std::chrono::steady_clock::now();
+                    npu_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    if (!ok) throw std::runtime_error("npu gate/up: " + error);
+                    for (int t = 0; t < TOKENS; ++t)
+                        for (int nn = 0; nn < TILE; ++nn)
+                            acc_t[(size_t)t * TILE + nn] +=
+                                (int32_t)std::lround((double)C[(size_t)t * TILE + nn] * n2_tile_scale[(size_t)t * 4 + kt]);
+                }
+                for (int t = 0; t < TOKENS; ++t)
+                    for (int nn = 0; nn < TILE; ++nn)
+                        out[(size_t)t * out_dim + n * TILE + nn] =
+                            (float)acc_t[(size_t)t * TILE + nn] * half_to_float(ws2[n * TILE + nn]);
+            }
+        };
 
         std::vector<float> gate_a, up_a;
-        run_gemm(backend, n2_tiles, gB, INTER, HIDDEN, n2_scale,
-                 reinterpret_cast<const uint16_t*>(f.base + gw->scale_offset), gate_a, npu_ms, TILE);
-        run_gemm(backend, n2_tiles, uB, INTER, HIDDEN, n2_scale,
-                 reinterpret_cast<const uint16_t*>(f.base + uw->scale_offset), up_a, npu_ms, TILE);
+        run_tiled(gB, INTER, reinterpret_cast<const uint16_t*>(f.base + gw->scale_offset), gate_a);
+        run_tiled(uB, INTER, reinterpret_cast<const uint16_t*>(f.base + uw->scale_offset), up_a);
         auto gate_raw = gate_a;
         auto up_raw = up_a;
         for (size_t i = 0; i < gate_a.size(); ++i) {
@@ -318,7 +359,6 @@ int main(int argc, char** argv) {
         }
 
         const uint16_t* dsw = reinterpret_cast<const uint16_t*>(f.base + dw->scale_offset);
-        std::vector<int32_t> C((size_t)TILE * TILE);
         std::vector<float> down_a((size_t)TOKENS * HIDDEN, 0.0f);
         std::vector<int32_t> acc_d((size_t)TOKENS * TILE);
         for (int nt = 0; nt < 4; ++nt) {
