@@ -157,6 +157,19 @@ std::vector<float> attention(const std::vector<float>& q, const std::vector<floa
     return out;
 }
 
+void report(const char* name, const std::vector<float>& a, const std::vector<float>& r,
+            int dim, int ref_t) {
+    double max_abs = 0.0, mean_abs = 0.0;
+    for (int t = 0; t < ref_t; ++t)
+        for (int o = 0; o < dim; ++o) {
+            double d = std::fabs((double)a[(size_t)t * dim + o] - (double)r[(size_t)t * dim + o]);
+            max_abs = std::max(max_abs, d);
+            mean_abs += d;
+        }
+    mean_abs /= (double)ref_t * dim;
+    std::printf("  %-10s max_abs=%.6g mean_abs=%.6g\n", name, max_abs, mean_abs);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -246,6 +259,8 @@ int main(int argc, char** argv) {
         run_gemm(backend, a_tiles, kB, 1024, HIDDEN, a_scale, ks, ka, npu_ms, TILE);
         run_gemm(backend, a_tiles, vB, 1024, HIDDEN, a_scale, vs, va, npu_ms, TILE);
 
+        auto qa_raw = qa;
+        auto ka_raw = ka;
         rope(qa, TOKENS, 16, 128, 1000000.0f);
         rope(ka, TOKENS, 8, 128, 1000000.0f);
         auto attn_a = attention(qa, ka, va, TOKENS, 16, 8, 128);
@@ -273,6 +288,8 @@ int main(int argc, char** argv) {
                  reinterpret_cast<const uint16_t*>(f.base + gw->scale_offset), gate_a, npu_ms, TILE);
         run_gemm(backend, n2_tiles, uB, INTER, HIDDEN, n2_scale,
                  reinterpret_cast<const uint16_t*>(f.base + uw->scale_offset), up_a, npu_ms, TILE);
+        auto gate_raw = gate_a;
+        auto up_raw = up_a;
         for (size_t i = 0; i < gate_a.size(); ++i) {
             float v = gate_a[i];
             gate_a[i] = (v / (1.0f + std::exp(-v))) * up_a[i];
@@ -323,9 +340,13 @@ int main(int argc, char** argv) {
                     s += (double)nr[(size_t)t * HIDDEN + i] * (double)vq[(size_t)o * HIDDEN + i] * (double)half_to_float(vs[o]);
                 vr[(size_t)t * 1024 + o] = (float)s;
             }
+        report("qkv_q", qa_raw, qr, 2048, REF_T);
+        report("qkv_k", ka_raw, kr, 1024, REF_T);
+        report("qkv_v", va, vr, 1024, REF_T);
         rope(qr, REF_T, 16, 128, 1000000.0f);
         rope(kr, REF_T, 8, 128, 1000000.0f);
         auto attn_r = attention(qr, kr, vr, REF_T, 16, 8, 128);
+        report("attn", attn_a, attn_r, 2048, REF_T);
         std::vector<float> orf((size_t)REF_T * HIDDEN);
         for (int t = 0; t < REF_T; ++t)
             for (int o = 0; o < HIDDEN; ++o) {
@@ -335,6 +356,7 @@ int main(int argc, char** argv) {
                 orf[(size_t)t * HIDDEN + o] = (float)s;
             }
 
+        report("o_proj", oa, orf, 2048, REF_T);
         std::vector<float> xar((size_t)REF_T * HIDDEN), n2r((size_t)REF_T * HIDDEN);
         for (int t = 0; t < REF_T; ++t) {
             for (int i = 0; i < HIDDEN; ++i) xar[(size_t)t * HIDDEN + i] = xr[(size_t)t * HIDDEN + i] + orf[(size_t)t * HIDDEN + i];
@@ -343,6 +365,7 @@ int main(int argc, char** argv) {
             float inv = 1.0f / std::sqrt(ss / HIDDEN + EPS);
             for (int i = 0; i < HIDDEN; ++i) n2r[(size_t)t * HIDDEN + i] = xar[(size_t)t * HIDDEN + i] * inv * g2[i];
         }
+        report("post_norm", n2a, n2r, 2048, REF_T);
 
         const int8_t* gq = reinterpret_cast<const int8_t*>(f.base + gw->data_offset);
         const int8_t* uq = reinterpret_cast<const int8_t*>(f.base + uw->data_offset);
@@ -362,6 +385,8 @@ int main(int argc, char** argv) {
                 gr[(size_t)t * INTER + o] = (float)gs2;
                 ur[(size_t)t * INTER + o] = (float)us2;
             }
+        auto gr_raw = gr;
+        auto ur_raw = ur;
         for (int t = 0; t < REF_T; ++t)
             for (int o = 0; o < INTER; ++o) {
                 float g = gr[(size_t)t * INTER + o];
@@ -374,6 +399,11 @@ int main(int argc, char** argv) {
                     s += (double)gr[(size_t)t * INTER + i] * (double)dq[(size_t)o * INTER + i] * (double)half_to_float(dsc[o]);
                 dr[(size_t)t * HIDDEN + o] = (float)s;
             }
+
+        report("mlp_gate", gate_raw, gr_raw, INTER, REF_T);
+        report("mlp_up", up_raw, ur_raw, INTER, REF_T);
+        report("mlp_act", gate_a, gr, INTER, REF_T);
+        report("mlp_down", down_a, dr, HIDDEN, REF_T);
 
         double max_abs = 0.0, mean_abs = 0.0;
         for (int t = 0; t < REF_T; ++t)
