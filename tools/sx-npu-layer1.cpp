@@ -288,7 +288,7 @@ int main(int argc, char** argv) {
                 float amax = 0.0f;
                 for (int k = 0; k < TILE; ++k)
                     amax = std::max(amax, std::fabs(norm_a[(size_t)t * HIDDEN + kt * TILE + k]));
-                float sc = amax / 127.0f;
+                float sc = std::max(amax, 1e-12f) / 127.0f;
                 a_tile_scale[(size_t)t * 4 + kt] = sc;
                 for (int k = 0; k < TILE; ++k)
                     a_tile_q[(size_t)t * HIDDEN + kt * TILE + k] =
@@ -320,7 +320,7 @@ int main(int argc, char** argv) {
                 float amax = 0.0f;
                 for (int k = 0; k < TILE; ++k)
                     amax = std::max(amax, std::fabs(attn_a[(size_t)t * HIDDEN + kt * TILE + k]));
-                float sc = amax / 127.0f;
+                float sc = std::max(amax, 1e-12f) / 127.0f;
                 attn_tile_scale[(size_t)t * 4 + kt] = sc;
                 for (int k = 0; k < TILE; ++k)
                     attn_tile_q[(size_t)t * HIDDEN + kt * TILE + k] =
@@ -349,7 +349,7 @@ int main(int argc, char** argv) {
                 float amax = 0.0f;
                 for (int k = 0; k < TILE; ++k)
                     amax = std::max(amax, std::fabs(n2a[(size_t)t * HIDDEN + kt * TILE + k]));
-                float sc = amax / 127.0f;
+                float sc = std::max(amax, 1e-12f) / 127.0f;
                 n2_tile_scale[(size_t)t * 4 + kt] = sc;
                 for (int k = 0; k < TILE; ++k)
                     n2_tile_q[(size_t)t * HIDDEN + kt * TILE + k] =
@@ -368,6 +368,14 @@ int main(int argc, char** argv) {
         run_tiled(uB, INTER, n2_tiles, 4, n2_tile_scale, reinterpret_cast<const uint16_t*>(f.base + uw->scale_offset), up_a);
         auto gate_raw = gate_a;
         auto up_raw = up_a;
+        {
+            float xm = 0.0f, nm = 0.0f, gm = 0.0f, um = 0.0f;
+            for (float v : x) xm = std::max(xm, std::fabs(v));
+            for (float v : n2a) nm = std::max(nm, std::fabs(v));
+            for (float v : gate_raw) gm = std::max(gm, std::fabs(v));
+            for (float v : up_raw) um = std::max(um, std::fabs(v));
+            std::printf("  mag x=%.6g n2=%.6g gate=%.6g up=%.6g\n", xm, nm, gm, um);
+        }
         for (size_t i = 0; i < gate_a.size(); ++i) {
             float v = gate_a[i];
             gate_a[i] = (v / (1.0f + std::exp(-v))) * up_a[i];
@@ -381,7 +389,7 @@ int main(int argc, char** argv) {
                 float amax = 0.0f;
                 for (int k = 0; k < TILE; ++k)
                     amax = std::max(amax, std::fabs(gate_a[(size_t)t * INTER + kt * TILE + k]));
-                float sc = amax / 127.0f;
+                float sc = std::max(amax, 1e-12f) / 127.0f;
                 dt_scale[(size_t)t * 12 + kt] = sc;
                 for (int k = 0; k < TILE; ++k)
                     dt_q[(size_t)t * INTER + kt * TILE + k] =
@@ -531,6 +539,8 @@ int main(int argc, char** argv) {
         mean_abs /= (double)REF_T * HIDDEN;
         std::printf("layer1 tokens=%d ref_tokens=%d max_abs=%.6g mean_abs=%.6g\n",
                     TOKENS, REF_T, max_abs, mean_abs);
+        FILE* fout = std::fopen("/tmp/layer1_out.bin", "wb");
+        if (fout) { std::fwrite(out.data(), sizeof(float), out.size(), fout); std::fclose(fout); }
         std::printf("pack_ms=%.3f npu_ms=%.3f tok_per_s=%.1f gemm_calls=192\n",
                     pack_ms, npu_ms, TOKENS * 1000.0 / npu_ms);
         return 0;

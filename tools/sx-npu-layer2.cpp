@@ -1,0 +1,549 @@
+#include "sx/format.h"
+#include "sx/npu_backend.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+const sx::Tensor* find_tensor(const sx::File& f, const std::string& name) {
+    for (const auto& t : f.tensors) if (name == t.name) return &t;
+    return nullptr;
+}
+
+float half_to_float(uint16_t h) {
+    _Float16 v;
+    std::memcpy(&v, &h, sizeof(v));
+    return (float)v;
+}
+
+void rmsnorm(const std::vector<float>& x, const float* gamma, std::vector<float>& out,
+             int tokens, int cols, float eps) {
+    out.assign((size_t)tokens * cols, 0.0f);
+    for (int t = 0; t < tokens; ++t) {
+        float ss = 0.0f;
+        for (int i = 0; i < cols; ++i) { float v = x[(size_t)t * cols + i]; ss += v * v; }
+        float inv = 1.0f / std::sqrt(ss / cols + eps);
+        for (int i = 0; i < cols; ++i)
+            out[(size_t)t * cols + i] = x[(size_t)t * cols + i] * inv * gamma[i];
+    }
+}
+
+void quantize(const std::vector<float>& x, int tokens, int cols,
+              std::vector<float>& scale, std::vector<int8_t>& q) {
+    scale.assign(tokens, 0.0f);
+    q.assign((size_t)tokens * cols, 0);
+    for (int t = 0; t < tokens; ++t) {
+        float amax = 0.0f;
+        for (int i = 0; i < cols; ++i) amax = std::max(amax, std::fabs(x[(size_t)t * cols + i]));
+        scale[t] = amax / 127.0f;
+        for (int i = 0; i < cols; ++i)
+            q[(size_t)t * cols + i] = (int8_t)std::lround(x[(size_t)t * cols + i] / scale[t]);
+    }
+}
+
+std::vector<int8_t> pack_weight(const int8_t* w, int out_dim, int in_dim, int tile) {
+    const int nt = out_dim / tile, kt = in_dim / tile;
+    std::vector<int8_t> packed((size_t)nt * kt * tile * tile);
+    for (int n = 0; n < nt; ++n)
+        for (int k = 0; k < kt; ++k) {
+            int8_t* dst = packed.data() + ((size_t)n * kt + k) * tile * tile;
+            for (int nn = 0; nn < tile; ++nn)
+                for (int kk = 0; kk < tile; ++kk)
+                    dst[(size_t)kk * tile + nn] =
+                        w[(size_t)(n * tile + nn) * in_dim + k * tile + kk];
+        }
+    return packed;
+}
+
+std::vector<std::vector<int8_t>> activation_tiles(const std::vector<int8_t>& q, int tokens,
+                                                    int cols, int tile) {
+    const int kt = cols / tile;
+    std::vector<std::vector<int8_t>> tiles(kt);
+    for (int k = 0; k < kt; ++k) {
+        tiles[k].assign((size_t)tile * tile, 0);
+        for (int t = 0; t < tokens; ++t)
+            for (int kk = 0; kk < tile; ++kk)
+                tiles[k][(size_t)t * tile + kk] = q[(size_t)t * cols + k * tile + kk];
+    }
+    return tiles;
+}
+
+void run_gemm(sx::NpuXrtBackend& backend,
+              const std::vector<std::vector<int8_t>>& at,
+              const std::vector<int8_t>& b,
+              int out_dim, int in_dim,
+              const std::vector<float>& s_act,
+              const uint16_t* s_w,
+              std::vector<float>& out,
+              double& npu_ms,
+              const int tile = 512) {
+    const int nt = out_dim / tile, kt = in_dim / tile;
+    std::vector<int32_t> C((size_t)tile * tile);
+    std::vector<int32_t> acc((size_t)at[0].size() / tile * tile, 0);
+    const int tokens = (int)(at[0].size() / tile);
+    out.assign((size_t)tokens * out_dim, 0.0f);
+    std::string error;
+    for (int n = 0; n < nt; ++n) {
+        std::fill(acc.begin(), acc.end(), 0);
+        for (int k = 0; k < kt; ++k) {
+            const int8_t* bb = b.data() + ((size_t)n * kt + k) * tile * tile;
+            auto t0 = std::chrono::steady_clock::now();
+            bool ok = backend.run(tile, tile, tile, at[k].data(), bb, C.data(), &error);
+            auto t1 = std::chrono::steady_clock::now();
+            npu_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (!ok) throw std::runtime_error("npu run: " + error);
+            for (int t = 0; t < tokens; ++t)
+                for (int nn = 0; nn < tile; ++nn)
+                    acc[(size_t)t * tile + nn] += C[(size_t)t * tile + nn];
+        }
+        for (int t = 0; t < tokens; ++t)
+            for (int nn = 0; nn < tile; ++nn) {
+                int o = n * tile + nn;
+                out[(size_t)t * out_dim + o] =
+                    (float)acc[(size_t)t * tile + nn] * s_act[t] * half_to_float(s_w[o]);
+            }
+    }
+}
+
+void rope(std::vector<float>& x, int tokens, int heads, int head_dim, float theta) {
+    for (int t = 0; t < tokens; ++t)
+        for (int h = 0; h < heads; ++h) {
+            float* base = x.data() + ((size_t)t * heads + h) * head_dim;
+            for (int i = 0; i < head_dim / 2; ++i) {
+                float freq = 1.0f / std::pow(theta, (2.0f * i) / head_dim);
+                float angle = (float)t * freq;
+                float c = std::cos(angle), s = std::sin(angle);
+                float x0 = base[2 * i], x1 = base[2 * i + 1];
+                base[2 * i] = x0 * c - x1 * s;
+                base[2 * i + 1] = x0 * s + x1 * c;
+            }
+        }
+}
+
+std::vector<float> attention(const std::vector<float>& q, const std::vector<float>& k,
+                             const std::vector<float>& v, int tokens, int qh, int kvh, int hd) {
+    std::vector<float> out((size_t)tokens * qh * hd, 0.0f);
+    std::vector<float> scores(tokens);
+    const float scale = 1.0f / std::sqrt((float)hd);
+    for (int t = 0; t < tokens; ++t)
+        for (int h = 0; h < qh; ++h) {
+            int kh = h / (qh / kvh);
+            const float* qp = q.data() + ((size_t)t * qh + h) * hd;
+            float maxv = -1e30f;
+            for (int s = 0; s <= t; ++s) {
+                const float* kp = k.data() + ((size_t)s * kvh + kh) * hd;
+                float dot = 0.0f;
+                for (int d = 0; d < hd; ++d) dot += qp[d] * kp[d];
+                scores[s] = dot * scale;
+                maxv = std::max(maxv, scores[s]);
+            }
+            float sum = 0.0f;
+            for (int s = 0; s <= t; ++s) { scores[s] = std::exp(scores[s] - maxv); sum += scores[s]; }
+            float* op = out.data() + ((size_t)t * qh + h) * hd;
+            for (int s = 0; s <= t; ++s) {
+                float p = scores[s] / sum;
+                const float* vp = v.data() + ((size_t)s * kvh + kh) * hd;
+                for (int d = 0; d < hd; ++d) op[d] += p * vp[d];
+            }
+        }
+    return out;
+}
+
+void report(const char* name, const std::vector<float>& a, const std::vector<float>& r,
+            int dim, int ref_t) {
+    double max_abs = 0.0, mean_abs = 0.0;
+    for (int t = 0; t < ref_t; ++t)
+        for (int o = 0; o < dim; ++o) {
+            double d = std::fabs((double)a[(size_t)t * dim + o] - (double)r[(size_t)t * dim + o]);
+            max_abs = std::max(max_abs, d);
+            mean_abs += d;
+        }
+    mean_abs /= (double)ref_t * dim;
+    std::printf("  %-10s max_abs=%.6g mean_abs=%.6g\n", name, max_abs, mean_abs);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 4) {
+        std::printf("usage: %s <model.sx> <xclbin> <insts.bin>\n", argv[0]);
+        return 1;
+    }
+
+    constexpr int TOKENS = 512;
+    constexpr int HIDDEN = 2048;
+    constexpr int INTER = 6144;
+    constexpr int TILE = 512;
+    constexpr int REF_T = 8;
+    constexpr float EPS = 1e-6f;
+
+    try {
+        sx::File f = sx::load(argv[1]);
+        sx::validate(f);
+        sx::NpuXrtBackend backend;
+        std::string error;
+        if (!backend.open(argv[2], argv[3], &error)) {
+            std::printf("npu open failed: %s\n", error.c_str());
+            return 1;
+        }
+
+        auto tensor = [&](const char* name) {
+            const sx::Tensor* t = find_tensor(f, name);
+            if (!t) throw std::runtime_error(std::string("missing ") + name);
+            return t;
+        };
+
+        const sx::Tensor* gamma1 = tensor("model.layers.2.input_layernorm.weight");
+        const sx::Tensor* gamma2 = tensor("model.layers.2.post_attention_layernorm.weight");
+        const sx::Tensor* qw = tensor("model.layers.2.self_attn.q_proj.weight");
+        const sx::Tensor* kw = tensor("model.layers.2.self_attn.k_proj.weight");
+        const sx::Tensor* vw = tensor("model.layers.2.self_attn.v_proj.weight");
+        const sx::Tensor* ow = tensor("model.layers.2.self_attn.o_proj.weight");
+        const sx::Tensor* gw = tensor("model.layers.2.mlp.gate_proj.weight");
+        const sx::Tensor* uw = tensor("model.layers.2.mlp.up_proj.weight");
+        const sx::Tensor* dw = tensor("model.layers.2.mlp.down_proj.weight");
+
+        const float* g1 = reinterpret_cast<const float*>(f.base + gamma1->data_offset);
+        const float* g2 = reinterpret_cast<const float*>(f.base + gamma2->data_offset);
+        const int8_t* qq = reinterpret_cast<const int8_t*>(f.base + qw->data_offset);
+        const int8_t* kq = reinterpret_cast<const int8_t*>(f.base + kw->data_offset);
+        const int8_t* vq = reinterpret_cast<const int8_t*>(f.base + vw->data_offset);
+        const int8_t* oq = reinterpret_cast<const int8_t*>(f.base + ow->data_offset);
+        const uint16_t* qs = reinterpret_cast<const uint16_t*>(f.base + qw->scale_offset);
+        const uint16_t* ks = reinterpret_cast<const uint16_t*>(f.base + kw->scale_offset);
+        const uint16_t* vs = reinterpret_cast<const uint16_t*>(f.base + vw->scale_offset);
+        const uint16_t* os = reinterpret_cast<const uint16_t*>(f.base + ow->scale_offset);
+
+        std::vector<float> x((size_t)TOKENS * HIDDEN);
+        FILE* fi = std::fopen("/tmp/layer1_out.bin", "rb");
+        if (!fi) { std::printf("missing /tmp/layer1_out.bin\n"); return 1; }
+        if (std::fread(x.data(), sizeof(float), x.size(), fi) != x.size()) { std::printf("short layer0 out\n"); return 1; }
+        std::fclose(fi);
+
+        std::vector<float> xref_file((size_t)REF_T * HIDDEN);
+        FILE* fr = std::fopen("/tmp/layer1_out.bin", "rb");
+        if (!fr) { std::printf("missing /tmp/layer1_out.bin\n"); return 1; }
+        if (std::fread(xref_file.data(), sizeof(float), xref_file.size(), fr) != xref_file.size()) { std::printf("short layer0 out\n"); return 1; }
+        std::fclose(fr);
+
+        double npu_ms = 0.0, pack_ms = 0.0;
+        auto t_pack0 = std::chrono::steady_clock::now();
+        auto qB = pack_weight(qq, 2048, HIDDEN, TILE);
+        auto kB = pack_weight(kq, 1024, HIDDEN, TILE);
+        auto vB = pack_weight(vq, 1024, HIDDEN, TILE);
+        auto oB = pack_weight(oq, 2048, HIDDEN, TILE);
+        auto gB = pack_weight(reinterpret_cast<const int8_t*>(f.base + gw->data_offset), INTER, HIDDEN, TILE);
+        auto uB = pack_weight(reinterpret_cast<const int8_t*>(f.base + uw->data_offset), INTER, HIDDEN, TILE);
+        auto dB = pack_weight(reinterpret_cast<const int8_t*>(f.base + dw->data_offset), HIDDEN, INTER, TILE);
+        auto t_pack1 = std::chrono::steady_clock::now();
+        pack_ms += std::chrono::duration<double, std::milli>(t_pack1 - t_pack0).count();
+
+        std::vector<int32_t> C((size_t)TILE * TILE);
+        std::vector<int32_t> acc_t((size_t)TOKENS * TILE);
+        auto run_tiled = [&](const std::vector<int8_t>& b, int out_dim,
+                             const std::vector<std::vector<int8_t>>& at,
+                             int kt_count,
+                             const std::vector<float>& scale,
+                             const uint16_t* ws2,
+                             std::vector<float>& out) {
+            const int nt = out_dim / TILE;
+            out.assign((size_t)TOKENS * out_dim, 0.0f);
+            for (int n = 0; n < nt; ++n) {
+                std::fill(acc_t.begin(), acc_t.end(), 0);
+                for (int kt = 0; kt < kt_count; ++kt) {
+                    const int8_t* bb = b.data() + ((size_t)n * kt_count + kt) * TILE * TILE;
+                    auto t0 = std::chrono::steady_clock::now();
+                    bool ok = backend.run(TILE, TILE, TILE, at[kt].data(), bb, C.data(), &error);
+                    auto t1 = std::chrono::steady_clock::now();
+                    npu_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    if (!ok) throw std::runtime_error("npu tiled: " + error);
+                    for (int t = 0; t < TOKENS; ++t)
+                        for (int nn = 0; nn < TILE; ++nn)
+                            acc_t[(size_t)t * TILE + nn] +=
+                                (int32_t)std::lround((double)C[(size_t)t * TILE + nn] *
+                                                     scale[(size_t)t * kt_count + kt]);
+                }
+                for (int t = 0; t < TOKENS; ++t)
+                    for (int nn = 0; nn < TILE; ++nn)
+                        out[(size_t)t * out_dim + n * TILE + nn] =
+                            (float)acc_t[(size_t)t * TILE + nn] * half_to_float(ws2[n * TILE + nn]);
+            }
+        };
+
+        std::vector<float> norm_a, norm_r;
+        rmsnorm(x, g1, norm_a, TOKENS, HIDDEN, EPS);
+        rmsnorm(x, g1, norm_r, TOKENS, HIDDEN, EPS);
+        std::vector<float> a_tile_scale((size_t)TOKENS * 4);
+        std::vector<int8_t> a_tile_q((size_t)TOKENS * HIDDEN);
+        for (int t = 0; t < TOKENS; ++t)
+            for (int kt = 0; kt < 4; ++kt) {
+                float amax = 0.0f;
+                for (int k = 0; k < TILE; ++k)
+                    amax = std::max(amax, std::fabs(norm_a[(size_t)t * HIDDEN + kt * TILE + k]));
+                float sc = std::max(amax, 1e-12f) / 127.0f;
+                a_tile_scale[(size_t)t * 4 + kt] = sc;
+                for (int k = 0; k < TILE; ++k)
+                    a_tile_q[(size_t)t * HIDDEN + kt * TILE + k] =
+                        (int8_t)std::lround(norm_a[(size_t)t * HIDDEN + kt * TILE + k] / sc);
+            }
+        std::vector<std::vector<int8_t>> a_tiles(4);
+        for (int kt = 0; kt < 4; ++kt) {
+            a_tiles[kt].assign((size_t)TILE * TILE, 0);
+            for (int t = 0; t < TOKENS; ++t)
+                for (int k = 0; k < TILE; ++k)
+                    a_tiles[kt][(size_t)t * TILE + k] = a_tile_q[(size_t)t * HIDDEN + kt * TILE + k];
+        }
+
+        std::vector<float> qa, ka, va;
+        run_tiled(qB, 2048, a_tiles, 4, a_tile_scale, qs, qa);
+        run_tiled(kB, 1024, a_tiles, 4, a_tile_scale, ks, ka);
+        run_tiled(vB, 1024, a_tiles, 4, a_tile_scale, vs, va);
+
+        auto qa_raw = qa;
+        auto ka_raw = ka;
+        rope(qa, TOKENS, 16, 128, 1000000.0f);
+        rope(ka, TOKENS, 8, 128, 1000000.0f);
+        auto attn_a = attention(qa, ka, va, TOKENS, 16, 8, 128);
+
+        std::vector<float> attn_tile_scale((size_t)TOKENS * 4);
+        std::vector<int8_t> attn_tile_q((size_t)TOKENS * HIDDEN);
+        for (int t = 0; t < TOKENS; ++t)
+            for (int kt = 0; kt < 4; ++kt) {
+                float amax = 0.0f;
+                for (int k = 0; k < TILE; ++k)
+                    amax = std::max(amax, std::fabs(attn_a[(size_t)t * HIDDEN + kt * TILE + k]));
+                float sc = std::max(amax, 1e-12f) / 127.0f;
+                attn_tile_scale[(size_t)t * 4 + kt] = sc;
+                for (int k = 0; k < TILE; ++k)
+                    attn_tile_q[(size_t)t * HIDDEN + kt * TILE + k] =
+                        (int8_t)std::lround(attn_a[(size_t)t * HIDDEN + kt * TILE + k] / sc);
+            }
+        std::vector<std::vector<int8_t>> attn_tiles(4);
+        for (int kt = 0; kt < 4; ++kt) {
+            attn_tiles[kt].assign((size_t)TILE * TILE, 0);
+            for (int t = 0; t < TOKENS; ++t)
+                for (int k = 0; k < TILE; ++k)
+                    attn_tiles[kt][(size_t)t * TILE + k] = attn_tile_q[(size_t)t * HIDDEN + kt * TILE + k];
+        }
+        std::vector<float> oa;
+        run_tiled(oB, 2048, attn_tiles, 4, attn_tile_scale, os, oa);
+
+        std::vector<float> xa((size_t)TOKENS * HIDDEN);
+        for (int t = 0; t < TOKENS; ++t)
+            for (int i = 0; i < HIDDEN; ++i) xa[(size_t)t * HIDDEN + i] = x[(size_t)t * HIDDEN + i] + oa[(size_t)t * HIDDEN + i];
+
+        std::vector<float> n2a;
+        rmsnorm(xa, g2, n2a, TOKENS, HIDDEN, EPS);
+        std::vector<float> n2_tile_scale((size_t)TOKENS * 4);
+        std::vector<int8_t> n2_tile_q((size_t)TOKENS * HIDDEN);
+        for (int t = 0; t < TOKENS; ++t)
+            for (int kt = 0; kt < 4; ++kt) {
+                float amax = 0.0f;
+                for (int k = 0; k < TILE; ++k)
+                    amax = std::max(amax, std::fabs(n2a[(size_t)t * HIDDEN + kt * TILE + k]));
+                float sc = std::max(amax, 1e-12f) / 127.0f;
+                n2_tile_scale[(size_t)t * 4 + kt] = sc;
+                for (int k = 0; k < TILE; ++k)
+                    n2_tile_q[(size_t)t * HIDDEN + kt * TILE + k] =
+                        (int8_t)std::lround(n2a[(size_t)t * HIDDEN + kt * TILE + k] / sc);
+            }
+        std::vector<std::vector<int8_t>> n2_tiles(4);
+        for (int kt = 0; kt < 4; ++kt) {
+            n2_tiles[kt].assign((size_t)TILE * TILE, 0);
+            for (int t = 0; t < TOKENS; ++t)
+                for (int k = 0; k < TILE; ++k)
+                    n2_tiles[kt][(size_t)t * TILE + k] = n2_tile_q[(size_t)t * HIDDEN + kt * TILE + k];
+        }
+
+        std::vector<float> gate_a, up_a;
+        run_tiled(gB, INTER, n2_tiles, 4, n2_tile_scale, reinterpret_cast<const uint16_t*>(f.base + gw->scale_offset), gate_a);
+        run_tiled(uB, INTER, n2_tiles, 4, n2_tile_scale, reinterpret_cast<const uint16_t*>(f.base + uw->scale_offset), up_a);
+        auto gate_raw = gate_a;
+        auto up_raw = up_a;
+        {
+            float xm = 0.0f, nm = 0.0f, gm = 0.0f, um = 0.0f;
+            for (float v : x) xm = std::max(xm, std::fabs(v));
+            for (float v : n2a) nm = std::max(nm, std::fabs(v));
+            for (float v : gate_raw) gm = std::max(gm, std::fabs(v));
+            for (float v : up_raw) um = std::max(um, std::fabs(v));
+            std::printf("  mag x=%.6g n2=%.6g gate=%.6g up=%.6g\n", xm, nm, gm, um);
+        }
+        for (size_t i = 0; i < gate_a.size(); ++i) {
+            float v = gate_a[i];
+            gate_a[i] = (v / (1.0f + std::exp(-v))) * up_a[i];
+        }
+
+        // Per-token, per-512-K-tile activation quantization for down_proj.
+        std::vector<float> dt_scale((size_t)TOKENS * 12);
+        std::vector<int8_t> dt_q((size_t)TOKENS * INTER);
+        for (int t = 0; t < TOKENS; ++t)
+            for (int kt = 0; kt < 12; ++kt) {
+                float amax = 0.0f;
+                for (int k = 0; k < TILE; ++k)
+                    amax = std::max(amax, std::fabs(gate_a[(size_t)t * INTER + kt * TILE + k]));
+                float sc = std::max(amax, 1e-12f) / 127.0f;
+                dt_scale[(size_t)t * 12 + kt] = sc;
+                for (int k = 0; k < TILE; ++k)
+                    dt_q[(size_t)t * INTER + kt * TILE + k] =
+                        (int8_t)std::lround(gate_a[(size_t)t * INTER + kt * TILE + k] / sc);
+            }
+        std::vector<std::vector<int8_t>> dt_tiles(12);
+        for (int kt = 0; kt < 12; ++kt) {
+            dt_tiles[kt].assign((size_t)TILE * TILE, 0);
+            for (int t = 0; t < TOKENS; ++t)
+                for (int k = 0; k < TILE; ++k)
+                    dt_tiles[kt][(size_t)t * TILE + k] = dt_q[(size_t)t * INTER + kt * TILE + k];
+        }
+
+        const uint16_t* dsw = reinterpret_cast<const uint16_t*>(f.base + dw->scale_offset);
+        std::vector<float> down_a((size_t)TOKENS * HIDDEN, 0.0f);
+        std::vector<int32_t> acc_d((size_t)TOKENS * TILE);
+        for (int nt = 0; nt < 4; ++nt) {
+            std::fill(acc_d.begin(), acc_d.end(), 0);
+            for (int kt = 0; kt < 12; ++kt) {
+                const int8_t* bb = dB.data() + ((size_t)nt * 12 + kt) * TILE * TILE;
+                auto t0 = std::chrono::steady_clock::now();
+                bool ok = backend.run(TILE, TILE, TILE, dt_tiles[kt].data(), bb, C.data(), &error);
+                auto t1 = std::chrono::steady_clock::now();
+                npu_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                if (!ok) throw std::runtime_error("npu down: " + error);
+                for (int t = 0; t < TOKENS; ++t)
+                    for (int n = 0; n < TILE; ++n)
+                        acc_d[(size_t)t * TILE + n] +=
+                            (int32_t)std::lround((double)C[(size_t)t * TILE + n] * dt_scale[(size_t)t * 12 + kt]);
+            }
+            for (int t = 0; t < TOKENS; ++t)
+                for (int n = 0; n < TILE; ++n)
+                    down_a[(size_t)t * HIDDEN + nt * TILE + n] =
+                        (float)acc_d[(size_t)t * TILE + n] * half_to_float(dsw[nt * TILE + n]);
+        }
+
+        std::vector<float> out((size_t)TOKENS * HIDDEN);
+        for (int t = 0; t < TOKENS; ++t)
+            for (int i = 0; i < HIDDEN; ++i) out[(size_t)t * HIDDEN + i] = xa[(size_t)t * HIDDEN + i] + down_a[(size_t)t * HIDDEN + i];
+
+        // Reference only for the first REF_T tokens.
+        std::vector<float> xr((size_t)REF_T * HIDDEN), nr((size_t)REF_T * HIDDEN);
+        for (int t = 0; t < REF_T; ++t) {
+            float ss = 0.0f;
+            for (int i = 0; i < HIDDEN; ++i) { float v = xref_file[(size_t)t * HIDDEN + i]; ss += v * v; }
+            float inv = 1.0f / std::sqrt(ss / HIDDEN + EPS);
+            for (int i = 0; i < HIDDEN; ++i) {
+                xr[(size_t)t * HIDDEN + i] = xref_file[(size_t)t * HIDDEN + i];
+                nr[(size_t)t * HIDDEN + i] = xref_file[(size_t)t * HIDDEN + i] * inv * g1[i];
+            }
+        }
+        std::vector<float> qr((size_t)REF_T * 2048), kr((size_t)REF_T * 1024), vr((size_t)REF_T * 1024);
+        for (int t = 0; t < REF_T; ++t)
+            for (int o = 0; o < 2048; ++o) {
+                double s = 0.0;
+                for (int i = 0; i < HIDDEN; ++i)
+                    s += (double)nr[(size_t)t * HIDDEN + i] * (double)qq[(size_t)o * HIDDEN + i] * (double)half_to_float(qs[o]);
+                qr[(size_t)t * 2048 + o] = (float)s;
+            }
+        for (int t = 0; t < REF_T; ++t)
+            for (int o = 0; o < 1024; ++o) {
+                double s = 0.0;
+                for (int i = 0; i < HIDDEN; ++i)
+                    s += (double)nr[(size_t)t * HIDDEN + i] * (double)kq[(size_t)o * HIDDEN + i] * (double)half_to_float(ks[o]);
+                kr[(size_t)t * 1024 + o] = (float)s;
+            }
+        for (int t = 0; t < REF_T; ++t)
+            for (int o = 0; o < 1024; ++o) {
+                double s = 0.0;
+                for (int i = 0; i < HIDDEN; ++i)
+                    s += (double)nr[(size_t)t * HIDDEN + i] * (double)vq[(size_t)o * HIDDEN + i] * (double)half_to_float(vs[o]);
+                vr[(size_t)t * 1024 + o] = (float)s;
+            }
+        report("qkv_q", qa_raw, qr, 2048, REF_T);
+        report("qkv_k", ka_raw, kr, 1024, REF_T);
+        report("qkv_v", va, vr, 1024, REF_T);
+        rope(qr, REF_T, 16, 128, 1000000.0f);
+        rope(kr, REF_T, 8, 128, 1000000.0f);
+        auto attn_r = attention(qr, kr, vr, REF_T, 16, 8, 128);
+        report("attn", attn_a, attn_r, 2048, REF_T);
+        std::vector<float> orf((size_t)REF_T * HIDDEN);
+        for (int t = 0; t < REF_T; ++t)
+            for (int o = 0; o < HIDDEN; ++o) {
+                double s = 0.0;
+                for (int i = 0; i < HIDDEN; ++i)
+                    s += (double)attn_r[(size_t)t * HIDDEN + i] * (double)oq[(size_t)o * HIDDEN + i] * (double)half_to_float(os[o]);
+                orf[(size_t)t * HIDDEN + o] = (float)s;
+            }
+
+        report("o_proj", oa, orf, 2048, REF_T);
+        std::vector<float> xar((size_t)REF_T * HIDDEN), n2r((size_t)REF_T * HIDDEN);
+        for (int t = 0; t < REF_T; ++t) {
+            for (int i = 0; i < HIDDEN; ++i) xar[(size_t)t * HIDDEN + i] = xr[(size_t)t * HIDDEN + i] + orf[(size_t)t * HIDDEN + i];
+            float ss = 0.0f;
+            for (int i = 0; i < HIDDEN; ++i) { float v = xar[(size_t)t * HIDDEN + i]; ss += v * v; }
+            float inv = 1.0f / std::sqrt(ss / HIDDEN + EPS);
+            for (int i = 0; i < HIDDEN; ++i) n2r[(size_t)t * HIDDEN + i] = xar[(size_t)t * HIDDEN + i] * inv * g2[i];
+        }
+        report("post_norm", n2a, n2r, 2048, REF_T);
+
+        const int8_t* gq = reinterpret_cast<const int8_t*>(f.base + gw->data_offset);
+        const int8_t* uq = reinterpret_cast<const int8_t*>(f.base + uw->data_offset);
+        const int8_t* dq = reinterpret_cast<const int8_t*>(f.base + dw->data_offset);
+        const uint16_t* gsc = reinterpret_cast<const uint16_t*>(f.base + gw->scale_offset);
+        const uint16_t* usc = reinterpret_cast<const uint16_t*>(f.base + uw->scale_offset);
+        const uint16_t* dsc = reinterpret_cast<const uint16_t*>(f.base + dw->scale_offset);
+
+        std::vector<float> gr((size_t)REF_T * INTER), ur((size_t)REF_T * INTER), dr((size_t)REF_T * HIDDEN);
+        for (int t = 0; t < REF_T; ++t)
+            for (int o = 0; o < INTER; ++o) {
+                double gs2 = 0.0, us2 = 0.0;
+                for (int i = 0; i < HIDDEN; ++i) {
+                    gs2 += (double)n2r[(size_t)t * HIDDEN + i] * (double)gq[(size_t)o * HIDDEN + i] * (double)half_to_float(gsc[o]);
+                    us2 += (double)n2r[(size_t)t * HIDDEN + i] * (double)uq[(size_t)o * HIDDEN + i] * (double)half_to_float(usc[o]);
+                }
+                gr[(size_t)t * INTER + o] = (float)gs2;
+                ur[(size_t)t * INTER + o] = (float)us2;
+            }
+        auto gr_raw = gr;
+        auto ur_raw = ur;
+        for (int t = 0; t < REF_T; ++t)
+            for (int o = 0; o < INTER; ++o) {
+                float g = gr[(size_t)t * INTER + o];
+                gr[(size_t)t * INTER + o] = (g / (1.0f + std::exp(-g))) * ur[(size_t)t * INTER + o];
+            }
+        for (int t = 0; t < REF_T; ++t)
+            for (int o = 0; o < HIDDEN; ++o) {
+                double s = 0.0;
+                for (int i = 0; i < INTER; ++i)
+                    s += (double)gr[(size_t)t * INTER + i] * (double)dq[(size_t)o * INTER + i] * (double)half_to_float(dsc[o]);
+                dr[(size_t)t * HIDDEN + o] = (float)s;
+            }
+
+        report("mlp_gate", gate_raw, gr_raw, INTER, REF_T);
+        report("mlp_up", up_raw, ur_raw, INTER, REF_T);
+        report("mlp_act", gate_a, gr, INTER, REF_T);
+        report("mlp_down", down_a, dr, HIDDEN, REF_T);
+
+        double max_abs = 0.0, mean_abs = 0.0;
+        for (int t = 0; t < REF_T; ++t)
+            for (int o = 0; o < HIDDEN; ++o) {
+                double ref = xar[(size_t)t * HIDDEN + o] + dr[(size_t)t * HIDDEN + o];
+                double d = std::fabs((double)out[(size_t)t * HIDDEN + o] - ref);
+                max_abs = std::max(max_abs, d);
+                mean_abs += d;
+            }
+        mean_abs /= (double)REF_T * HIDDEN;
+        std::printf("layer2 tokens=%d ref_tokens=%d max_abs=%.6g mean_abs=%.6g\n",
+                    TOKENS, REF_T, max_abs, mean_abs);
+                std::printf("pack_ms=%.3f npu_ms=%.3f tok_per_s=%.1f gemm_calls=192\n",
+                    pack_ms, npu_ms, TOKENS * 1000.0 / npu_ms);
+        return 0;
+    } catch (const std::exception& e) {
+        std::printf("error: %s\n", e.what());
+        return 1;
+    }
+}
