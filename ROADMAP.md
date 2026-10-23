@@ -47,7 +47,7 @@ Gate:
 
 **P2a complete:** Qwen3-1.7B converted to `.sx` (311 tensors, 2.04 GB). GPU layer-0 RMSNorm + QKV runs from the pinned arena with `max_abs=2.15e-06` against a CPU reference. See `docs/bench/p2-qwen3-1.7b-layer0.md`.
 
-**P2b in progress:** NPU backend baseline passes with `xrt::run`. `sx-npu-layer0` reads `.sx` directly and runs layer-0 RMSNorm + QKV on the NPU. `sx-npu-prefill` fills all 512 rows; with cached A/B tiles the NPU path is **512 tokens / 61.45 ms = 8331.8 tok/s** (`pack_ms=18.17`, end-to-end about 6.4k tok/s), `mean_abs` around `3.4e-3` to `3.5e-3`. The next step is layer-0 attention/KV.
+**P2b in progress:** NPU backend baseline passes with `xrt::run`. `sx-npu-layer0` reads `.sx` directly and runs layer-0 RMSNorm + QKV on the NPU. `sx-npu-prefill` fills all 512 rows. Full layer-0 now runs QKV + CPU GQA attention + `o_proj` + residual on 512 tokens: `npu_ms=101.788`, **5030.1 tok/s** for the NPU GEMM path, `o_proj mean_abs=4.7e-4`. The next step is KV cache and multi-layer integration.
 
 Stage B (`EXEC_CMD` without `xrt::run`) stays under `bench/npu/` as a research branch. It is not on the critical path.
 
