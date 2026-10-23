@@ -49,6 +49,8 @@ Gate:
 
 **P2b blocked:** NPU layer-0 cannot run yet. XRT 2.25.37 loads the IRON xclbin but the kernel returns status 8; XRT 2.21.75 userspace sees zero devices. IRON v1.4.4 has no matching wheel.
 
+Decision: [0001](docs/decisions/0001-npu-runtime-path.md) — bootstrap with XRT hwctx + own `EXEC_CMD`, then replace XRT with direct DRM.
+
 Deliverables:
 
 - NPU kernels for QKV, RoPE, attention, softmax, FFN, RMSNorm;
