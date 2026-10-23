@@ -400,6 +400,66 @@ int main(int argc, char** argv) {
                 dr[(size_t)t * HIDDEN + o] = (float)s;
             }
 
+        // Isolate down_proj error: reference vs upstream-float vs activation-int8.
+        // int8 weight * per-output scale is exact, so weight quantization is not a
+        // separate degree of freedom here.
+        double d_ref = 0.0, d_up = 0.0, d_q_err = 0.0;
+        double sum_ref = 0.0, sum_up = 0.0, sum_q = 0.0;
+        for (int t = 0; t < REF_T; ++t) {
+            for (int o = 0; o < HIDDEN; ++o) {
+                double sr = 0.0, su = 0.0, sq = 0.0;
+                for (int k = 0; k < INTER; ++k) {
+                    double w = (double)dq[(size_t)o * INTER + k] * (double)half_to_float(dsc[o]);
+                    sr += (double)gr[(size_t)t * INTER + k] * w;
+                    su += (double)gate_a[(size_t)t * INTER + k] * w;
+                    sq += (double)d_q[(size_t)t * INTER + k] * w;
+                }
+                sq *= d_scale[t];
+                d_ref += std::fabs(sr - dr[(size_t)t * HIDDEN + o]);
+                d_up += std::fabs(su - dr[(size_t)t * HIDDEN + o]);
+                d_q_err += std::fabs(sq - dr[(size_t)t * HIDDEN + o]);
+                sum_ref += std::fabs(dr[(size_t)t * HIDDEN + o]);
+                sum_up += std::fabs(su);
+                sum_q += std::fabs(sq);
+            }
+        }
+        double n = (double)REF_T * HIDDEN;
+        std::printf("  down_ref      mean_abs=%.6g (sanity)\n", d_ref / n);
+        std::printf("  down_upstream mean_abs=%.6g\n", d_up / n);
+        std::printf("  down_actq     mean_abs=%.6g\n", d_q_err / n);
+        std::printf("  down_mag_ref=%.6g up=%.6g q=%.6g\n", sum_ref / n, sum_up / n, sum_q / n);
+        // Per-512-tile activation quantization for down input.
+        std::vector<float> d_tile_scale((size_t)REF_T * 12);
+        std::vector<int8_t> d_tile_q((size_t)REF_T * INTER);
+        for (int t = 0; t < REF_T; ++t) {
+            for (int kt = 0; kt < 12; ++kt) {
+                float amax = 0.0f;
+                for (int k = 0; k < TILE; ++k)
+                    amax = std::max(amax, std::fabs(gate_a[(size_t)t * INTER + kt * TILE + k]));
+                float sc = amax / 127.0f;
+                d_tile_scale[(size_t)t * 12 + kt] = sc;
+                for (int k = 0; k < TILE; ++k)
+                    d_tile_q[(size_t)t * INTER + kt * TILE + k] =
+                        (int8_t)std::lround(gate_a[(size_t)t * INTER + kt * TILE + k] / sc);
+            }
+        }
+        double d_tile = 0.0;
+        for (int t = 0; t < REF_T; ++t)
+            for (int o = 0; o < HIDDEN; ++o) {
+                double s = 0.0;
+                for (int kt = 0; kt < 12; ++kt) {
+                    double part = 0.0;
+                    for (int k = 0; k < TILE; ++k)
+                        part += (double)d_tile_q[(size_t)t * INTER + kt * TILE + k] *
+                                (double)dq[(size_t)o * INTER + kt * TILE + k];
+                    s += part * (double)d_tile_scale[(size_t)t * 12 + kt];
+                }
+                s *= (double)half_to_float(dsc[o]);
+                d_tile += std::fabs(s - dr[(size_t)t * HIDDEN + o]);
+            }
+        std::printf("  down_tile_q   mean_abs=%.6g (per-512 scale)\n", d_tile / n);
+
+
         report("mlp_gate", gate_raw, gr_raw, INTER, REF_T);
         report("mlp_up", up_raw, ur_raw, INTER, REF_T);
         report("mlp_act", gate_a, gr, INTER, REF_T);
