@@ -381,44 +381,61 @@ int main(int argc, char** argv) {
             gate_a[i] = (v / (1.0f + std::exp(-v))) * up_a[i];
         }
 
-        // Per-token, per-512-K-tile activation quantization for down_proj.
+        // int16 activation emulated by three int8 limbs:
+        // q16 = a0 + 64*a1 + 4096*a2
         std::vector<float> dt_scale((size_t)TOKENS * 12);
-        std::vector<int8_t> dt_q((size_t)TOKENS * INTER);
+        std::vector<int16_t> dt_q16((size_t)TOKENS * INTER);
         for (int t = 0; t < TOKENS; ++t)
             for (int kt = 0; kt < 12; ++kt) {
                 float amax = 0.0f;
                 for (int k = 0; k < TILE; ++k)
                     amax = std::max(amax, std::fabs(gate_a[(size_t)t * INTER + kt * TILE + k]));
-                float sc = std::max(amax, 1e-12f) / 127.0f;
+                float sc = std::max(amax, 1e-12f) / 32767.0f;
                 dt_scale[(size_t)t * 12 + kt] = sc;
                 for (int k = 0; k < TILE; ++k)
-                    dt_q[(size_t)t * INTER + kt * TILE + k] =
-                        (int8_t)std::lround(gate_a[(size_t)t * INTER + kt * TILE + k] / sc);
+                    dt_q16[(size_t)t * INTER + kt * TILE + k] =
+                        (int16_t)std::lround(gate_a[(size_t)t * INTER + kt * TILE + k] / sc);
             }
-        std::vector<std::vector<int8_t>> dt_tiles(12);
-        for (int kt = 0; kt < 12; ++kt) {
-            dt_tiles[kt].assign((size_t)TILE * TILE, 0);
-            for (int t = 0; t < TOKENS; ++t)
-                for (int k = 0; k < TILE; ++k)
-                    dt_tiles[kt][(size_t)t * TILE + k] = dt_q[(size_t)t * INTER + kt * TILE + k];
-        }
+
+        std::vector<std::vector<int8_t>> limb[3];
+        for (int l = 0; l < 3; ++l) limb[l].resize(12);
+        for (int kt = 0; kt < 12; ++kt)
+            for (int l = 0; l < 3; ++l) limb[l][kt].assign((size_t)TILE * TILE, 0);
+        for (int t = 0; t < TOKENS; ++t)
+            for (int kt = 0; kt < 12; ++kt)
+                for (int k = 0; k < TILE; ++k) {
+                    int v = dt_q16[(size_t)t * INTER + kt * TILE + k];
+                    int a0 = v % 64; v /= 64;
+                    int a1 = v % 64; v /= 64;
+                    int a2 = v;
+                    limb[0][kt][(size_t)t * TILE + k] = (int8_t)a0;
+                    limb[1][kt][(size_t)t * TILE + k] = (int8_t)a1;
+                    limb[2][kt][(size_t)t * TILE + k] = (int8_t)a2;
+                }
 
         const uint16_t* dsw = reinterpret_cast<const uint16_t*>(f.base + dw->scale_offset);
         std::vector<float> down_a((size_t)TOKENS * HIDDEN, 0.0f);
-        std::vector<int32_t> acc_d((size_t)TOKENS * TILE);
+        std::vector<int64_t> acc_d((size_t)TOKENS * TILE);
         for (int nt = 0; nt < 4; ++nt) {
             std::fill(acc_d.begin(), acc_d.end(), 0);
             for (int kt = 0; kt < 12; ++kt) {
                 const int8_t* bb = dB.data() + ((size_t)nt * 12 + kt) * TILE * TILE;
-                auto t0 = std::chrono::steady_clock::now();
-                bool ok = backend.run(TILE, TILE, TILE, dt_tiles[kt].data(), bb, C.data(), &error);
-                auto t1 = std::chrono::steady_clock::now();
-                npu_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-                if (!ok) throw std::runtime_error("npu down: " + error);
+                int64_t limb_sum[(size_t)TILE * TILE] = {0};
+                for (int l = 0; l < 3; ++l) {
+                    auto t0 = std::chrono::steady_clock::now();
+                    bool ok = backend.run(TILE, TILE, TILE, limb[l][kt].data(), bb, C.data(), &error);
+                    auto t1 = std::chrono::steady_clock::now();
+                    npu_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    if (!ok) throw std::runtime_error("npu down limb: " + error);
+                    const int mult = (l == 0) ? 1 : (l == 1) ? 64 : 4096;
+                    for (size_t i = 0; i < (size_t)TILE * TILE; ++i)
+                        limb_sum[i] += (int64_t)C[i] * mult;
+                }
                 for (int t = 0; t < TOKENS; ++t)
                     for (int n = 0; n < TILE; ++n)
                         acc_d[(size_t)t * TILE + n] +=
-                            (int32_t)std::lround((double)C[(size_t)t * TILE + n] * dt_scale[(size_t)t * 12 + kt]);
+                            (int64_t)std::llround((double)limb_sum[(size_t)t * TILE + n] *
+                                                  (double)dt_scale[(size_t)t * 12 + kt]);
             }
             for (int t = 0; t < TOKENS; ++t)
                 for (int n = 0; n < TILE; ++n)
@@ -575,7 +592,7 @@ int main(int argc, char** argv) {
         mean_abs /= (double)REF_T * HIDDEN;
         std::printf("layer2 tokens=%d ref_tokens=%d max_abs=%.6g mean_abs=%.6g\n",
                     TOKENS, REF_T, max_abs, mean_abs);
-                std::printf("pack_ms=%.3f npu_ms=%.3f tok_per_s=%.1f gemm_calls=192\n",
+                std::printf("pack_ms=%.3f npu_ms=%.3f tok_per_s=%.1f gemm_calls=288\n",
                     pack_ms, npu_ms, TOKENS * 1000.0 / npu_ms);
         return 0;
     } catch (const std::exception& e) {
