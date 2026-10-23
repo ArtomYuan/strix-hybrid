@@ -33,6 +33,12 @@ sx-npu-prefill: tools/sx-npu-prefill.cpp src/backends/npu_xrt.cpp $(SX_SRC) incl
 		-o $@ tools/sx-npu-prefill.cpp src/backends/npu_xrt.cpp $(SX_SRC) \
 		-L/opt/xilinx/xrt/lib -lxrt_coreutil -luuid
 
+sx-npu-layer3: tools/sx-npu-layer3.cpp src/backends/npu_xrt.cpp $(SX_SRC) include/sx/npu_backend.h include/sx/format.h
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Iinclude \
+		-I/opt/xilinx/xrt/include \
+		-o $@ tools/sx-npu-layer3.cpp src/backends/npu_xrt.cpp $(SX_SRC) \
+		-L/opt/xilinx/xrt/lib -lxrt_coreutil -luuid
+
 sx-npu-layer2: tools/sx-npu-layer2.cpp src/backends/npu_xrt.cpp $(SX_SRC) include/sx/npu_backend.h include/sx/format.h
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Iinclude \
 		-I/opt/xilinx/xrt/include \
@@ -60,6 +66,6 @@ test: sx-info
 	./sx-info /tmp/test.sx
 
 clean:
-	rm -f sx-info sx-views sx-npu-smoke sx-npu-layer0 sx-npu-layer1 sx-npu-layer2 sx-npu-prefill sx-npu-mlp
+	rm -f sx-info sx-views sx-npu-smoke sx-npu-layer0 sx-npu-layer1 sx-npu-layer2 sx-npu-layer3 sx-npu-prefill sx-npu-mlp
 
 .PHONY: all test clean

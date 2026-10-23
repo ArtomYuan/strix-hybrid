@@ -621,23 +621,44 @@ int main(int argc, char** argv) {
         }
         std::printf("  down_int16    mean_abs=%.6g\n", d16 / ((double)REF_T * HIDDEN));
 
+        for (int t = 0; t < REF_T; ++t) {
+            auto argmax3 = [&](const std::vector<float>& a, const std::vector<float>& r,
+                               int dim, int& idx, double& val, double& av, double& rv) {
+                idx = -1; val = 0; av = 0; rv = 0;
+                for (int i = 0; i < dim; ++i) {
+                    double d = std::fabs((double)a[(size_t)t * dim + i] - (double)r[(size_t)t * dim + i]);
+                    if (d > val) { val = d; idx = i; av = a[(size_t)t * dim + i]; rv = r[(size_t)t * dim + i]; }
+                }
+            };
+            int gi, ui, ai, di; double gv, uv, avv, dv, ga, ua, aa, da, grv, urv, arv, drv;
+            argmax3(gate_raw, gr_raw, INTER, gi, gv, ga, grv);
+            argmax3(up_raw, ur_raw, INTER, ui, uv, ua, urv);
+            argmax3(gate_a, gr, INTER, ai, avv, aa, arv);
+            argmax3(down_a, dr, HIDDEN, di, dv, da, drv);
+            std::printf("  arg t=%d gate[%d]=%.4g/%.4g d=%.4g | up[%d]=%.4g/%.4g d=%.4g | act[%d]=%.4g/%.4g d=%.4g | down[%d]=%.4g/%.4g d=%.4g\n",
+                        t, gi, ga, grv, gv, ui, ua, urv, uv, ai, aa, arv, avv, di, da, drv, dv);
+        }
+
         report("mlp_gate", gate_raw, gr_raw, INTER, REF_T);
         report("mlp_up", up_raw, ur_raw, INTER, REF_T);
         report("mlp_act", gate_a, gr, INTER, REF_T);
         report("mlp_down", down_a, dr, HIDDEN, REF_T);
 
-        double max_abs = 0.0, mean_abs = 0.0;
+        double max_abs = 0.0, mean_abs = 0.0, max_rel = 0.0;
         for (int t = 0; t < REF_T; ++t)
             for (int o = 0; o < HIDDEN; ++o) {
                 double ref = xar[(size_t)t * HIDDEN + o] + dr[(size_t)t * HIDDEN + o];
                 double d = std::fabs((double)out[(size_t)t * HIDDEN + o] - ref);
                 max_abs = std::max(max_abs, d);
+                max_rel = std::max(max_rel, d / std::max(1e-6, std::fabs(ref)));
                 mean_abs += d;
             }
         mean_abs /= (double)REF_T * HIDDEN;
-        std::printf("layer2 tokens=%d ref_tokens=%d max_abs=%.6g mean_abs=%.6g\n",
-                    TOKENS, REF_T, max_abs, mean_abs);
-                std::printf("pack_ms=%.3f npu_ms=%.3f tok_per_s=%.1f gemm_calls=480\n",
+        std::printf("layer2 tokens=%d ref_tokens=%d max_abs=%.6g max_rel=%.6g mean_abs=%.6g\n",
+                    TOKENS, REF_T, max_abs, max_rel, mean_abs);
+                FILE* fout = std::fopen("/tmp/layer2_out.bin", "wb");
+        if (fout) { std::fwrite(out.data(), sizeof(float), out.size(), fout); std::fclose(fout); }
+        std::printf("pack_ms=%.3f npu_ms=%.3f tok_per_s=%.1f gemm_calls=480\n",
                     pack_ms, npu_ms, TOKENS * 1000.0 / npu_ms);
         return 0;
     } catch (const std::exception& e) {
