@@ -667,7 +667,8 @@ int main(int argc, char** argv) {
                 for (int t = 0; t < TOKENS; ++t)
             for (int i = 0; i < HIDDEN; ++i)
                 out[(size_t)t * HIDDEN + i] = xar[(size_t)t * HIDDEN + i] + dr[(size_t)t * HIDDEN + i];
-        std::string out_path = "/tmp/layer" + std::to_string(layer) + "_out.bin";
+        std::string out_path = (argc > 6) ? argv[6]
+            : ("/tmp/layer" + std::to_string(layer) + "_out.bin");
         FILE* fout = std::fopen(out_path.c_str(), "wb");
         if (fout) { std::fwrite(out.data(), sizeof(float), out.size(), fout); std::fclose(fout); }
         std::printf("pack_ms=%.3f npu_ms=%.3f tok_per_s=%.1f gemm_calls=480\n",
