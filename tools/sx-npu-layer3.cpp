@@ -656,7 +656,9 @@ int main(int argc, char** argv) {
         mean_abs /= (double)REF_T * HIDDEN;
         std::printf("layer3 tokens=%d ref_tokens=%d max_abs=%.6g max_rel=%.6g mean_abs=%.6g\n",
                     TOKENS, REF_T, max_abs, max_rel, mean_abs);
-                std::printf("pack_ms=%.3f npu_ms=%.3f tok_per_s=%.1f gemm_calls=480\n",
+                FILE* fout = std::fopen("/tmp/layer3_out.bin", "wb");
+        if (fout) { std::fwrite(out.data(), sizeof(float), out.size(), fout); std::fclose(fout); }
+        std::printf("pack_ms=%.3f npu_ms=%.3f tok_per_s=%.1f gemm_calls=480\n",
                     pack_ms, npu_ms, TOKENS * 1000.0 / npu_ms);
         return 0;
     } catch (const std::exception& e) {
