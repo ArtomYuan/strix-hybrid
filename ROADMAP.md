@@ -47,9 +47,11 @@ Gate:
 
 **P2a complete:** Qwen3-1.7B converted to `.sx` (311 tensors, 2.04 GB). GPU layer-0 RMSNorm + QKV runs from the pinned arena with `max_abs=2.15e-06` against a CPU reference. See `docs/bench/p2-qwen3-1.7b-layer0.md`.
 
-**P2b blocked:** NPU layer-0 cannot run yet. XRT 2.25.37 loads the IRON xclbin but the kernel returns status 8; XRT 2.21.75 userspace sees zero devices. IRON v1.4.4 has no matching wheel.
+**P2b in progress:** NPU backend baseline passes with `xrt::run`. The engine-side smoke `sx-npu-smoke` runs `single_core / 512x512x512_32x64x32` with `max_abs=0` and `nonzero_ref=217073`. The next step is `.sx` layer-0 weights on this backend.
 
-Decision: [0001](docs/decisions/0001-npu-runtime-path.md) — bootstrap with XRT hwctx + own `EXEC_CMD`, then replace XRT with direct DRM.
+Stage B (`EXEC_CMD` without `xrt::run`) stays under `bench/npu/` as a research branch. It is not on the critical path.
+
+Decision: [0001](docs/decisions/0001-npu-runtime-path.md) — keep XRT `xrt::run` as the first NPU backend; Stage B is a research branch for a future direct-DRM backend.
 
 Deliverables:
 
