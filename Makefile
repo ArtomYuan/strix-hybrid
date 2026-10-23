@@ -21,6 +21,12 @@ sx-npu-smoke: tools/sx-npu-smoke.cpp src/backends/npu_xrt.cpp include/sx/npu_bac
 		-o $@ tools/sx-npu-smoke.cpp src/backends/npu_xrt.cpp \
 		-L/opt/xilinx/xrt/lib -lxrt_coreutil -luuid
 
+sx-npu-layer0: tools/sx-npu-layer0.cpp src/backends/npu_xrt.cpp $(SX_SRC) include/sx/npu_backend.h include/sx/format.h
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Iinclude \
+		-I/opt/xilinx/xrt/include \
+		-o $@ tools/sx-npu-layer0.cpp src/backends/npu_xrt.cpp $(SX_SRC) \
+		-L/opt/xilinx/xrt/lib -lxrt_coreutil -luuid
+
 sx-layer0: $(SX_VIEWS_SRC) tools/sx-layer0.cpp include/sx/format.h include/sx/views.h
 	hipcc -std=c++17 -O2 -DSX_WITH_HIP -Iinclude \
 		-o $@ $(SX_VIEWS_SRC) tools/sx-layer0.cpp
@@ -30,6 +36,6 @@ test: sx-info
 	./sx-info /tmp/test.sx
 
 clean:
-	rm -f sx-info sx-views sx-npu-smoke
+	rm -f sx-info sx-views sx-npu-smoke sx-npu-layer0
 
 .PHONY: all test clean

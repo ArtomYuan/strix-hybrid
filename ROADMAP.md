@@ -47,7 +47,7 @@ Gate:
 
 **P2a complete:** Qwen3-1.7B converted to `.sx` (311 tensors, 2.04 GB). GPU layer-0 RMSNorm + QKV runs from the pinned arena with `max_abs=2.15e-06` against a CPU reference. See `docs/bench/p2-qwen3-1.7b-layer0.md`.
 
-**P2b in progress:** NPU backend baseline passes with `xrt::run`. The engine-side smoke `sx-npu-smoke` runs `single_core / 512x512x512_32x64x32` with `max_abs=0` and `nonzero_ref=217073`. The next step is `.sx` layer-0 weights on this backend.
+**P2b in progress:** NPU backend baseline passes with `xrt::run`. `sx-npu-layer0` reads `.sx` directly and runs layer-0 RMSNorm + QKV on the NPU through 32 tiled `512x512x512` GEMMs, with `mean_abs` around `3.7e-3` to `3.9e-3` and `82.6 ms` total. The next step is the rest of layer 0 (attention/KV) and then a prefill-shaped kernel.
 
 Stage B (`EXEC_CMD` without `xrt::run`) stays under `bench/npu/` as a research branch. It is not on the critical path.
 
