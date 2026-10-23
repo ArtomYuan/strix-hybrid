@@ -381,6 +381,17 @@ int main(int argc, char** argv) {
         mean_abs /= (double)REF_T * HIDDEN;
         std::printf("layer0 tokens=%d ref_tokens=%d max_abs=%.6g mean_abs=%.6g\n",
                     TOKENS, REF_T, max_abs, mean_abs);
+        FILE* fo = std::fopen("/tmp/layer0_out.bin", "wb");
+        if (fo) { std::fwrite(out.data(), sizeof(float), out.size(), fo); std::fclose(fo); }
+        FILE* fr = std::fopen("/tmp/layer0_ref.bin", "wb");
+        if (fr) {
+            std::vector<float> ref8((size_t)REF_T * HIDDEN);
+            for (int t = 0; t < REF_T; ++t)
+                for (int i = 0; i < HIDDEN; ++i)
+                    ref8[(size_t)t * HIDDEN + i] = xar[(size_t)t * HIDDEN + i] + dr[(size_t)t * HIDDEN + i];
+            std::fwrite(ref8.data(), sizeof(float), ref8.size(), fr);
+            std::fclose(fr);
+        }
         std::printf("pack_ms=%.3f npu_ms=%.3f tok_per_s=%.1f gemm_calls=192\n",
                     pack_ms, npu_ms, TOKENS * 1000.0 / npu_ms);
         return 0;
