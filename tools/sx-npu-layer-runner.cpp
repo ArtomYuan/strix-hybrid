@@ -339,34 +339,43 @@ int main(int argc, char** argv) {
             }
         };
 
+        auto make_limbs = [&](const std::vector<float>& src, int kt_count,
+                             std::vector<std::vector<int8_t>>* limbs,
+                             std::vector<float>& scale) {
+            scale.assign((size_t)TOKENS * kt_count, 0.0f);
+            for (int l = 0; l < 3; ++l) limbs[l].resize(kt_count);
+            for (int kt = 0; kt < kt_count; ++kt)
+                for (int l = 0; l < 3; ++l) limbs[l][kt].assign((size_t)TILE * TILE, 0);
+            for (int t = 0; t < TOKENS; ++t)
+                for (int kt = 0; kt < kt_count; ++kt) {
+                    float amax = 0.0f;
+                    for (int k = 0; k < TILE; ++k)
+                        amax = std::max(amax, std::fabs(src[(size_t)t * HIDDEN + kt * TILE + k]));
+                    float sc = std::max(amax, 1e-12f) / 32767.0f;
+                    scale[(size_t)t * kt_count + kt] = sc;
+                    for (int k = 0; k < TILE; ++k) {
+                        int v = (int)std::lround(src[(size_t)t * HIDDEN + kt * TILE + k] / sc);
+                        int a0 = v % 64; v /= 64;
+                        int a1 = v % 64; v /= 64;
+                        int a2 = v;
+                        limbs[0][kt][(size_t)t * TILE + k] = (int8_t)a0;
+                        limbs[1][kt][(size_t)t * TILE + k] = (int8_t)a1;
+                        limbs[2][kt][(size_t)t * TILE + k] = (int8_t)a2;
+                    }
+                }
+        };
+
         std::vector<float> norm_a, norm_r;
         rmsnorm(x, g1, norm_a, TOKENS, HIDDEN, EPS);
         rmsnorm(x, g1, norm_r, TOKENS, HIDDEN, EPS);
-        std::vector<float> a_tile_scale((size_t)TOKENS * 4);
-        std::vector<int8_t> a_tile_q((size_t)TOKENS * HIDDEN);
-        for (int t = 0; t < TOKENS; ++t)
-            for (int kt = 0; kt < 4; ++kt) {
-                float amax = 0.0f;
-                for (int k = 0; k < TILE; ++k)
-                    amax = std::max(amax, std::fabs(norm_a[(size_t)t * HIDDEN + kt * TILE + k]));
-                float sc = std::max(amax, 1e-12f) / 127.0f;
-                a_tile_scale[(size_t)t * 4 + kt] = sc;
-                for (int k = 0; k < TILE; ++k)
-                    a_tile_q[(size_t)t * HIDDEN + kt * TILE + k] =
-                        (int8_t)std::lround(norm_a[(size_t)t * HIDDEN + kt * TILE + k] / sc);
-            }
-        std::vector<std::vector<int8_t>> a_tiles(4);
-        for (int kt = 0; kt < 4; ++kt) {
-            a_tiles[kt].assign((size_t)TILE * TILE, 0);
-            for (int t = 0; t < TOKENS; ++t)
-                for (int k = 0; k < TILE; ++k)
-                    a_tiles[kt][(size_t)t * TILE + k] = a_tile_q[(size_t)t * HIDDEN + kt * TILE + k];
-        }
+        std::vector<float> a_scale;
+        std::vector<std::vector<int8_t>> a_limbs[3];
+        make_limbs(norm_a, 4, a_limbs, a_scale);
 
         std::vector<float> qa, ka, va;
-        run_tiled(qB, 2048, a_tiles, 4, a_tile_scale, qs, qa);
-        run_tiled(kB, 1024, a_tiles, 4, a_tile_scale, ks, ka);
-        run_tiled(vB, 1024, a_tiles, 4, a_tile_scale, vs, va);
+        run_tiled_multi(qB, 2048, a_limbs, 4, a_scale, qs, qa);
+        run_tiled_multi(kB, 1024, a_limbs, 4, a_scale, ks, ka);
+        run_tiled_multi(vB, 1024, a_limbs, 4, a_scale, vs, va);
 
         auto qa_raw = qa;
         auto ka_raw = ka;
@@ -376,28 +385,11 @@ int main(int argc, char** argv) {
         rope(ka, TOKENS, 8, 128, 1000000.0f);
         auto attn_a = attention(qa, ka, va, TOKENS, 16, 8, 128);
 
-        std::vector<float> attn_tile_scale((size_t)TOKENS * 4);
-        std::vector<int8_t> attn_tile_q((size_t)TOKENS * HIDDEN);
-        for (int t = 0; t < TOKENS; ++t)
-            for (int kt = 0; kt < 4; ++kt) {
-                float amax = 0.0f;
-                for (int k = 0; k < TILE; ++k)
-                    amax = std::max(amax, std::fabs(attn_a[(size_t)t * HIDDEN + kt * TILE + k]));
-                float sc = std::max(amax, 1e-12f) / 127.0f;
-                attn_tile_scale[(size_t)t * 4 + kt] = sc;
-                for (int k = 0; k < TILE; ++k)
-                    attn_tile_q[(size_t)t * HIDDEN + kt * TILE + k] =
-                        (int8_t)std::lround(attn_a[(size_t)t * HIDDEN + kt * TILE + k] / sc);
-            }
-        std::vector<std::vector<int8_t>> attn_tiles(4);
-        for (int kt = 0; kt < 4; ++kt) {
-            attn_tiles[kt].assign((size_t)TILE * TILE, 0);
-            for (int t = 0; t < TOKENS; ++t)
-                for (int k = 0; k < TILE; ++k)
-                    attn_tiles[kt][(size_t)t * TILE + k] = attn_tile_q[(size_t)t * HIDDEN + kt * TILE + k];
-        }
+        std::vector<float> attn_scale;
+        std::vector<std::vector<int8_t>> attn_limbs[3];
+        make_limbs(attn_a, 4, attn_limbs, attn_scale);
         std::vector<float> oa;
-        run_tiled(oB, 2048, attn_tiles, 4, attn_tile_scale, os, oa);
+        run_tiled_multi(oB, 2048, attn_limbs, 4, attn_scale, os, oa);
 
         std::vector<float> xa((size_t)TOKENS * HIDDEN);
         for (int t = 0; t < TOKENS; ++t)
@@ -687,7 +679,7 @@ int main(int argc, char** argv) {
                 std::string out_path = "/tmp/layer" + std::to_string(layer) + "_out.bin";
         FILE* fout = std::fopen(out_path.c_str(), "wb");
         if (fout) { std::fwrite(out.data(), sizeof(float), out.size(), fout); std::fclose(fout); }
-        std::printf("pack_ms=%.3f npu_ms=%.3f tok_per_s=%.1f gemm_calls=480\n",
+        std::printf("pack_ms=%.3f npu_ms=%.3f tok_per_s=%.1f gemm_calls=576\n",
                     pack_ms, npu_ms, TOKENS * 1000.0 / npu_ms);
         return 0;
     } catch (const std::exception& e) {
