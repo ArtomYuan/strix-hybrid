@@ -121,10 +121,22 @@ void rope(std::vector<float>& x, int tokens, int heads, int head_dim, float thet
                 float freq = 1.0f / std::pow(theta, (2.0f * i) / head_dim);
                 float angle = (float)t * freq;
                 float c = std::cos(angle), s = std::sin(angle);
-                float x0 = base[2 * i], x1 = base[2 * i + 1];
-                base[2 * i] = x0 * c - x1 * s;
-                base[2 * i + 1] = x0 * s + x1 * c;
+                float x0 = base[i], x1 = base[i + head_dim / 2];
+                base[i] = x0 * c - x1 * s;
+                base[i + head_dim / 2] = x0 * s + x1 * c;
             }
+        }
+}
+
+void qk_norm(std::vector<float>& x, int tokens, int heads, int hd,
+             const float* w, float eps) {
+    for (int t = 0; t < tokens; ++t)
+        for (int h = 0; h < heads; ++h) {
+            float* base = x.data() + ((size_t)t * heads + h) * hd;
+            float ss = 0.0f;
+            for (int d = 0; d < hd; ++d) ss += base[d] * base[d];
+            float inv = 1.0f / std::sqrt(ss / hd + eps);
+            for (int d = 0; d < hd; ++d) base[d] = base[d] * inv * w[d];
         }
 }
 
@@ -215,12 +227,16 @@ int main(int argc, char** argv) {
         const sx::Tensor* kw = tensor(prefix + "self_attn.k_proj.weight");
         const sx::Tensor* vw = tensor(prefix + "self_attn.v_proj.weight");
         const sx::Tensor* ow = tensor(prefix + "self_attn.o_proj.weight");
+        const sx::Tensor* qn = tensor(prefix + "self_attn.q_norm.weight");
+        const sx::Tensor* kn = tensor(prefix + "self_attn.k_norm.weight");
         const sx::Tensor* gw = tensor(prefix + "mlp.gate_proj.weight");
         const sx::Tensor* uw = tensor(prefix + "mlp.up_proj.weight");
         const sx::Tensor* dw = tensor(prefix + "mlp.down_proj.weight");
 
         const float* g1 = reinterpret_cast<const float*>(f.base + gamma1->data_offset);
         const float* g2 = reinterpret_cast<const float*>(f.base + gamma2->data_offset);
+        const float* qnw = reinterpret_cast<const float*>(f.base + qn->data_offset);
+        const float* knw = reinterpret_cast<const float*>(f.base + kn->data_offset);
         const int8_t* qq = reinterpret_cast<const int8_t*>(f.base + qw->data_offset);
         const int8_t* kq = reinterpret_cast<const int8_t*>(f.base + kw->data_offset);
         const int8_t* vq = reinterpret_cast<const int8_t*>(f.base + vw->data_offset);
@@ -354,6 +370,8 @@ int main(int argc, char** argv) {
 
         auto qa_raw = qa;
         auto ka_raw = ka;
+        qk_norm(qa, TOKENS, 16, 128, qnw, EPS);
+        qk_norm(ka, TOKENS, 8, 128, knw, EPS);
         rope(qa, TOKENS, 16, 128, 1000000.0f);
         rope(ka, TOKENS, 8, 128, 1000000.0f);
         auto attn_a = attention(qa, ka, va, TOKENS, 16, 8, 128);
@@ -536,6 +554,8 @@ int main(int argc, char** argv) {
         report("qkv_q", qa_raw, qr, 2048, REF_T);
         report("qkv_k", ka_raw, kr, 1024, REF_T);
         report("qkv_v", va, vr, 1024, REF_T);
+        qk_norm(qr, REF_T, 16, 128, qnw, EPS);
+        qk_norm(kr, REF_T, 8, 128, knw, EPS);
         rope(qr, REF_T, 16, 128, 1000000.0f);
         rope(kr, REF_T, 8, 128, 1000000.0f);
         auto attn_r = attention(qr, kr, vr, REF_T, 16, 8, 128);

@@ -348,6 +348,8 @@ int main(int argc, char** argv) {
         }
         rmean /= (double)oa.size();
         std::printf("residual tokens=%d max_abs=%.6g mean_abs=%.6g\n", TOKENS, rmax, rmean);
+        // NOTE: MLP reference is added separately; this pass only checks the NPU path runs.
+
         double pack_ms = std::chrono::duration<double, std::milli>(t_pack1 - t_pack0).count();
         std::printf("pack_ms=%.3f npu_ms=%.3f tokens=%d tok_per_s=%.1f gemm_calls=48\n",
                     pack_ms, npu_call_ms, TOKENS, TOKENS * 1000.0 / npu_call_ms);
