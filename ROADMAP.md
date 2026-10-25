@@ -116,3 +116,15 @@ Gate:
 - results reproduce on a clean machine;
 - no regression after reboot;
 - documented limits and fallback.
+
+
+## Revised execution order (2026-10-25)
+
+```text
+Step 0  freeze baseline: per-channel .sx + HF golden + 5.24%
+Step 1  weight quantization: GPTQ/AWQ or fixed group path
+Step 2  per-layer calibration
+Step 3  move ops to NPU: research only until QDS completion is fixed
+```
+
+The NPU compute path is at 0.16% vs the CPU reference. The remaining single-layer error is `.sx` int8 weight quantization. Calibration contributes ~10%; softmax/eltwise are blocked by QDS wait/completion.
