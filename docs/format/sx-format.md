@@ -87,3 +87,7 @@ A direct `mmap` of the file cannot be imported by XRT: file-backed pages are rej
 - `version` is the container version, not the model version.
 - New optional fields go in `reserved`; a breaking change bumps `version`.
 - A v1 loader must reject unknown major versions.
+
+## Naming of `.sx`
+
+`.sx` is the project-local container suffix. The format magic is `SXH1` (SX Header v1). The repository does not document an expansion of "SX"; earlier statements that it stands for "Strix Hybrid" were inference, not a recorded decision. Treat the suffix as project-defined until an explicit definition is added here.
