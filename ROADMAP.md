@@ -2,6 +2,17 @@
 
 **Goal:** a Strix Halo-native inference engine with NPU + GPU, a single `.sx` model format, and one load.
 
+**Role split:**
+
+```text
+NPU   prefill GEMM; target: second prefill pool
+GPU   decode: GEMM, attention, KV
+CPU   scheduling, tokenization, data movement, fallback
+KV    shared arena between NPU and GPU
+```
+
+CPU attention is a prototype fallback, not the target. The second prefill pool requires its own request queue and complete KV export; it is not implemented yet.
+
 **Rule:** each phase ends with a concrete artifact and a measurable gate. Constraints from P0 are inputs, not stop signs.
 
 ## P0 — constraints and toolchain — COMPLETE
