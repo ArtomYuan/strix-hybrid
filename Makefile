@@ -1,13 +1,16 @@
 CXX ?= g++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Iinclude
 
-SX_SRC := src/sx/loader.cpp
+SX_SRC := src/sx/loader.cpp src/sx/kv_cache.cpp
 SX_VIEWS_SRC := src/sx/loader.cpp src/sx/views.cpp
 
 all: sx-info sx-views
 
 sx-info: $(SX_SRC) tools/sx-info.cpp include/sx/format.h
 	$(CXX) $(CXXFLAGS) -o $@ $(SX_SRC) tools/sx-info.cpp
+
+sx-kv-info: $(SX_SRC) tools/sx-kv-info.cpp include/sx/kv_cache.h
+	$(CXX) $(CXXFLAGS) -o $@ $(SX_SRC) tools/sx-kv-info.cpp
 
 sx-views: $(SX_VIEWS_SRC) tools/sx-views.cpp include/sx/format.h include/sx/views.h
 	hipcc -std=c++17 -O2 -DSX_WITH_HIP -DSX_WITH_XRT -Iinclude \

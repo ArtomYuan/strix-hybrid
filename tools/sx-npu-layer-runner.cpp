@@ -1,5 +1,6 @@
 #include "sx/format.h"
 #include "sx/npu_backend.h"
+#include "sx/kv_cache.h"
 
 #include <algorithm>
 #include <chrono>
@@ -384,10 +385,8 @@ int main(int argc, char** argv) {
         rope(qa, TOKENS, 16, 128, 1000000.0f);
         rope(ka, TOKENS, 8, 128, 1000000.0f);
         if (const char* kvdir = std::getenv("SX_KV_DIR")) {
-            std::string kp = std::string(kvdir) + "/layer" + std::to_string(layer) + "_k.bin";
-            std::string vp = std::string(kvdir) + "/layer" + std::to_string(layer) + "_v.bin";
-            if (FILE* fk = std::fopen(kp.c_str(), "wb")) { std::fwrite(ka.data(), sizeof(float), ka.size(), fk); std::fclose(fk); }
-            if (FILE* fv = std::fopen(vp.c_str(), "wb")) { std::fwrite(va.data(), sizeof(float), va.size(), fv); std::fclose(fv); }
+            std::string kp = std::string(kvdir) + "/layer" + std::to_string(layer) + ".kv";
+            sx::save_kv(kp, layer, ka, va, TOKENS, 8, 128);
         }
         auto attn_a = attention(qa, ka, va, TOKENS, 16, 8, 128);
 
