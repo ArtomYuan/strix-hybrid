@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from safetensors import safe_open
+from safetensors.torch import load_file
 
 MAGIC = 0x31485853
 VERSION = 1
@@ -60,6 +61,7 @@ def main():
     ap.add_argument("model_dir")
     ap.add_argument("output")
     ap.add_argument("--limit-tensors", type=int, default=0, help="debug: only first N tensors")
+    ap.add_argument("--gptq-dir", default="", help="directory with layerN.safetensors GPTQ shards")
     args = ap.parse_args()
 
     model_dir = Path(args.model_dir)
@@ -76,10 +78,23 @@ def main():
     records = []
     blobs = []
     for i, name in enumerate(names):
-        shard = model_dir / weight_map[name]
-        with safe_open(str(shard), framework="pt", device="cpu") as f:
-            t = f.get_tensor(name)
-        arr = t.float().numpy()
+        arr = None
+        if args.gptq_dir and name.startswith("model.layers."):
+            parts = name.split(".")
+            L = int(parts[2])
+            key = ".".join(parts[3:])
+            gp = Path(args.gptq_dir) / ("layer%d.safetensors" % L)
+            if gp.exists():
+                shard_t = load_file(str(gp))
+                if key in shard_t:
+                    arr = shard_t[key].float().numpy()
+                elif key.endswith(".weight") and key[:-7] in shard_t:
+                    arr = shard_t[key[:-7]].float().numpy()
+        if arr is None:
+            shard = model_dir / weight_map[name]
+            with safe_open(str(shard), framework="pt", device="cpu") as f:
+                t = f.get_tensor(name)
+            arr = t.float().numpy()
         if arr.ndim == 2 and "norm" not in name and "layernorm" not in name:
             q, scales = quantize_int8(arr)
             records.append({
