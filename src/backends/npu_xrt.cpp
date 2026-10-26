@@ -37,7 +37,12 @@ bool NpuXrtBackend::open(const std::string& xclbin_path,
     std::fclose(f);
     if (got != (size_t)bytes) { if (error) *error = "read insts failed"; return false; }
 
-    impl_->device = xrt::device(0);
+    bool found = false;
+    for (unsigned i = 0; i < 8; ++i) {
+      try { impl_->device = xrt::device(i); found = true; break; }
+      catch (...) { }
+    }
+    if (!found) { if (error) *error = "no NPU device"; return false; }
     impl_->xclbin = xrt::xclbin(xclbin_path);
     impl_->device.register_xclbin(impl_->xclbin);
     impl_->context = xrt::hw_context(impl_->device, impl_->xclbin.get_uuid());
