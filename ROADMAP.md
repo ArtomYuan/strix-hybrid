@@ -102,16 +102,19 @@ Done:
 - PD-separated prefill/decode workers; two requests ~30 s vs ~58 s serial;
 - scheduler telemetry, cooperative cancel, per-request cleanup, flock, SIGTERM
   drain;
-- short prompt: first=444, tokens `64721 11 323`, e2e **21.47 s** (was 33.7 s);
-  16/16 greedy tokens match the GPU prefill reference.
+- short prompt: first=444, tokens `64721 11 323`, e2e **21.40 s** (was 33.7 s);
+  16/16 greedy tokens match the GPU prefill reference;
+- `sx-npu-all` timing is itemised: 512 tokens / 28 layers = 6.63 s wall
+  (NPU calls 3.48 s, host ops 2.73 s, HIP attention 0.41 s, unaccounted 0.019 %);
+  the 20.6 s `npu` stage is CRC validation 13.49 s + 28 layers 6.63 s + 0.4 s.
 
 Blocked:
 
 - multi-sequence decode: `llama_state_seq_set_data` requires `n_stream` to match `n_seq_max`; SKV1 is single-stream. A two-stream state would duplicate cells and K/V.
 
 Next: move the whole-file `.sx` CRC validation out of the per-request
-`sx-npu-all` path (~13.2 s of the 20.5 s npu stage); then 512-token prompt
-measurements.
+`sx-npu-all` path (measured 13.49 s of the 20.6 s npu stage; this round only
+measured, no optimisation); then engine measurements for a full 512-token prompt.
 
 ## P3 — full Qwen3-1.7B prefill/decode split
 
