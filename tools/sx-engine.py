@@ -13,6 +13,7 @@ decode of request N. Each request uses its own KV/state paths.
 import json
 import queue
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -45,14 +46,16 @@ def prefill_worker():
         t0 = time.time()
         tag = uuid.uuid4().hex[:8]
         kv_remote = f"/tmp/engine_{tag}_kv"
+        hidden_remote = f"/tmp/engine_{tag}_hidden.bin"
         state_remote = f"/tmp/engine_{tag}_state.bin"
         state_local = f"/tmp/engine_{tag}_state.bin"
         layer_local = f"/tmp/engine_{tag}_layer27.bin"
         try:
+            sh(f"scp -q {hidden} {B}:{hidden_remote}")
             sh(f"ssh -n {B} 'rm -rf {kv_remote} && mkdir -p {kv_remote} && cd {SX} && "
                f"LD_LIBRARY_PATH=/opt/xilinx/xrt/lib:/opt/rocm/lib SX_ALL=1 "
                f"SX_PACK_CACHE=/tmp/sx_pack_old SX_KV_DIR={kv_remote} "
-               f"./sx-npu-all {MODEL} {XCLBIN} {INSTS} 0 {hidden} >/dev/null'")
+               f"./sx-npu-all {MODEL} {XCLBIN} {INSTS} 0 {hidden_remote} >/dev/null'")
             sh(f"ssh -n {B} 'cd {SX} && python3 tools/skv-to-state.py {kv_remote} {state_remote} >/dev/null'")
             sh(f"scp -q {B}:/tmp/layer27_out.bin {layer_local}")
             out = sh(f"{PY_A} {SX}/tools/first-token.py /home/user/models/Qwen3-1.7B {layer_local} -1")
@@ -101,7 +104,12 @@ def main():
         try:
             req = json.loads(line)
             rid = req.get("id", str(int(time.time()*1000)))
-            prefill_q.put_nowait((rid, req["hidden"], int(req.get("n", 16))))
+            hidden = req.get("hidden")
+            if not hidden:
+                hidden = f"/tmp/engine_prompt_{rid}.bin"
+                sh(f"{PY_A} {SX}/tools/prompt-hidden.py /home/user/models/Qwen3-1.7B "
+                   f"{shlex.quote(req['prompt'])} {hidden} 512")
+            prefill_q.put_nowait((rid, hidden, int(req.get("n", 16))))
         except queue.Full:
             print(json.dumps({"id": req.get("id"), "status": "busy", "error": "prefill queue full"}), flush=True)
         except Exception as e:
