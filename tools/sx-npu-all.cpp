@@ -79,6 +79,28 @@ std::vector<std::vector<int8_t>> activation_tiles(const std::vector<int8_t>& q, 
     return tiles;
 }
 
+
+std::vector<int8_t> pack_cached(const int8_t* w, int out_dim, int in_dim, int tile,
+                                const std::string& tag, const std::string& cache_dir) {
+    const size_t n = (size_t)out_dim * in_dim;
+    if (!cache_dir.empty()) {
+        const std::string path = cache_dir + "/" + tag + ".bin";
+        std::FILE* f = std::fopen(path.c_str(), "rb");
+        if (f) {
+            std::vector<int8_t> out(n);
+            bool ok = std::fread(out.data(), 1, n, f) == n;
+            std::fclose(f);
+            if (ok) return out;
+        }
+    }
+    auto out = pack_weight(w, out_dim, in_dim, tile);
+    if (!cache_dir.empty()) {
+        std::FILE* f = std::fopen((cache_dir + "/" + tag + ".bin").c_str(), "wb");
+        if (f) { std::fwrite(out.data(), 1, n, f); std::fclose(f); }
+    }
+    return out;
+}
+
 void run_gemm(sx::NpuXrtBackend& backend,
               const std::vector<std::vector<int8_t>>& at,
               const std::vector<int8_t>& b,
@@ -200,6 +222,9 @@ int main(int argc, char** argv) {
     const bool all = std::getenv("SX_ALL") != nullptr;
     const int layer_begin = all ? 0 : std::atoi(argv[4]);
     const int layer_end = all ? 28 : layer_begin + 1;
+    const char* cache_env = std::getenv("SX_PACK_CACHE");
+    const std::string cache_dir = cache_env ? cache_env : "";
+    const std::string cache_tag = std::to_string(std::hash<std::string>{}(argv[1]) % 1000000);
     sx::File f;
     auto backend = std::make_unique<sx::NpuXrtBackend>();
     std::string error;
@@ -269,13 +294,13 @@ int main(int argc, char** argv) {
 
         double npu_ms = 0.0, pack_ms = 0.0;
         auto t_pack0 = std::chrono::steady_clock::now();
-        auto qB = pack_weight(qq, 2048, HIDDEN, TILE);
-        auto kB = pack_weight(kq, 1024, HIDDEN, TILE);
-        auto vB = pack_weight(vq, 1024, HIDDEN, TILE);
-        auto oB = pack_weight(oq, 2048, HIDDEN, TILE);
-        auto gB = pack_weight(reinterpret_cast<const int8_t*>(f.base + gw->data_offset), INTER, HIDDEN, TILE);
-        auto uB = pack_weight(reinterpret_cast<const int8_t*>(f.base + uw->data_offset), INTER, HIDDEN, TILE);
-        auto dB = pack_weight(reinterpret_cast<const int8_t*>(f.base + dw->data_offset), HIDDEN, INTER, TILE);
+        auto qB = pack_cached(qq, 2048, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_q", cache_dir);
+        auto kB = pack_cached(kq, 1024, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_k", cache_dir);
+        auto vB = pack_cached(vq, 1024, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_v", cache_dir);
+        auto oB = pack_cached(oq, 2048, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_o", cache_dir);
+        auto gB = pack_cached(reinterpret_cast<const int8_t*>(f.base + gw->data_offset), INTER, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_g", cache_dir);
+        auto uB = pack_cached(reinterpret_cast<const int8_t*>(f.base + uw->data_offset), INTER, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_u", cache_dir);
+        auto dB = pack_cached(reinterpret_cast<const int8_t*>(f.base + dw->data_offset), HIDDEN, INTER, TILE, cache_tag + "_" + std::to_string(layer) + "_d", cache_dir);
         auto t_pack1 = std::chrono::steady_clock::now();
         pack_ms += std::chrono::duration<double, std::milli>(t_pack1 - t_pack0).count();
 
