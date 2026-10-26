@@ -386,7 +386,7 @@ int main(int argc, char** argv) {
 for (int t = 0; t < TOKENS; ++t)
                         for (int nn = 0; nn < TILE; ++nn)
                             acc64[(size_t)t * TILE + nn] +=
-                                (int64_t)std::llround((double)limb_sum[(size_t)t * TILE + nn] *
+                                (int64_t)((double)limb_sum[(size_t)t * TILE + nn] *
                                                       (double)scale[(size_t)t * kt_count + kt]);
                 }
                 auto h1 = std::chrono::steady_clock::now();
@@ -575,7 +575,7 @@ for (int t = 0; t < TOKENS; ++t)
                 for (int t = 0; t < TOKENS; ++t)
                     for (int n = 0; n < TILE; ++n)
                         acc_d[(size_t)t * TILE + n] +=
-                            (int64_t)std::llround((double)limb_sum[(size_t)t * TILE + n] *
+                            (int64_t)((double)limb_sum[(size_t)t * TILE + n] *
                                                   (double)dt_scale[(size_t)t * 12 + kt]);
             }
             for (int t = 0; t < TOKENS; ++t)
