@@ -33,6 +33,7 @@ def read_kv(path):
 def main():
     src = Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/kv3")
     out = Path(sys.argv[2] if len(sys.argv) > 2 else "/tmp/skv_state.bin")
+    tokens = int(sys.argv[3]) if len(sys.argv) > 3 else TOKENS
     ks, vs = [], []
     for i in range(LAYERS):
         k, v = read_kv(src / f"layer{i}.kv")
@@ -43,16 +44,16 @@ def main():
     buf = bytearray()
     buf += struct.pack("<Ii", MAGIC, 0)       # seq_id 0
     buf += struct.pack("<I", 1)               # n_stream
-    buf += struct.pack("<I", TOKENS)          # cell_count
-    for pos in range(TOKENS):
+    buf += struct.pack("<I", tokens)          # cell_count
+    for pos in range(tokens):
         buf += struct.pack("<iIi", pos, 1, 0) # pos, n_seq_id, seq_id
     buf += struct.pack("<4I", 0, LAYERS, 0, 0)  # v_trans, n_layer, n_rot_k, n_rot_v
     for k in ks:
         buf += struct.pack("<iQ", F32, KV_EMBD * 4)
-        buf += k
+        buf += k[:tokens * KV_EMBD * 4]
     for v in vs:
         buf += struct.pack("<iQ", F32, KV_EMBD * 4)
-        buf += v
+        buf += v[:tokens * KV_EMBD * 4]
     out.write_bytes(buf)
     print("wrote", out, len(buf), "bytes")
 

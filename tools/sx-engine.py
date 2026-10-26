@@ -41,7 +41,7 @@ def prefill_worker():
         item = prefill_q.get()
         if item is None:
             prefill_q.task_done(); return
-        rid, hidden, n, first_row = item
+        rid, hidden, n, first_row, pos0 = item
         print(f"[prefill] start {rid}", flush=True)
         t0 = time.time()
         tag = uuid.uuid4().hex[:8]
@@ -56,14 +56,14 @@ def prefill_worker():
                f"LD_LIBRARY_PATH=/opt/xilinx/xrt/lib:/opt/rocm/lib SX_ALL=1 "
                f"SX_PACK_CACHE=/tmp/sx_pack_old SX_KV_DIR={kv_remote} "
                f"./sx-npu-all {MODEL} {XCLBIN} {INSTS} 0 {hidden_remote} >/dev/null'")
-            sh(f"ssh -n {B} 'cd {SX} && python3 tools/skv-to-state.py {kv_remote} {state_remote} >/dev/null'")
+            sh(f"ssh -n {B} 'cd {SX} && python3 tools/skv-to-state.py {kv_remote} {state_remote} {pos0 if pos0 < 512 else 512} >/dev/null'")
             sh(f"scp -q {B}:/tmp/layer27_out.bin {layer_local}")
             out = sh(f"{PY_A} {SX}/tools/first-token.py /home/user/models/Qwen3-1.7B {layer_local} {first_row}")
             first = int(re.search(r"first_token\s+(\d+)", out).group(1))
             sh(f"scp -q {B}:{state_remote} {state_local}")
             prefill_s = round(time.time() - t0, 2)
             print(f"[prefill] done {rid} {prefill_s}s", flush=True)
-            decode_q.put((rid, n, first, state_local, tag, prefill_s))
+            decode_q.put((rid, n, first, state_local, tag, prefill_s, pos0))
         except Exception as e:
             print(json.dumps({"id": rid, "status": "error", "stage": "prefill", "error": str(e)}), flush=True)
         finally:
@@ -74,14 +74,14 @@ def decode_worker():
         item = decode_q.get()
         if item is None:
             decode_q.task_done(); return
-        rid, n, first, state_local, tag, prefill_s = item
+        rid, n, first, state_local, tag, prefill_s, pos0 = item
         print(f"[decode] start {rid}", flush=True)
         t0 = time.time()
         remote_state = f"/tmp/engine_{tag}_state.bin"
         try:
             sh(f"scp -q {state_local} {B}:{remote_state}")
             dec = sh(f"ssh -n {B} 'cd ~/source/strix.cpp && LD_LIBRARY_PATH=/opt/rocm/lib "
-                     f"/tmp/state-decode {GGUF} {remote_state} {first} {n}'")
+                     f"/tmp/state-decode {GGUF} {remote_state} {first} {n} {pos0}'")
             toks = [int(x.split()[1]) for x in dec.strip().splitlines() if x.strip() and x.split()[0].isdigit()]
             print(json.dumps({"id": rid, "status": "ok", "first": first, "tokens": toks,
                               "prefill_s": prefill_s,
@@ -109,10 +109,13 @@ def main():
                 hidden = f"/tmp/engine_prompt_{rid}.bin"
                 ph = sh(f"{PY_A} {SX}/tools/prompt-hidden.py /home/user/models/Qwen3-1.7B "
                         f"{shlex.quote(req['prompt'])} {hidden} 512")
-                first_row = int(re.search(r"real_len\s+(\d+)", ph).group(1)) - 1
+                real_len = int(re.search(r"real_len\s+(\d+)", ph).group(1))
+                first_row = real_len - 1
+                pos0 = real_len
             else:
                 first_row = int(req.get("first_row", -1))
-            prefill_q.put_nowait((rid, hidden, int(req.get("n", 16)), first_row))
+                pos0 = int(req.get("pos0", 512))
+            prefill_q.put_nowait((rid, hidden, int(req.get("n", 16)), first_row, pos0))
         except queue.Full:
             print(json.dumps({"id": req.get("id"), "status": "busy", "error": "prefill queue full"}), flush=True)
         except Exception as e:
