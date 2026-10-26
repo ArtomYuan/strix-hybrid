@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PD-separated hybrid engine with scheduler telemetry and hardened errors.
+"""PD-separated hybrid engine, fully local to the Strix Halo host.
 
 stdin, one JSON object per line:
   {"id":"r1","prompt":"...","n":16}                   submit a text prompt
@@ -14,11 +14,17 @@ stdout, one JSON object per line: a line is TERMINAL for a request when its
 "status" is ok|error|busy|cancelled. Lines carrying "event" are progress or
 acknowledgements and must not be treated as terminal.
 
-Stages: embed -> upload -> npu -> state_build -> fetch_layer -> first_token
-        -> state_fetch -> (decode) state_upload -> decode
+Stages: embed -> npu -> state_build -> first_token -> (decode) decode
 
-Prefill worker: NPU prefill on B -> state -> final norm/lm_head on A's Arc.
-Decode worker:  GPU decode on B from the imported state.
+Everything runs on `host-b` (the Strix Halo host) from the same .sx file:
+  embed        tools/sx-tokenizer.py + ./sx-embed   (row gather, int8 dequant)
+  npu          ./sx-npu-all                         (28-layer NPU prefill)
+  state_build  tools/skv-to-state.py                (SKV1 -> llama state blob)
+  first_token  ./sx-first-token                     (RMSNorm + int8 lm_head GEMV)
+  decode       ./state-decode                       (GPU greedy decode)
+
+There is no ssh, no scp and no second machine in the request path; the
+per-request scratch is local to `host-b`.
 
 The two workers run concurrently, so a prefill for request N+1 overlaps the
 decode of request N. Each request owns its KV/state paths and removes them on
@@ -26,12 +32,12 @@ every exit path (ok, error, cancelled).
 """
 import fcntl
 import glob
+import importlib.util
 import json
 import math
 import os
 import queue
 import re
-import shlex
 import shutil
 import signal
 import subprocess
@@ -42,18 +48,25 @@ import uuid
 from collections import deque
 
 # ----------------------------------------------------------------- config
-B = os.environ.get("SX_B_HOST", "user@10.0.0.11")
-SX = os.environ.get("SX_REMOTE_REPO", "/home/user/source/strix-hybrid")
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.environ.get("SX_REPO") or os.path.dirname(HERE)
+MODEL = os.environ.get("SX_MODEL", "/home/user/models/Qwen3-1.7B-gptq-xpu.sx")
 XCLBIN = os.environ.get("SX_XCLBIN", "/tmp/wa512_4c_i8.xclbin")
 INSTS = os.environ.get("SX_INSTS", "/tmp/wa512_4c_i8.bin")
-MODEL = os.environ.get("SX_MODEL", "/home/user/models/Qwen3-1.7B-gptq-xpu.sx")
-GGUF = os.environ.get("SX_GGUF", "/home/user/models/Qwen3-1.7B-f16.gguf")
-HF_DIR = os.environ.get("SX_HF_DIR", "/home/user/models/Qwen3-1.7B")
-PY_A = os.environ.get("SX_PY_A", "/home/user/xpu-venv/bin/python")
 CACHE = os.environ.get("SX_PACK_CACHE", "/tmp/sx_pack_old")
+GGUF = os.environ.get("SX_GGUF", "/home/user/models/Qwen3-1.7B-f16.gguf")
 DECODE_BIN = os.environ.get("SX_DECODE_BIN", "/tmp/state-decode")
 MAX_QUEUE = int(os.environ.get("SX_MAX_QUEUE", "8"))
 LOCK_PATH = os.environ.get("SX_LOCK", "/tmp/sx-engine.lock")
+
+NPU_BIN = os.environ.get("SX_NPU_BIN", os.path.join(REPO, "sx-npu-all"))
+EMBED_BIN = os.environ.get("SX_EMBED_BIN", os.path.join(REPO, "sx-embed"))
+FIRST_BIN = os.environ.get("SX_FIRST_BIN", os.path.join(REPO, "sx-first-token"))
+SKV2STATE = os.environ.get("SX_SKV2STATE", os.path.join(REPO, "tools", "skv-to-state.py"))
+TOKENIZER_PY = os.environ.get("SX_TOKENIZER",
+                             os.path.join(REPO, "tools", "sx-tokenizer.py"))
+XRT_LIB = os.environ.get("SX_XRT_LIB", "/opt/xilinx/xrt/lib")
+ROCM_LIB = os.environ.get("SX_ROCM_LIB", "/opt/rocm/lib")
 
 SEQ = 512                                    # prefill window, tokens
 HIDDEN = 2048                                # hidden width
@@ -62,6 +75,8 @@ KV_EMBD = 1024                               # 8 kv heads * 128
 HIDDEN_BYTES = SEQ * HIDDEN * 4              # one prefill hidden, 4 MiB
 STATE_HDR = 704                              # magic/seq/cell hdr + 56*(type,row_size)
 STATE_PER_TOK = N_LAYERS * 2 * KV_EMBD * 4 + 12   # 229388 B per cached token
+LAYER27 = "/tmp/layer27_out.bin"             # fixed name written by sx-npu-all
+LAYER_GLOB = "/tmp/layer*_out.bin"
 STAGE_RE = re.compile(r"^/tmp/engine_[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?$")
 
 
@@ -69,13 +84,11 @@ def _t(name, default):
     return float(os.environ.get("SX_T_" + name) or default)
 
 
-T_EMBED = _t("EMBED", 300)
-T_SCP = _t("SCP", 900)
+T_EMBED = _t("EMBED", 120)
 T_NPU = _t("NPU", 900)
 T_STATE = _t("STATE", 300)
-T_FIRST = _t("FIRST", 300)
+T_FIRST = _t("FIRST", 120)
 T_DECODE = _t("DECODE", 1800)
-T_CLEAN = _t("CLEAN", 120)
 TMP_TTL = float(os.environ.get("SX_TMP_TTL") or 1800)
 WINDOW_S = float(os.environ.get("SX_WINDOW_S") or 60)
 PROGRESS = os.environ.get("SX_PROGRESS", "0") == "1"
@@ -114,13 +127,23 @@ class Cancelled(Exception):
         super().__init__("cancelled at " + stage)
 
 
-def run(argv, stage, timeout_s, stdin_text=None):
+def _env_with(**extra):
+    env = dict(os.environ)
+    libs = extra.pop("libs", None)
+    if libs:
+        old = env.get("LD_LIBRARY_PATH")
+        env["LD_LIBRARY_PATH"] = libs + (":" + old if old else "")
+    env.update(extra)
+    return env
+
+
+def run(argv, stage, timeout_s, stdin_text=None, env=None):
     """Run argv (list form, no shell) and raise StageError on rc!=0/timeout."""
     t0 = time.monotonic()
     try:
         p = subprocess.run(argv, capture_output=True, text=True,
                            timeout=timeout_s, check=False,
-                           input=stdin_text,
+                           input=stdin_text, env=env,
                            stdin=subprocess.DEVNULL if stdin_text is None else None)
     except subprocess.TimeoutExpired:
         raise StageError(stage, f"timeout after {timeout_s:.0f}s", None,
@@ -258,7 +281,8 @@ class Metrics:
                     "req_s_window": round(win_n / span, 4),
                 },
                 "cleanup": dict(self.clean,
-                                tmp_left_local=len(glob.glob("/tmp/engine_*"))),
+                                tmp_left_local=len(glob.glob("/tmp/engine_*")),
+                                tmp_left_layer=len(glob.glob(LAYER_GLOB))),
             }
 
 
@@ -285,8 +309,8 @@ class Req:
         self.lock = threading.Lock()
         self.tag = ""
         self.stages = {}
-        self.paths = set()          # local files this engine created
-        self.rpaths = set()         # remote files/dirs this engine created
+        self.paths = set()          # local files/dirs this engine created
+        self.first_top = None
 
     def check(self, stage):
         if self.cancel:
@@ -333,11 +357,27 @@ prefill_q = queue.Queue(maxsize=MAX_QUEUE)
 decode_q = queue.Queue(maxsize=MAX_QUEUE)
 M.queues = {"prefill": prefill_q, "decode": decode_q}
 
+TOK = None  # tokenizer instance, loaded in main()
+
 
 # -------------------------------------------------------------- cleanup
 def _rm_local(path):
     if not STAGE_RE.match(path):
         M.cleaned(0, 0, refused=1)
+        return
+    if os.path.isdir(path):
+        try:
+            size = sum(os.path.getsize(os.path.join(d, f))
+                       for d, _, fs in os.walk(path) for f in fs)
+        except OSError:
+            size = 0
+        try:
+            shutil.rmtree(path)
+            M.cleaned(1, size)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            M.cleaned(0, 0, errors=1)
         return
     try:
         size = os.path.getsize(path)
@@ -352,19 +392,13 @@ def _rm_local(path):
         M.cleaned(0, 0, errors=1)
 
 
-def _rm_remote(paths):
-    safe = [p for p in paths if STAGE_RE.match(p)]
-    refused = len(paths) - len(safe)
-    if refused:
-        M.cleaned(0, 0, refused=refused)
-    if not safe:
-        return
-    cmd = "rm -rf -- " + " ".join(shlex.quote(p) for p in safe)
-    try:
-        run(["ssh", "-n", B, "--", cmd], "cleanup", T_CLEAN)
-        M.cleaned(len(safe), 0)
-    except StageError:
-        M.cleaned(0, 0, errors=1)
+def _rm_layer_outputs():
+    """Remove the fixed-name layer outputs written by sx-npu-all."""
+    for path in glob.glob(LAYER_GLOB):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def cleanup_req(req):
@@ -372,33 +406,25 @@ def cleanup_req(req):
         for p in sorted(req.paths):
             _rm_local(p)
         req.paths.clear()
-    if req.rpaths:
-        _rm_remote(sorted(req.rpaths))
-        req.rpaths.clear()
+    _rm_layer_outputs()
 
 
 def sweep(ttl_s=None, why="startup"):
-    """Remove stale per-request scratch. Only /tmp/engine_* is ever touched."""
+    """Remove stale per-request scratch. Only engine-owned /tmp names are touched."""
     n = 0
-    for p in glob.glob("/tmp/engine_*"):
-        try:
-            if ttl_s is not None and time.time() - os.path.getmtime(p) < ttl_s:
-                continue
-            if os.path.isdir(p):
-                shutil.rmtree(p, ignore_errors=True)
-            else:
-                os.unlink(p)
-            n += 1
-        except OSError:
-            pass
-    mmin = 0 if ttl_s is None else max(1, int(ttl_s / 60))
-    cmd = ("find /tmp -maxdepth 1 \\( -name 'engine_*' -o -name 'layer*_out.bin' \\) "
-           "-mmin +%d -exec rm -rf {} + 2>/dev/null; true" % mmin)
-    try:
-        run(["ssh", "-n", B, "--", cmd], "sweep", T_CLEAN)
-    except StageError:
-        pass
-    note(f"[sweep] {why}: removed {n} local stale entries (ttl={ttl_s})")
+    for pattern in ("/tmp/engine_*", LAYER_GLOB):
+        for p in glob.glob(pattern):
+            try:
+                if ttl_s is not None and time.time() - os.path.getmtime(p) < ttl_s:
+                    continue
+                if os.path.isdir(p):
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    os.unlink(p)
+                n += 1
+            except OSError:
+                pass
+    note(f"[sweep] {why}: removed {n} stale local entries (ttl={ttl_s})")
 
 
 # --------------------------------------------------------------- helpers
@@ -445,18 +471,24 @@ def _check_hidden(path):
         raise StageError("verify", f"hidden size {size} != {HIDDEN_BYTES}")
 
 
-def _verify_artifacts(out, tokens, t_run):
-    m27 = re.search(r"^L27 (\d+) (\d+)$", out, re.M)
-    mst = re.search(r"^STATE (\d+)$", out, re.M)
-    if not m27 or not mst:
-        raise StageError("verify", "missing stat output: " + out.strip()[:200])
-    size27, mtime27 = int(m27.group(1)), int(m27.group(2))
-    if size27 != HIDDEN_BYTES:
-        raise StageError("verify", f"layer27 size {size27} != {HIDDEN_BYTES}")
-    if mtime27 < int(t_run) - 2:
+def _check_layer(path, t_run):
+    try:
+        size = os.path.getsize(path)
+        mtime = os.path.getmtime(path)
+    except OSError as e:
+        raise StageError("verify", f"layer27 missing: {e.strerror} ({path})")
+    if size != HIDDEN_BYTES:
+        raise StageError("verify", f"layer27 size {size} != {HIDDEN_BYTES}")
+    if mtime < int(t_run) - 2:
         raise StageError("verify", "layer27 is stale (mtime older than this run)")
-    size = int(mst.group(1))
+
+
+def _check_state(path, tokens):
     want = STATE_HDR + STATE_PER_TOK * tokens
+    try:
+        size = os.path.getsize(path)
+    except OSError as e:
+        raise StageError("verify", f"state missing: {e.strerror} ({path})")
     if size != want:
         raise StageError("verify", f"state size {size} != {want} for {tokens} tokens")
 
@@ -482,91 +514,68 @@ def prefill_worker():
             req.take("prefill")
             tag = uuid.uuid4().hex[:8]
             req.tag = tag
-            hidden_remote = f"/tmp/engine_{tag}_hidden.bin"
-            kv_remote = f"/tmp/engine_{tag}_kv"
-            state_remote = f"/tmp/engine_{tag}_state.bin"
+            hidden_local = f"/tmp/engine_{tag}_hidden.bin"
+            kv_local = f"/tmp/engine_{tag}_kv"
             state_local = f"/tmp/engine_{tag}_state.bin"
-            layer_local = f"/tmp/engine_{tag}_layer27.bin"
-            req.rpaths.update({hidden_remote, kv_remote, state_remote})
+            req.paths.update({hidden_local, kv_local, state_local})
 
-            # 1) embed (text prompts only; a supplied hidden is used as-is)
+            # 1) tokenize + embed, local, from the .sx weights
             if req.prompt is not None:
-                hidden_local = f"/tmp/engine_{tag}_hidden.bin"
-                req.paths.add(hidden_local)
-                out, dt = run([PY_A, f"{SX}/tools/prompt-hidden.py", HF_DIR,
-                               req.prompt, hidden_local, str(SEQ)],
-                              "embed", T_EMBED)
+                t_embed = time.monotonic()
+                try:
+                    ids = TOK.encode(req.prompt)
+                except Exception as e:                       # noqa: BLE001
+                    raise StageError("embed", f"tokenize failed: {e}")
+                ids = ids[:SEQ]
+                if not ids:
+                    raise StageError("embed", "prompt produced no tokens")
+                real_len = len(ids)
+                run([EMBED_BIN, MODEL, hidden_local] + [str(i) for i in ids],
+                    "embed", T_EMBED)
+                dt = time.monotonic() - t_embed
                 M.stage("embed", dt)
                 req.stages["embed_s"] = round(dt, 3)
-                m = re.search(r"real_len\s+(\d+)", out)
-                if not m:
-                    raise StageError("embed", "real_len missing from prompt-hidden")
-                real_len = max(1, min(int(m.group(1)), SEQ))
+                req.stages["embed_tokens"] = real_len
                 req.first_row = real_len - 1
                 req.pos0 = real_len
-                mt = re.search(r"timing\s+load_s=([\d.]+)\s+compute_s=([\d.]+)", out)
-                if mt:
-                    req.stages["embed_load_s"] = float(mt.group(1))
-                    req.stages["embed_compute_s"] = float(mt.group(2))
                 req.hidden = hidden_local
             else:
                 hidden_local = req.hidden
             _check_hidden(hidden_local)
             _progress(req, "embedded")
 
-            # 2) upload hidden
-            req.check("upload")
-            _, dt = run(["scp", "-q", "--", hidden_local, f"{B}:{hidden_remote}"],
-                        "upload", T_SCP)
-            M.stage("upload_hidden", dt)
-            req.stages["upload_s"] = round(dt, 3)
+            # 2) NPU prefill, local, 28 layers. The fixed remote scratch names
+            #    mean only one prefill may run at a time; the flock enforces it.
             req.check("npu")
-
-            # 3) NPU prefill, 28 layers. The fixed remote scratch names mean only
-            #    one prefill may run at a time; the startup flock enforces that.
-            npu_cmd = (
-                "rm -rf %s && mkdir -p %s && rm -f /tmp/layer27_out.bin; cd %s && "
-                "LD_LIBRARY_PATH=/opt/xilinx/xrt/lib:/opt/rocm/lib SX_ALL=1 "
-                "SX_PACK_CACHE=%s SX_KV_DIR=%s "
-                "./sx-npu-all %s %s %s 0 %s"
-                % (shlex.quote(kv_remote), shlex.quote(kv_remote), shlex.quote(SX),
-                   shlex.quote(CACHE), shlex.quote(kv_remote),
-                   shlex.quote(MODEL), shlex.quote(XCLBIN),
-                   shlex.quote(INSTS), shlex.quote(hidden_remote))
-            )
+            _rm_layer_outputs()
+            shutil.rmtree(kv_local, ignore_errors=True)
+            os.makedirs(kv_local, exist_ok=True)
+            npu_env = _env_with(libs=f"{XRT_LIB}:{ROCM_LIB}", SX_ALL="1",
+                                SX_PACK_CACHE=CACHE, SX_KV_DIR=kv_local)
             _progress(req, "npu_start")
-            _, dt = run(["ssh", "-n", B, "--", npu_cmd], "npu", T_NPU)
+            _, dt = run([NPU_BIN, MODEL, XCLBIN, INSTS, "0", hidden_local],
+                        "npu", T_NPU, env=npu_env)
             M.stage("npu", dt)
             req.stages["npu_s"] = round(dt, 3)
             _progress(req, "npu_done")
+            _check_layer(LAYER27, req.t_start)
             req.check("state")
 
-            # 4) state build + freshness/size verification in one round trip
+            # 3) state build, local
             tokens = min(max(int(req.pos0), 1), SEQ)
-            state_cmd = (
-                "cd %s && stat -c 'L27 %%s %%Y' /tmp/layer27_out.bin && "
-                "python3 tools/skv-to-state.py %s %s %d >/dev/null && "
-                "stat -c 'STATE %%s' %s"
-                % (shlex.quote(SX), shlex.quote(kv_remote),
-                   shlex.quote(state_remote), tokens, shlex.quote(state_remote))
-            )
-            out, dt = run(["ssh", "-n", B, "--", state_cmd], "state_build", T_STATE)
+            out, dt = run([sys.executable, SKV2STATE, kv_local, state_local,
+                           str(tokens)], "state_build", T_STATE)
             M.stage("state_build", dt)
             req.stages["state_build_s"] = round(dt, 3)
-            _verify_artifacts(out, tokens, req.t_start)
-
-            # 5) last-layer hidden -> Arc for final norm + lm_head
-            _, dt = run(["scp", "-q", "--", f"{B}:/tmp/layer27_out.bin", layer_local],
-                        "fetch_layer", T_SCP)
-            req.paths.add(layer_local)
-            M.stage("fetch_layer", dt)
-            req.stages["fetch_s"] = round(dt, 3)
+            _check_state(state_local, tokens)
             req.check("first_token")
-            out, dt = run([PY_A, f"{SX}/tools/first-token.py", HF_DIR, layer_local,
-                           str(req.first_row)], "first_token", T_FIRST)
+
+            # 4) final norm + lm_head, local, from the .sx weights
+            out, dt = run([FIRST_BIN, MODEL, LAYER27, str(req.first_row)],
+                          "first_token", T_FIRST)
             M.stage("first_token", dt)
             req.stages["first_token_s"] = round(dt, 3)
-            mt = re.search(r"timing\s+load_s=([\d.]+)\s+compute_s=([\d.]+)", out)
+            mt = re.search(r"timing load_s=([\d.]+) compute_s=([\d.]+)", out)
             if mt:
                 req.stages["first_token_load_s"] = float(mt.group(1))
                 req.stages["first_token_compute_s"] = float(mt.group(2))
@@ -574,18 +583,10 @@ def prefill_worker():
             if not m:
                 raise StageError("first_token", "no first_token in output")
             req.first = int(m.group(1))
-
-            # 6) state back to A, then hand to the decode worker
-            req.check("state_fetch")
-            _, dt = run(["scp", "-q", "--", f"{B}:{state_remote}", state_local],
-                        "state_fetch", T_SCP)
-            req.paths.add(state_local)
-            M.stage("state_fetch", dt)
-            req.stages["state_fetch_s"] = round(dt, 3)
-            want = STATE_HDR + STATE_PER_TOK * tokens
-            size = os.path.getsize(state_local)
-            if size != want:
-                raise StageError("verify", f"state size {size} != {want}")
+            mt = re.search(r"^top((?: \d+)+)$", out, re.M)
+            if mt:
+                req.first_top = [int(x) for x in mt.group(1).split()]
+            _rm_layer_outputs()
 
             req.t_prefill = time.monotonic()
             req.stages["prefill_total_s"] = round(req.t_prefill - req.t_start, 3)
@@ -622,22 +623,12 @@ def decode_worker():
             req.t_decode_start = time.monotonic()
             req.take("decode")
             state_local = f"/tmp/engine_{req.tag}_state.bin"
-            remote_state = f"/tmp/engine_{req.tag}_state.bin"
-            _, dt = run(["scp", "-q", "--", state_local, f"{B}:{remote_state}"],
-                        "state_upload", T_SCP)
-            M.stage("state_upload", dt)
-            req.stages["state_upload_s"] = round(dt, 3)
             req.check("decode")
-            dec_cmd = (
-                "cd %s && LD_LIBRARY_PATH=/opt/rocm/lib %s %s %s %d %d %d"
-                % (shlex.quote(os.path.dirname(DECODE_BIN) or "/tmp"),
-                   shlex.quote(DECODE_BIN), shlex.quote(GGUF),
-                   shlex.quote(remote_state), int(req.first), int(req.n),
-                   int(min(req.pos0, SEQ)))
-            )
-            out, dt = run(["ssh", "-n", B, "--", dec_cmd], "decode", T_DECODE)
-            M.stage("decode_compute", dt)
-            req.stages["decode_compute_s"] = round(dt, 3)
+            dec_env = _env_with(libs=ROCM_LIB)
+            out, dt = run([DECODE_BIN, GGUF, state_local, str(req.first),
+                           str(req.n), str(int(min(req.pos0, SEQ)))],
+                          "decode", T_DECODE, env=dec_env)
+            M.stage("decode", dt)
             toks = [int(x.split()[1]) for x in out.strip().splitlines()
                     if x.strip() and x.split()[0].isdigit()
                     and len(x.split()) == 2]
@@ -655,6 +646,7 @@ def decode_worker():
                 "id": req.rid, "status": "ok",
                 "first": req.first, "tokens": toks, "n_tokens": ntok,
                 "n_requested": req.n,
+                "first_top": req.first_top,
                 # kept for existing callers
                 "prefill_s": round(prefill_s, 3) if prefill_s is not None else None,
                 "decode_s": round(decode_s, 3),
@@ -791,14 +783,33 @@ def _cancel(msg):
 
 
 # ------------------------------------------------------------------ main
+def load_tokenizer():
+    spec = importlib.util.spec_from_file_location("sx_tokenizer", TOKENIZER_PY)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load tokenizer module: " + TOKENIZER_PY)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.Tokenizer(MODEL)
+
+
 def main():
+    global TOK
     lock_f = open(LOCK_PATH, "w")
     try:
         fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         emit({"id": None, "status": "error", "stage": "startup",
               "error": f"another engine instance holds {LOCK_PATH} "
-                       f"(fixed remote scratch names collide); set SX_LOCK to override"})
+                       f"(fixed /tmp/layer*_out.bin names collide); set SX_LOCK to override"})
+        return 2
+
+    try:
+        TOK = load_tokenizer()
+        note(f"[engine] tokenizer from {MODEL}: {len(TOK.vocab)} base tokens, "
+             f"{len(TOK.added)} added")
+    except Exception as e:                                       # noqa: BLE001
+        emit({"id": None, "status": "error", "stage": "startup",
+              "error": f"tokenizer load failed: {e}"})
         return 2
 
     sweep(TMP_TTL, "startup")
@@ -806,7 +817,7 @@ def main():
     td = threading.Thread(target=decode_worker, name="decode", daemon=True)
     tp.start()
     td.start()
-    note("[engine] ready (PD workers up)")
+    note("[engine] ready (local PD workers up)")
 
     stop = threading.Event()
 

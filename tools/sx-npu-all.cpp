@@ -39,19 +39,6 @@ void rmsnorm(const std::vector<float>& x, const float* gamma, std::vector<float>
     }
 }
 
-void quantize(const std::vector<float>& x, int tokens, int cols,
-              std::vector<float>& scale, std::vector<int8_t>& q) {
-    scale.assign(tokens, 0.0f);
-    q.assign((size_t)tokens * cols, 0);
-    for (int t = 0; t < tokens; ++t) {
-        float amax = 0.0f;
-        for (int i = 0; i < cols; ++i) amax = std::max(amax, std::fabs(x[(size_t)t * cols + i]));
-        scale[t] = amax / 127.0f;
-        for (int i = 0; i < cols; ++i)
-            q[(size_t)t * cols + i] = (int8_t)std::lround(x[(size_t)t * cols + i] / scale[t]);
-    }
-}
-
 std::vector<int8_t> pack_weight(const int8_t* w, int out_dim, int in_dim, int tile) {
     const int nt = out_dim / tile, kt = in_dim / tile;
     std::vector<int8_t> packed((size_t)nt * kt * tile * tile);
@@ -65,41 +52,6 @@ std::vector<int8_t> pack_weight(const int8_t* w, int out_dim, int in_dim, int ti
         }
     return packed;
 }
-
-std::vector<int8_t> pack_weight_wa(const int8_t* w, int out_dim, int in_dim) {
-    // w is [out][in]; whole_array B is [in][out], row-major.
-    std::vector<int8_t> b((size_t)in_dim * out_dim);
-    for (int n = 0; n < out_dim; ++n)
-        for (int k = 0; k < in_dim; ++k)
-            b[(size_t)k * out_dim + n] = w[(size_t)n * in_dim + k];
-    return b;
-}
-
-std::vector<int8_t> pack_cached_wa(const int8_t* w, int out_dim, int in_dim,
-                                    const std::string& tag, const std::string& cache_dir) {
-    const size_t n = (size_t)out_dim * in_dim;
-    if (!cache_dir.empty()) {
-        std::FILE* f = std::fopen((cache_dir + "/" + tag + ".bin").c_str(), "rb");
-        if (f) { std::vector<int8_t> out(n); bool ok = std::fread(out.data(),1,n,f)==n; std::fclose(f); if (ok) return out; }
-    }
-    auto out = pack_weight_wa(w, out_dim, in_dim);
-    if (!cache_dir.empty()) { std::FILE* f = std::fopen((cache_dir + "/" + tag + ".bin").c_str(),"wb"); if(f){std::fwrite(out.data(),1,n,f);std::fclose(f);} }
-    return out;
-}
-
-std::vector<std::vector<int8_t>> activation_tiles(const std::vector<int8_t>& q, int tokens,
-                                                    int cols, int tile) {
-    const int kt = cols / tile;
-    std::vector<std::vector<int8_t>> tiles(kt);
-    for (int k = 0; k < kt; ++k) {
-        tiles[k].assign((size_t)tile * tile, 0);
-        for (int t = 0; t < tokens; ++t)
-            for (int kk = 0; kk < tile; ++kk)
-                tiles[k][(size_t)t * tile + kk] = q[(size_t)t * cols + k * tile + kk];
-    }
-    return tiles;
-}
-
 
 std::vector<int8_t> pack_cached(const int8_t* w, int out_dim, int in_dim, int tile,
                                 const std::string& tag, const std::string& cache_dir) {
@@ -120,43 +72,6 @@ std::vector<int8_t> pack_cached(const int8_t* w, int out_dim, int in_dim, int ti
         if (f) { std::fwrite(out.data(), 1, n, f); std::fclose(f); }
     }
     return out;
-}
-
-void run_gemm(sx::NpuXrtBackend& backend,
-              const std::vector<std::vector<int8_t>>& at,
-              const std::vector<int8_t>& b,
-              int out_dim, int in_dim,
-              const std::vector<float>& s_act,
-              const uint16_t* s_w,
-              std::vector<float>& out,
-              double& npu_ms,
-              const int tile = 512) {
-    const int nt = out_dim / tile, kt = in_dim / tile;
-    std::vector<int32_t> C((size_t)tile * tile);
-    std::vector<int32_t> acc((size_t)at[0].size() / tile * tile, 0);
-    const int tokens = (int)(at[0].size() / tile);
-    out.assign((size_t)tokens * out_dim, 0.0f);
-    std::string error;
-    for (int n = 0; n < nt; ++n) {
-        std::fill(acc.begin(), acc.end(), 0);
-        for (int k = 0; k < kt; ++k) {
-            const int8_t* bb = b.data() + ((size_t)n * kt + k) * tile * tile;
-            auto t0 = std::chrono::steady_clock::now();
-            bool ok = backend.run(tile, tile, tile, at[k].data(), bb, C.data(), &error);
-            auto t1 = std::chrono::steady_clock::now();
-            npu_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-            if (!ok) throw std::runtime_error("npu run: " + error);
-            for (int t = 0; t < tokens; ++t)
-                for (int nn = 0; nn < tile; ++nn)
-                    acc[(size_t)t * tile + nn] += C[(size_t)t * tile + nn];
-        }
-        for (int t = 0; t < tokens; ++t)
-            for (int nn = 0; nn < tile; ++nn) {
-                int o = n * tile + nn;
-                out[(size_t)t * out_dim + o] =
-                    (float)acc[(size_t)t * tile + nn] * s_act[t] * half_to_float(s_w[o]);
-            }
-    }
 }
 
 void rope(std::vector<float>& x, int tokens, int heads, int head_dim, float theta) {

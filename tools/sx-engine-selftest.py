@@ -1,35 +1,62 @@
 #!/usr/bin/env python3
-"""End-to-end self-test for sx-engine.py.
+"""End-to-end self-test for sx-engine.py, run on `host-b`.
 
 Drives one engine process over its JSON lines protocol and checks: input
 validation, happy path, scheduler metrics, cooperative cancel (queued and
 mid-prefill), queue overlap, duplicate ids, a mid-pipeline fault with cleanup,
-and the absence of temp files on both machines afterwards.
+SIGTERM drain, and the absence of temp files on `host-b`.
+
+The engine is local to `host-b` now, so the only cross-machine checks are
+negative ones: `host-as` must have no /tmp/engine_* and no
+/tmp/layer*_out.bin. One extra check compares `sx-first-token` against the
+HuggingFace reference (`tools/first-token.py`, which needs torch and therefore
+runs on `host-as`) on the same NPU layer-27 hidden: top-5 membership and
+argmax must match. Exact rank order 2/3 is not asserted because the int8
+lm_head in the .sx and the fp16 HF lm_head disagree by more than the gap
+between those two candidates (see phase_reference).
 
 Usage: python3 tools/sx-engine-selftest.py [--fast]
 --fast runs only validation + one real request.
 """
 import argparse
+import glob
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
 ENGINE = os.path.join(HERE, "sx-engine.py")
-B = os.environ.get("SX_B_HOST", "user@10.0.0.11")
+MODEL = os.environ.get("SX_MODEL", "/home/user/models/Qwen3-1.7B-gptq-xpu.sx")
+XCLBIN = os.environ.get("SX_XCLBIN", "/tmp/wa512_4c_i8.xclbin")
+INSTS = os.environ.get("SX_INSTS", "/tmp/wa512_4c_i8.bin")
+CACHE = os.environ.get("SX_PACK_CACHE", "/tmp/sx_pack_old")
+A_HOST = os.environ.get("SX_A_HOST", "user@10.0.0.40")
+A_HF_DIR = os.environ.get("SX_A_HF_DIR", "/home/user/models/Qwen3-1.7B")
+A_PY = os.environ.get("SX_A_PY", "/home/user/xpu-venv/bin/python")
+A_REPO = os.environ.get("SX_A_REPO", "/home/user/source/strix-hybrid")
 LOGF = "/tmp/sx-engine-selftest.stderr"
+LAYER27 = "/tmp/layer27_out.bin"
 
 results = []
 SINGLE = {"e2e": None}
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ConnectTimeout=10"]
 
 
 def check(name, ok, detail=None):
     results.append((name, bool(ok), detail))
     text = "" if detail is None else " — " + str(detail)
     print(("PASS " if ok else "FAIL ") + name + text, flush=True)
+
+
+def ssh(cmd, timeout=180):
+    return subprocess.run(["ssh", "-n"] + SSH_OPTS + [A_HOST, "--", cmd],
+                          capture_output=True, text=True, timeout=timeout)
 
 
 class Engine:
@@ -151,12 +178,136 @@ class Engine:
             return -9
 
 
-def leftovers():
-    local = [p for p in os.listdir("/tmp") if p.startswith("engine_")]
-    out = subprocess.run(["ssh", "-n", B, "--", "ls -d /tmp/engine_* 2>/dev/null; true"],
-                         capture_output=True, text=True).stdout
-    remote = [x for x in out.splitlines() if x.strip()]
-    return local, remote
+def local_leftovers():
+    """Engine scratch on `host-b`, the machine this test runs on."""
+    return sorted(glob.glob("/tmp/engine_*") + glob.glob("/tmp/layer*_out.bin"))
+
+
+def agent_leftovers():
+    """Negative check: the request path must not touch `host-as`."""
+    p = ssh("ls -d /tmp/engine_* /tmp/layer*_out.bin 2>/dev/null; true", timeout=60)
+    return [x.strip() for x in p.stdout.splitlines() if x.strip()]
+
+
+def _tok(model, text):
+    p = subprocess.run([sys.executable, os.path.join(HERE, "sx-tokenizer.py"),
+                        model, text], capture_output=True, text=True, timeout=120)
+    if p.returncode != 0:
+        return None
+    return json.loads(p.stdout)
+
+
+def _run(argv, env=None, timeout=600):
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                          env=env)
+
+
+def _parse_first(out):
+    """Parse both formats: our `top id id ...` and python's `top [id, id]`."""
+    m = re.search(r"first_token\s+(\d+)", out)
+    top = None
+    mt = re.search(r"top((?: \d+)+)", out)
+    if mt:
+        top = [int(x) for x in mt.group(1).split()]
+    else:
+        mb = re.search(r"top\s*\[([^\]]*)\]", out)
+        if mb:
+            top = [int(x) for x in re.split(r"[,\s]+", mb.group(1).strip()) if x]
+    return (int(m.group(1)) if m else None), top
+
+
+def phase_reference():
+    """Standalone tool check: sx-first-token vs the HuggingFace reference.
+
+    Runs the same pipeline the engine runs (tokenize -> sx-embed -> sx-npu-all
+    -> sx-first-token) once, keeps the layer-27 hidden, copies it to
+    `host-as` and asks tools/first-token.py (torch) for the reference
+    top-5. This is a test-only use of `host-as`; the request path itself
+    stays on `host-b`.
+    """
+    hidden = "/tmp/sx-selftest-hidden.bin"
+    remote_hidden = "/tmp/sx-selftest-layer27.bin"
+    for path in local_leftovers():
+        if path.startswith("/tmp/layer"):
+            os.unlink(path)
+    try:
+        ids = _tok(MODEL, "Hello, my name is")
+        check("tokenizer matches HF ids for short prompt",
+              ids == [9707, 11, 847, 829, 374], ids)
+        if ids is None:
+            return
+        p = _run([os.path.join(REPO, "sx-embed"), MODEL, hidden] + [str(i) for i in ids])
+        hid_ok = (p.returncode == 0 and os.path.exists(hidden)
+                  and os.path.getsize(hidden) == 512 * 2048 * 4)
+        check("sx-embed writes 512x2048 for short prompt", hid_ok,
+              (p.returncode, p.stderr.strip()[:120]))
+        if p.returncode != 0:
+            return
+        env = dict(os.environ)
+        libs = "/opt/xilinx/xrt/lib:/opt/rocm/lib"
+        env["LD_LIBRARY_PATH"] = libs + (":" + env["LD_LIBRARY_PATH"]
+                                         if env.get("LD_LIBRARY_PATH") else "")
+        subprocess.run(["rm", "-rf", "/tmp/sx-selftest-kv"], capture_output=True)
+        os.makedirs("/tmp/sx-selftest-kv", exist_ok=True)
+        env.update({"SX_ALL": "1", "SX_PACK_CACHE": CACHE,
+                    "SX_KV_DIR": "/tmp/sx-selftest-kv"})
+        p = _run([os.path.join(REPO, "sx-npu-all"), MODEL, XCLBIN, INSTS, "0", hidden],
+                 env=env)
+        ok = p.returncode == 0 and os.path.getsize(LAYER27) == 512 * 2048 * 4
+        check("sx-npu-all produces layer27 hidden", ok,
+              (p.returncode, p.stderr.strip()[-200:]))
+        if not ok:
+            return
+        p = _run([os.path.join(REPO, "sx-first-token"), MODEL, LAYER27, "4",
+                  "--topk", "5"])
+        ours_first, ours_top = _parse_first(p.stdout) if p.returncode == 0 else (None, None)
+        check("sx-first-token first token 444", ours_first == 444,
+              (p.returncode, p.stdout.strip()[:200], p.stderr.strip()[:200]))
+        print("[sx-first-token]", p.stdout.strip(), flush=True)
+
+        scp = subprocess.run(["scp", "-q"] + SSH_OPTS + [LAYER27,
+                                                         f"{A_HOST}:{remote_hidden}"],
+                             capture_output=True, text=True, timeout=120)
+        ref_first = ref_top = None
+        if scp.returncode == 0:
+            r = ssh(f"{A_PY} {A_REPO}/tools/first-token.py {A_HF_DIR} "
+                    f"{remote_hidden} 4", timeout=300)
+            if r.returncode == 0:
+                ref_first, ref_top = _parse_first(r.stdout)
+            print("[python reference]", r.stdout.strip()[:300],
+                  ("stderr=" + r.stderr.strip()[-200:]) if r.returncode else "", flush=True)
+        check("python reference top5 available", ref_top is not None,
+              (scp.returncode, ref_first, ref_top))
+        # Rank 2/3 can swap: the int8 lm_head in the .sx and the fp16 HF
+        # lm_head disagree by more than the fp16 logit gap of those two
+        # candidates (measured: ref gap 0.031 = 2 fp16 ulp, int8 shifts the
+        # two logits by +0.033/-0.039). The reference ordering is therefore
+        # not reproducible from quantised weights; membership is.
+        check("sx-first-token top5 set matches python reference",
+              ours_top is not None and ref_top is not None
+              and sorted(ours_top) == sorted(ref_top),
+              f"ours={ours_top} ref={ref_top}")
+        check("sx-first-token top3 set matches python reference",
+              ours_top is not None and ref_top is not None
+              and set(ours_top[:3]) == set(ref_top[:3]),
+              f"ours={ours_top[:3]} ref={ref_top[:3]}")
+        ref_first_ok = ref_first == ours_first
+        check("sx-first-token first token matches python reference",
+              ref_first_ok, f"ours={ours_first} ref={ref_first}")
+    finally:
+        try:
+            os.unlink(hidden)
+        except OSError:
+            pass
+        for path in glob.glob("/tmp/layer*_out.bin"):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        subprocess.run(["ssh", "-n"] + SSH_OPTS +
+                       [A_HOST, "--", f"rm -f {remote_hidden}"],
+                       capture_output=True, text=True, timeout=60)
+        subprocess.run(["rm", "-rf", "/tmp/sx-selftest-kv"], capture_output=True)
 
 
 def phase_one(args):
@@ -197,7 +348,11 @@ def phase_one(args):
         st = r.get("stages", {})
         check("stage breakdown present",
               all(k in st for k in ("embed_s", "npu_s", "state_build_s",
-                                    "first_token_s", "state_fetch_s")), sorted(st))
+                                    "first_token_s", "decode_total_s")), sorted(st))
+        check("no cross-machine stages in response",
+              not any(k in st for k in ("upload_s", "fetch_s", "state_fetch_s",
+                                        "state_upload_s"))
+              and "scp" not in json.dumps(st), sorted(st))
         print("[a1 stages]", json.dumps(st), flush=True)
 
     m1 = eng.metrics()
@@ -209,6 +364,10 @@ def phase_one(args):
               0 < m1["workers"]["prefill"]["util"] <= 1.0, m1["workers"]["prefill"])
         check("nothing in flight after a1", m1["requests"]["in_flight"] == 0,
               m1["requests"])
+        stage_names = set(m1["stage_s"])
+        check("metrics stage table has only local stages",
+              stage_names <= {"embed", "npu", "state_build", "first_token", "decode"},
+              sorted(stage_names))
 
     if args.fast:
         return eng
@@ -265,7 +424,6 @@ def phase_one(args):
     check("two concurrent requests ok", ok_par,
           (rd1 and rd1["status"], rd2 and rd2["status"]))
     if ok_par:
-        serial = rd1["e2e_s"] + rd2["e2e_s"]
         sp1, sp2 = rd1.get("span", {}), rd2.get("span", {})
         # d1's decode window [prefill_end, end] must intersect d2's prefill window
         overlapped = (sp1.get("prefill_end") and sp2.get("start")
@@ -337,10 +495,16 @@ def main():
     args = ap.parse_args()
     open(LOGF, "w").close()
 
-    pre_local, pre_remote = leftovers()
-    print(f"[pre] leftovers local={len(pre_local)} remote={len(pre_remote)}", flush=True)
+    pre_local = local_leftovers()
+    pre_agent = agent_leftovers()
+    print(f"[pre] leftovers host-b={len(pre_local)} host-as={len(pre_agent)}",
+          flush=True)
 
     t_start = time.time()
+    if not args.fast:
+        phase_reference()
+        print(f"[ref] tool cross-check done after {time.time() - t_start:.1f}s",
+              flush=True)
     eng = phase_one(args)
     rc = eng.shutdown()
     check("engine exits clean", rc == 0, rc)
@@ -351,9 +515,10 @@ def main():
         check("fault engine exits clean", rc2 == 0, rc2)
         phase_three_signal()
 
-    post_local, post_remote = leftovers()
-    check("no local temp left", not post_local, post_local)
-    check("no remote temp left", not post_remote, post_remote)
+    post_local = local_leftovers()
+    post_agent = agent_leftovers()
+    check("no temp left on host-b", not post_local, post_local)
+    check("no temp left on host-as", not post_agent, post_agent)
 
     passed = sum(1 for _, ok, _ in results if ok)
     print(f"\n=== {passed}/{len(results)} checks passed in {time.time() - t_start:.1f}s ===",
