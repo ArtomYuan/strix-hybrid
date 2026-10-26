@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+extern "C" int attention_gpu(const float*, const float*, const float*, float*, int, int, int, int);
+
 namespace {
 
 const sx::Tensor* find_tensor(const sx::File& f, const std::string& name) {
@@ -218,6 +220,8 @@ int main(int argc, char** argv) {
     constexpr int INTER = 6144;
     constexpr int TILE = 512;
     constexpr int REF_T = 0;
+    constexpr int LIMBS = 3;
+    constexpr int QKV_LIMBS = 3;
     constexpr float EPS = 1e-6f;
 
         auto tensor = [&](const std::string& name) {
@@ -309,7 +313,7 @@ int main(int argc, char** argv) {
 
         auto run_tiled_multi = [&](const std::vector<int8_t>& b, int out_dim,
                                    std::vector<std::vector<int8_t>>* limbs,
-                                   int kt_count,
+                                   int kt_count, int limbs_n,
                                    const std::vector<float>& scale,
                                    const uint16_t* ws2,
                                    std::vector<float>& out) {
@@ -321,7 +325,7 @@ int main(int argc, char** argv) {
                 for (int kt = 0; kt < kt_count; ++kt) {
                     const int8_t* bb = b.data() + ((size_t)n * kt_count + kt) * TILE * TILE;
                     std::vector<int64_t> limb_sum((size_t)TILE * TILE, 0);
-                    for (int l = 0; l < 3; ++l) {
+                    for (int l = 0; l < limbs_n; ++l) {
                         auto t0 = std::chrono::steady_clock::now();
                         bool ok = backend->run(TILE, TILE, TILE, limbs[l][kt].data(), bb, C.data(), &error);
                         auto t1 = std::chrono::steady_clock::now();
@@ -378,9 +382,9 @@ int main(int argc, char** argv) {
         make_limbs(norm_a, 4, a_limbs, a_scale);
 
         std::vector<float> qa, ka, va;
-        run_tiled_multi(qB, 2048, a_limbs, 4, a_scale, qs, qa);
-        run_tiled_multi(kB, 1024, a_limbs, 4, a_scale, ks, ka);
-        run_tiled_multi(vB, 1024, a_limbs, 4, a_scale, vs, va);
+        run_tiled_multi(qB, 2048, a_limbs, 4, QKV_LIMBS, a_scale, qs, qa);
+        run_tiled_multi(kB, 1024, a_limbs, 4, QKV_LIMBS, a_scale, ks, ka);
+        run_tiled_multi(vB, 1024, a_limbs, 4, QKV_LIMBS, a_scale, vs, va);
 
         auto qa_raw = qa;
         auto ka_raw = ka;
@@ -392,13 +396,15 @@ int main(int argc, char** argv) {
             std::string kp = std::string(kvdir) + "/layer" + std::to_string(layer) + ".kv";
             sx::save_kv(kp, layer, ka, va, TOKENS, 8, 128);
         }
-        auto attn_a = attention(qa, ka, va, TOKENS, 16, 8, 128);
+        std::vector<float> attn_a((size_t)TOKENS * 16 * 128);
+        if (attention_gpu(qa.data(), ka.data(), va.data(), attn_a.data(), TOKENS, 16, 8, 128) != 0)
+            throw std::runtime_error("attention_gpu failed");
 
         std::vector<float> attn_scale;
         std::vector<std::vector<int8_t>> attn_limbs[3];
         make_limbs(attn_a, 4, attn_limbs, attn_scale);
         std::vector<float> oa;
-        run_tiled_multi(oB, 2048, attn_limbs, 4, attn_scale, os, oa);
+        run_tiled_multi(oB, 2048, attn_limbs, 4, QKV_LIMBS, attn_scale, os, oa);
 
         std::vector<float> xa((size_t)TOKENS * HIDDEN);
         for (int t = 0; t < TOKENS; ++t)
@@ -436,8 +442,8 @@ int main(int argc, char** argv) {
                 }
 
         std::vector<float> gate_a, up_a;
-        run_tiled_multi(gB, INTER, n2_limbs, 4, n2_scale, reinterpret_cast<const uint16_t*>(f.base + gw->scale_offset), gate_a);
-        run_tiled_multi(uB, INTER, n2_limbs, 4, n2_scale, reinterpret_cast<const uint16_t*>(f.base + uw->scale_offset), up_a);
+        run_tiled_multi(gB, INTER, n2_limbs, 4, LIMBS, n2_scale, reinterpret_cast<const uint16_t*>(f.base + gw->scale_offset), gate_a);
+        run_tiled_multi(uB, INTER, n2_limbs, 4, LIMBS, n2_scale, reinterpret_cast<const uint16_t*>(f.base + uw->scale_offset), up_a);
         auto gate_raw = gate_a;
         auto up_raw = up_a;
         {
@@ -493,7 +499,7 @@ int main(int argc, char** argv) {
             for (int kt = 0; kt < 12; ++kt) {
                 const int8_t* bb = dB.data() + ((size_t)nt * 12 + kt) * TILE * TILE;
                 int64_t limb_sum[(size_t)TILE * TILE] = {0};
-                for (int l = 0; l < 3; ++l) {
+                for (int l = 0; l < LIMBS; ++l) {
                     auto t0 = std::chrono::steady_clock::now();
                     bool ok = backend->run(TILE, TILE, TILE, limb[l][kt].data(), bb, C.data(), &error);
                     auto t1 = std::chrono::steady_clock::now();
