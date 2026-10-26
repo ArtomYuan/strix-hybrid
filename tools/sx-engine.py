@@ -1,130 +1,883 @@
 #!/usr/bin/env python3
-"""PD-separated hybrid engine.
+"""PD-separated hybrid engine with scheduler telemetry and hardened errors.
 
-stdin:  {"id":"r1","hidden":"/path/layer0_in.bin","n":16}
-stdout: {"id":"r1","status":"ok","first":...,"tokens":[...],"prefill_s":...,"decode_s":...}
+stdin, one JSON object per line:
+  {"id":"r1","prompt":"...","n":16}                   submit a text prompt
+  {"id":"r1","hidden":"/abs/path","n":16,
+   "first_row":-1,"pos0":512}                          submit a precomputed hidden
+  {"op":"metrics"}                                     scheduler snapshot
+  {"op":"cancel","id":"r1"} / {"op":"cancel","id":"all"} cooperative cancel
+  {"op":"ping"}                                        readiness probe
+  {"op":"shutdown"}                                    drain and exit
+
+stdout, one JSON object per line: a line is TERMINAL for a request when its
+"status" is ok|error|busy|cancelled. Lines carrying "event" are progress or
+acknowledgements and must not be treated as terminal.
+
+Stages: embed -> upload -> npu -> state_build -> fetch_layer -> first_token
+        -> state_fetch -> (decode) state_upload -> decode
 
 Prefill worker: NPU prefill on B -> state -> final norm/lm_head on A's Arc.
 Decode worker:  GPU decode on B from the imported state.
 
 The two workers run concurrently, so a prefill for request N+1 overlaps the
-decode of request N. Each request uses its own KV/state paths.
+decode of request N. Each request owns its KV/state paths and removes them on
+every exit path (ok, error, cancelled).
 """
+import fcntl
+import glob
 import json
+import math
+import os
 import queue
 import re
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
 import uuid
+from collections import deque
 
-B = "user@10.0.0.11"
-SX = "~/source/strix-hybrid"
-XCLBIN = "/tmp/wa512_4c_i8.xclbin"
-INSTS = "/tmp/wa512_4c_i8.bin"
-MODEL = "~/models/Qwen3-1.7B-gptq-xpu.sx"
-GGUF = "~/models/Qwen3-1.7B-f16.gguf"
-PY_A = "/home/user/xpu-venv/bin/python"
-MAX_QUEUE = 8
+# ----------------------------------------------------------------- config
+B = os.environ.get("SX_B_HOST", "user@10.0.0.11")
+SX = os.environ.get("SX_REMOTE_REPO", "/home/user/source/strix-hybrid")
+XCLBIN = os.environ.get("SX_XCLBIN", "/tmp/wa512_4c_i8.xclbin")
+INSTS = os.environ.get("SX_INSTS", "/tmp/wa512_4c_i8.bin")
+MODEL = os.environ.get("SX_MODEL", "/home/user/models/Qwen3-1.7B-gptq-xpu.sx")
+GGUF = os.environ.get("SX_GGUF", "/home/user/models/Qwen3-1.7B-f16.gguf")
+HF_DIR = os.environ.get("SX_HF_DIR", "/home/user/models/Qwen3-1.7B")
+PY_A = os.environ.get("SX_PY_A", "/home/user/xpu-venv/bin/python")
+CACHE = os.environ.get("SX_PACK_CACHE", "/tmp/sx_pack_old")
+DECODE_BIN = os.environ.get("SX_DECODE_BIN", "/tmp/state-decode")
+MAX_QUEUE = int(os.environ.get("SX_MAX_QUEUE", "8"))
+LOCK_PATH = os.environ.get("SX_LOCK", "/tmp/sx-engine.lock")
 
+SEQ = 512                                    # prefill window, tokens
+HIDDEN = 2048                                # hidden width
+N_LAYERS = 28
+KV_EMBD = 1024                               # 8 kv heads * 128
+HIDDEN_BYTES = SEQ * HIDDEN * 4              # one prefill hidden, 4 MiB
+STATE_HDR = 704                              # magic/seq/cell hdr + 56*(type,row_size)
+STATE_PER_TOK = N_LAYERS * 2 * KV_EMBD * 4 + 12   # 229388 B per cached token
+STAGE_RE = re.compile(r"^/tmp/engine_[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?$")
+
+
+def _t(name, default):
+    return float(os.environ.get("SX_T_" + name) or default)
+
+
+T_EMBED = _t("EMBED", 300)
+T_SCP = _t("SCP", 900)
+T_NPU = _t("NPU", 900)
+T_STATE = _t("STATE", 300)
+T_FIRST = _t("FIRST", 300)
+T_DECODE = _t("DECODE", 1800)
+T_CLEAN = _t("CLEAN", 120)
+TMP_TTL = float(os.environ.get("SX_TMP_TTL") or 1800)
+WINDOW_S = float(os.environ.get("SX_WINDOW_S") or 60)
+PROGRESS = os.environ.get("SX_PROGRESS", "0") == "1"
+
+# ---------------------------------------------------------------- output
+_out_lock = threading.Lock()
+
+
+def emit(obj):
+    line = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+    with _out_lock:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+
+def note(text):
+    """Human-readable trace goes to stderr so stdout stays machine-parseable."""
+    with _out_lock:
+        sys.stderr.write(text + "\n")
+        sys.stderr.flush()
+
+
+# ---------------------------------------------------------------- errors
+class StageError(Exception):
+    def __init__(self, stage, detail, rc=None, t_s=None):
+        self.stage = stage
+        self.detail = str(detail)[:600]
+        self.rc = rc
+        self.t_s = t_s
+        super().__init__(f"{stage}: {self.detail}")
+
+
+class Cancelled(Exception):
+    def __init__(self, stage):
+        self.stage = stage
+        super().__init__("cancelled at " + stage)
+
+
+def run(argv, stage, timeout_s, stdin_text=None):
+    """Run argv (list form, no shell) and raise StageError on rc!=0/timeout."""
+    t0 = time.monotonic()
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True,
+                           timeout=timeout_s, check=False,
+                           input=stdin_text,
+                           stdin=subprocess.DEVNULL if stdin_text is None else None)
+    except subprocess.TimeoutExpired:
+        raise StageError(stage, f"timeout after {timeout_s:.0f}s", None,
+                         time.monotonic() - t0)
+    dt = time.monotonic() - t0
+    if p.returncode != 0:
+        detail = (p.stderr or "").strip() or (p.stdout or "").strip()
+        raise StageError(stage, detail[-600:] or "no output", p.returncode, dt)
+    return p.stdout, dt
+
+
+# --------------------------------------------------------------- metrics
+class Hist:
+    __slots__ = ("vals",)
+
+    def __init__(self):
+        self.vals = deque(maxlen=512)
+
+    def add(self, x):
+        self.vals.append(float(x))
+
+    def summary(self):
+        v = sorted(self.vals)
+        n = len(v)
+        if not n:
+            return {"n": 0}
+
+        def pct(p):
+            i = min(n - 1, max(0, int(math.ceil(p * n)) - 1))
+            return round(v[i], 3)
+
+        return {"n": n, "avg": round(sum(v) / n, 3), "p50": pct(0.50),
+                "p95": pct(0.95), "max": round(v[-1], 3)}
+
+
+class Metrics:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.t0 = time.monotonic()
+        self.counts = {k: 0 for k in ("submitted", "ok", "error", "busy",
+                                      "cancelled", "rejected", "unknown_op")}
+        self.stage_s = {}
+        self.stage_n = {}
+        self.lat = {k: Hist() for k in ("queue_wait_s", "prefill_s",
+                                        "decode_s", "e2e_s")}
+        self.busy = {"prefill": 0.0, "decode": 0.0}
+        self.tokens_ok = 0
+        self.window = deque()
+        self.clean = {"files": 0, "bytes": 0, "errors": 0, "refused": 0}
+        self.depth_max = {"prefill": 0, "decode": 0}
+        self.queues = {}
+
+    def inc(self, name, n=1):
+        with self.lock:
+            self.counts[name] = self.counts.get(name, 0) + n
+
+    def stage(self, name, dt):
+        with self.lock:
+            self.stage_s[name] = self.stage_s.get(name, 0.0) + dt
+            self.stage_n[name] = self.stage_n.get(name, 0) + 1
+
+    def busy_add(self, worker, dt):
+        with self.lock:
+            self.busy[worker] += dt
+
+    def observe_depth(self, name, depth):
+        with self.lock:
+            if depth > self.depth_max.get(name, 0):
+                self.depth_max[name] = depth
+
+    def cleaned(self, nfiles, nbytes, errors=0, refused=0):
+        with self.lock:
+            self.clean["files"] += nfiles
+            self.clean["bytes"] += nbytes
+            self.clean["errors"] += errors
+            self.clean["refused"] += refused
+
+    def _ok_tokens(self, tokens):
+        now = time.monotonic()
+        with self.lock:
+            self.tokens_ok += tokens
+            self.window.append((now, tokens))
+
+    def record(self, status, edges, tokens=0):
+        if status == "ok":
+            self.inc("ok")
+            self._ok_tokens(tokens)
+        elif status == "cancelled":
+            self.inc("cancelled")
+        elif status == "busy":
+            self.inc("busy")
+        else:
+            self.inc("error")
+        with self.lock:
+            for name, val in edges.items():
+                if val is not None:
+                    self.lat[name].add(val)
+
+    def snapshot(self, reg):
+        now = time.monotonic()
+        with self.lock:
+            while self.window and self.window[0][0] < now - WINDOW_S:
+                self.window.popleft()
+            win_tok = sum(t for _, t in self.window)
+            win_n = len(self.window)
+            span = min(WINDOW_S, max(now - self.t0, 1e-6))
+            up = now - self.t0
+            inflight = reg.stage_counts()
+            return {
+                "op": "metrics",
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "uptime_s": round(up, 2),
+                "queues": {name: {"depth": q.qsize(), "max": MAX_QUEUE,
+                                  "depth_max": self.depth_max.get(name, 0)}
+                           for name, q in self.queues.items()},
+                "workers": {
+                    "prefill": {"busy_s": round(self.busy["prefill"], 2),
+                                "util": round(self.busy["prefill"] / up, 3) if up else 0.0,
+                                "in_flight": inflight.get("prefill", 0)},
+                    "decode": {"busy_s": round(self.busy["decode"], 2),
+                               "util": round(self.busy["decode"] / up, 3) if up else 0.0,
+                               "in_flight": inflight.get("decode", 0)},
+                },
+                "requests": dict(self.counts, in_flight=sum(inflight.values()),
+                                 queued=inflight.get("queued", 0)),
+                "latency_s": {k: v.summary() for k, v in self.lat.items()},
+                "stage_s": {k: round(v, 3) for k, v in sorted(self.stage_s.items())},
+                "stage_avg_ms": {k: round(1000.0 * v / max(self.stage_n[k], 1), 1)
+                                 for k, v in sorted(self.stage_s.items())},
+                "goodput": {
+                    "tokens_ok": self.tokens_ok,
+                    "window_s": WINDOW_S,
+                    "tok_s_window": round(win_tok / span, 3),
+                    "tok_s_cumulative": round(self.tokens_ok / max(up, 1e-6), 3),
+                    "req_s_window": round(win_n / span, 4),
+                },
+                "cleanup": dict(self.clean,
+                                tmp_left_local=len(glob.glob("/tmp/engine_*"))),
+            }
+
+
+M = Metrics()
+
+
+# ------------------------------------------------------------- registry
+class Req:
+    def __init__(self, rid, n, prompt=None, hidden=None, first_row=-1, pos0=SEQ):
+        self.rid = rid
+        self.n = n
+        self.prompt = prompt
+        self.hidden = hidden
+        self.first_row = first_row
+        self.pos0 = pos0
+        self.first = None
+        self.t_submit = time.monotonic()
+        self.t_start = None
+        self.t_prefill = None
+        self.t_decode_start = None
+        self.stage = "queued"
+        self.cancel = False
+        self.done = False
+        self.lock = threading.Lock()
+        self.tag = ""
+        self.stages = {}
+        self.paths = set()          # local files this engine created
+        self.rpaths = set()         # remote files/dirs this engine created
+
+    def check(self, stage):
+        if self.cancel:
+            raise Cancelled(stage)
+
+    def take(self, name):
+        self.stage = name
+
+
+class Registry:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reqs = {}
+
+    def add(self, req):
+        with self.lock:
+            if req.rid in self.reqs:
+                return False
+            self.reqs[req.rid] = req
+            return True
+
+    def get(self, rid):
+        with self.lock:
+            return self.reqs.get(rid)
+
+    def pop(self, rid):
+        with self.lock:
+            return self.reqs.pop(rid, None)
+
+    def all(self):
+        with self.lock:
+            return list(self.reqs.values())
+
+    def stage_counts(self):
+        out = {}
+        with self.lock:
+            for r in self.reqs.values():
+                out[r.stage] = out.get(r.stage, 0) + 1
+        return out
+
+
+REG = Registry()
 prefill_q = queue.Queue(maxsize=MAX_QUEUE)
 decode_q = queue.Queue(maxsize=MAX_QUEUE)
+M.queues = {"prefill": prefill_q, "decode": decode_q}
 
-def sh(cmd):
-    return subprocess.run(cmd, shell=True, check=True, text=True,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
 
+# -------------------------------------------------------------- cleanup
+def _rm_local(path):
+    if not STAGE_RE.match(path):
+        M.cleaned(0, 0, refused=1)
+        return
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        size = 0
+    try:
+        os.unlink(path)
+        M.cleaned(1, size)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        M.cleaned(0, 0, errors=1)
+
+
+def _rm_remote(paths):
+    safe = [p for p in paths if STAGE_RE.match(p)]
+    refused = len(paths) - len(safe)
+    if refused:
+        M.cleaned(0, 0, refused=refused)
+    if not safe:
+        return
+    cmd = "rm -rf -- " + " ".join(shlex.quote(p) for p in safe)
+    try:
+        run(["ssh", "-n", B, "--", cmd], "cleanup", T_CLEAN)
+        M.cleaned(len(safe), 0)
+    except StageError:
+        M.cleaned(0, 0, errors=1)
+
+
+def cleanup_req(req):
+    if req.paths:
+        for p in sorted(req.paths):
+            _rm_local(p)
+        req.paths.clear()
+    if req.rpaths:
+        _rm_remote(sorted(req.rpaths))
+        req.rpaths.clear()
+
+
+def sweep(ttl_s=None, why="startup"):
+    """Remove stale per-request scratch. Only /tmp/engine_* is ever touched."""
+    n = 0
+    for p in glob.glob("/tmp/engine_*"):
+        try:
+            if ttl_s is not None and time.time() - os.path.getmtime(p) < ttl_s:
+                continue
+            if os.path.isdir(p):
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                os.unlink(p)
+            n += 1
+        except OSError:
+            pass
+    mmin = 0 if ttl_s is None else max(1, int(ttl_s / 60))
+    cmd = ("find /tmp -maxdepth 1 \\( -name 'engine_*' -o -name 'layer*_out.bin' \\) "
+           "-mmin +%d -exec rm -rf {} + 2>/dev/null; true" % mmin)
+    try:
+        run(["ssh", "-n", B, "--", cmd], "sweep", T_CLEAN)
+    except StageError:
+        pass
+    note(f"[sweep] {why}: removed {n} local stale entries (ttl={ttl_s})")
+
+
+# --------------------------------------------------------------- helpers
+def finish(req, payload):
+    """Emit exactly one terminal line per request."""
+    with req.lock:
+        if req.done:
+            return False
+        req.done = True
+    REG.pop(req.rid)
+    emit(payload)
+    return True
+
+
+def fail(req, stage, exc, e2e=None):
+    payload = {"id": req.rid, "status": "error", "stage": stage,
+               "error": getattr(exc, "detail", str(exc))}
+    if getattr(exc, "rc", None) is not None:
+        payload["rc"] = exc.rc
+    if e2e is not None:
+        payload["e2e_s"] = round(e2e, 3)
+    cleanup_req(req)
+    M.record("error", {"e2e_s": e2e})
+    finish(req, payload)
+
+
+def _cancel_terminal(req, stage):
+    e2e = time.monotonic() - req.t_start if req.t_start else \
+        time.monotonic() - req.t_submit
+    cleanup_req(req)
+    M.record("cancelled", {"e2e_s": e2e})
+    finish(req, {"id": req.rid, "status": "cancelled", "stage": stage,
+                 "e2e_s": round(e2e, 3)})
+
+
+def _check_hidden(path):
+    if not path or not os.path.isabs(path):
+        raise StageError("verify", "hidden path must be absolute")
+    try:
+        size = os.path.getsize(path)
+    except OSError as e:
+        raise StageError("verify", f"hidden unreadable: {e.strerror} ({path})")
+    if size != HIDDEN_BYTES:
+        raise StageError("verify", f"hidden size {size} != {HIDDEN_BYTES}")
+
+
+def _verify_artifacts(out, tokens, t_run):
+    m27 = re.search(r"^L27 (\d+) (\d+)$", out, re.M)
+    mst = re.search(r"^STATE (\d+)$", out, re.M)
+    if not m27 or not mst:
+        raise StageError("verify", "missing stat output: " + out.strip()[:200])
+    size27, mtime27 = int(m27.group(1)), int(m27.group(2))
+    if size27 != HIDDEN_BYTES:
+        raise StageError("verify", f"layer27 size {size27} != {HIDDEN_BYTES}")
+    if mtime27 < int(t_run) - 2:
+        raise StageError("verify", "layer27 is stale (mtime older than this run)")
+    size = int(mst.group(1))
+    want = STATE_HDR + STATE_PER_TOK * tokens
+    if size != want:
+        raise StageError("verify", f"state size {size} != {want} for {tokens} tokens")
+
+
+def _progress(req, stage):
+    if PROGRESS:
+        emit({"id": req.rid, "event": "stage", "stage": stage,
+              "t_s": round(time.monotonic() - req.t_submit, 3)})
+
+
+# --------------------------------------------------------------- workers
 def prefill_worker():
     while True:
-        item = prefill_q.get()
-        if item is None:
-            prefill_q.task_done(); return
-        rid, hidden, n, first_row, pos0 = item
-        print(f"[prefill] start {rid}", flush=True)
-        t0 = time.time()
-        tag = uuid.uuid4().hex[:8]
-        kv_remote = f"/tmp/engine_{tag}_kv"
-        hidden_remote = f"/tmp/engine_{tag}_hidden.bin"
-        state_remote = f"/tmp/engine_{tag}_state.bin"
-        state_local = f"/tmp/engine_{tag}_state.bin"
-        layer_local = f"/tmp/engine_{tag}_layer27.bin"
-        try:
-            sh(f"scp -q {hidden} {B}:{hidden_remote}")
-            sh(f"ssh -n {B} 'rm -rf {kv_remote} && mkdir -p {kv_remote} && cd {SX} && "
-               f"LD_LIBRARY_PATH=/opt/xilinx/xrt/lib:/opt/rocm/lib SX_ALL=1 "
-               f"SX_PACK_CACHE=/tmp/sx_pack_old SX_KV_DIR={kv_remote} "
-               f"./sx-npu-all {MODEL} {XCLBIN} {INSTS} 0 {hidden_remote} >/dev/null'")
-            sh(f"ssh -n {B} 'cd {SX} && python3 tools/skv-to-state.py {kv_remote} {state_remote} {pos0 if pos0 < 512 else 512} >/dev/null'")
-            sh(f"scp -q {B}:/tmp/layer27_out.bin {layer_local}")
-            out = sh(f"{PY_A} {SX}/tools/first-token.py /home/user/models/Qwen3-1.7B {layer_local} {first_row}")
-            first = int(re.search(r"first_token\s+(\d+)", out).group(1))
-            sh(f"scp -q {B}:{state_remote} {state_local}")
-            prefill_s = round(time.time() - t0, 2)
-            print(f"[prefill] done {rid} {prefill_s}s", flush=True)
-            decode_q.put((rid, n, first, state_local, tag, prefill_s, pos0))
-        except Exception as e:
-            print(json.dumps({"id": rid, "status": "error", "stage": "prefill", "error": str(e)}), flush=True)
-        finally:
+        req = prefill_q.get()
+        if req is None:
             prefill_q.task_done()
+            return
+        t_busy = time.monotonic()
+        try:
+            if req.cancel:
+                raise Cancelled("queued")
+            req.t_start = time.monotonic()
+            req.take("prefill")
+            tag = uuid.uuid4().hex[:8]
+            req.tag = tag
+            hidden_remote = f"/tmp/engine_{tag}_hidden.bin"
+            kv_remote = f"/tmp/engine_{tag}_kv"
+            state_remote = f"/tmp/engine_{tag}_state.bin"
+            state_local = f"/tmp/engine_{tag}_state.bin"
+            layer_local = f"/tmp/engine_{tag}_layer27.bin"
+            req.rpaths.update({hidden_remote, kv_remote, state_remote})
+
+            # 1) embed (text prompts only; a supplied hidden is used as-is)
+            if req.prompt is not None:
+                hidden_local = f"/tmp/engine_{tag}_hidden.bin"
+                req.paths.add(hidden_local)
+                out, dt = run([PY_A, f"{SX}/tools/prompt-hidden.py", HF_DIR,
+                               req.prompt, hidden_local, str(SEQ)],
+                              "embed", T_EMBED)
+                M.stage("embed", dt)
+                req.stages["embed_s"] = round(dt, 3)
+                m = re.search(r"real_len\s+(\d+)", out)
+                if not m:
+                    raise StageError("embed", "real_len missing from prompt-hidden")
+                real_len = max(1, min(int(m.group(1)), SEQ))
+                req.first_row = real_len - 1
+                req.pos0 = real_len
+                mt = re.search(r"timing\s+load_s=([\d.]+)\s+compute_s=([\d.]+)", out)
+                if mt:
+                    req.stages["embed_load_s"] = float(mt.group(1))
+                    req.stages["embed_compute_s"] = float(mt.group(2))
+                req.hidden = hidden_local
+            else:
+                hidden_local = req.hidden
+            _check_hidden(hidden_local)
+            _progress(req, "embedded")
+
+            # 2) upload hidden
+            req.check("upload")
+            _, dt = run(["scp", "-q", "--", hidden_local, f"{B}:{hidden_remote}"],
+                        "upload", T_SCP)
+            M.stage("upload_hidden", dt)
+            req.stages["upload_s"] = round(dt, 3)
+            req.check("npu")
+
+            # 3) NPU prefill, 28 layers. The fixed remote scratch names mean only
+            #    one prefill may run at a time; the startup flock enforces that.
+            npu_cmd = (
+                "rm -rf %s && mkdir -p %s && rm -f /tmp/layer27_out.bin; cd %s && "
+                "LD_LIBRARY_PATH=/opt/xilinx/xrt/lib:/opt/rocm/lib SX_ALL=1 "
+                "SX_PACK_CACHE=%s SX_KV_DIR=%s "
+                "./sx-npu-all %s %s %s 0 %s"
+                % (shlex.quote(kv_remote), shlex.quote(kv_remote), shlex.quote(SX),
+                   shlex.quote(CACHE), shlex.quote(kv_remote),
+                   shlex.quote(MODEL), shlex.quote(XCLBIN),
+                   shlex.quote(INSTS), shlex.quote(hidden_remote))
+            )
+            _progress(req, "npu_start")
+            _, dt = run(["ssh", "-n", B, "--", npu_cmd], "npu", T_NPU)
+            M.stage("npu", dt)
+            req.stages["npu_s"] = round(dt, 3)
+            _progress(req, "npu_done")
+            req.check("state")
+
+            # 4) state build + freshness/size verification in one round trip
+            tokens = min(max(int(req.pos0), 1), SEQ)
+            state_cmd = (
+                "cd %s && stat -c 'L27 %%s %%Y' /tmp/layer27_out.bin && "
+                "python3 tools/skv-to-state.py %s %s %d >/dev/null && "
+                "stat -c 'STATE %%s' %s"
+                % (shlex.quote(SX), shlex.quote(kv_remote),
+                   shlex.quote(state_remote), tokens, shlex.quote(state_remote))
+            )
+            out, dt = run(["ssh", "-n", B, "--", state_cmd], "state_build", T_STATE)
+            M.stage("state_build", dt)
+            req.stages["state_build_s"] = round(dt, 3)
+            _verify_artifacts(out, tokens, req.t_start)
+
+            # 5) last-layer hidden -> Arc for final norm + lm_head
+            _, dt = run(["scp", "-q", "--", f"{B}:/tmp/layer27_out.bin", layer_local],
+                        "fetch_layer", T_SCP)
+            req.paths.add(layer_local)
+            M.stage("fetch_layer", dt)
+            req.stages["fetch_s"] = round(dt, 3)
+            req.check("first_token")
+            out, dt = run([PY_A, f"{SX}/tools/first-token.py", HF_DIR, layer_local,
+                           str(req.first_row)], "first_token", T_FIRST)
+            M.stage("first_token", dt)
+            req.stages["first_token_s"] = round(dt, 3)
+            mt = re.search(r"timing\s+load_s=([\d.]+)\s+compute_s=([\d.]+)", out)
+            if mt:
+                req.stages["first_token_load_s"] = float(mt.group(1))
+                req.stages["first_token_compute_s"] = float(mt.group(2))
+            m = re.search(r"first_token\s+(\d+)", out)
+            if not m:
+                raise StageError("first_token", "no first_token in output")
+            req.first = int(m.group(1))
+
+            # 6) state back to A, then hand to the decode worker
+            req.check("state_fetch")
+            _, dt = run(["scp", "-q", "--", f"{B}:{state_remote}", state_local],
+                        "state_fetch", T_SCP)
+            req.paths.add(state_local)
+            M.stage("state_fetch", dt)
+            req.stages["state_fetch_s"] = round(dt, 3)
+            want = STATE_HDR + STATE_PER_TOK * tokens
+            size = os.path.getsize(state_local)
+            if size != want:
+                raise StageError("verify", f"state size {size} != {want}")
+
+            req.t_prefill = time.monotonic()
+            req.stages["prefill_total_s"] = round(req.t_prefill - req.t_start, 3)
+            M.observe_depth("decode", decode_q.qsize() + 1)
+            req.take("queued")
+            note(f"[prefill] done {req.rid} {req.stages['prefill_total_s']}s")
+            decode_q.put(req)
+        except Cancelled as e:
+            note(f"[prefill] cancelled {req.rid} at {e.stage}")
+            _cancel_terminal(req, e.stage)
+        except StageError as e:
+            note(f"[prefill] error {req.rid} {e.stage}: {e.detail}")
+            e2e = time.monotonic() - req.t_start if req.t_start else None
+            fail(req, e.stage, e, e2e)
+        except Exception as e:                                   # noqa: BLE001
+            note(f"[prefill] unexpected {req.rid}: {e!r}")
+            fail(req, "prefill", e)
+        finally:
+            M.busy_add("prefill", time.monotonic() - t_busy)
+            prefill_q.task_done()
+
 
 def decode_worker():
     while True:
-        item = decode_q.get()
-        if item is None:
-            decode_q.task_done(); return
-        rid, n, first, state_local, tag, prefill_s, pos0 = item
-        print(f"[decode] start {rid}", flush=True)
-        t0 = time.time()
-        remote_state = f"/tmp/engine_{tag}_state.bin"
+        req = decode_q.get()
+        if req is None:
+            decode_q.task_done()
+            return
+        t_busy = time.monotonic()
+        done = False
         try:
-            sh(f"scp -q {state_local} {B}:{remote_state}")
-            dec = sh(f"ssh -n {B} 'cd ~/source/strix.cpp && LD_LIBRARY_PATH=/opt/rocm/lib "
-                     f"/tmp/state-decode {GGUF} {remote_state} {first} {n} {pos0}'")
-            toks = [int(x.split()[1]) for x in dec.strip().splitlines() if x.strip() and x.split()[0].isdigit()]
-            print(json.dumps({"id": rid, "status": "ok", "first": first, "tokens": toks,
-                              "prefill_s": prefill_s,
-                              "decode_s": round(time.time() - t0, 2)}), flush=True)
-        except Exception as e:
-            print(json.dumps({"id": rid, "status": "error", "stage": "decode", "error": str(e)}), flush=True)
+            if req.cancel:
+                raise Cancelled("queued")
+            req.t_decode_start = time.monotonic()
+            req.take("decode")
+            state_local = f"/tmp/engine_{req.tag}_state.bin"
+            remote_state = f"/tmp/engine_{req.tag}_state.bin"
+            _, dt = run(["scp", "-q", "--", state_local, f"{B}:{remote_state}"],
+                        "state_upload", T_SCP)
+            M.stage("state_upload", dt)
+            req.stages["state_upload_s"] = round(dt, 3)
+            req.check("decode")
+            dec_cmd = (
+                "cd %s && LD_LIBRARY_PATH=/opt/rocm/lib %s %s %s %d %d %d"
+                % (shlex.quote(os.path.dirname(DECODE_BIN) or "/tmp"),
+                   shlex.quote(DECODE_BIN), shlex.quote(GGUF),
+                   shlex.quote(remote_state), int(req.first), int(req.n),
+                   int(min(req.pos0, SEQ)))
+            )
+            out, dt = run(["ssh", "-n", B, "--", dec_cmd], "decode", T_DECODE)
+            M.stage("decode_compute", dt)
+            req.stages["decode_compute_s"] = round(dt, 3)
+            toks = [int(x.split()[1]) for x in out.strip().splitlines()
+                    if x.strip() and x.split()[0].isdigit()
+                    and len(x.split()) == 2]
+            decode_s = time.monotonic() - req.t_decode_start
+            now_mono = time.monotonic()
+            e2e = now_mono - req.t_submit
+            qwait = (req.t_start - req.t_submit) if req.t_start else None
+            prefill_s = (req.t_prefill - req.t_start) if req.t_prefill else None
+            ntok = 1 + len(toks)
+
+            def ep(mono):
+                return round(time.time() - (now_mono - mono), 3)
+
+            payload = {
+                "id": req.rid, "status": "ok",
+                "first": req.first, "tokens": toks, "n_tokens": ntok,
+                "n_requested": req.n,
+                # kept for existing callers
+                "prefill_s": round(prefill_s, 3) if prefill_s is not None else None,
+                "decode_s": round(decode_s, 3),
+                "e2e_s": round(e2e, 3),
+                "queue_wait_s": round(qwait, 3) if qwait is not None else None,
+                "tok_s": round(ntok / e2e, 4) if e2e > 0 else None,
+                "span": {"submit": ep(req.t_submit),
+                         "start": ep(req.t_start) if req.t_start else None,
+                         "prefill_end": ep(req.t_prefill) if req.t_prefill else None,
+                         "end": ep(now_mono)},
+                "stages": dict(req.stages, decode_total_s=round(decode_s, 3)),
+            }
+            if len(toks) < int(req.n):
+                payload["tokens_short"] = True
+            cleanup_req(req)
+            M.record("ok", {"queue_wait_s": qwait, "prefill_s": prefill_s,
+                            "decode_s": decode_s, "e2e_s": e2e}, tokens=ntok)
+            finish(req, payload)
+            done = True
+            note(f"[decode] done {req.rid} {round(decode_s, 2)}s e2e {round(e2e, 2)}s")
+        except Cancelled as e:
+            note(f"[decode] cancelled {req.rid} at {e.stage}")
+            _cancel_terminal(req, e.stage)
+            done = True
+        except StageError as e:
+            note(f"[decode] error {req.rid} {e.stage}: {e.detail}")
+            fail(req, e.stage, e)
+            done = True
+        except Exception as e:                                   # noqa: BLE001
+            note(f"[decode] unexpected {req.rid}: {e!r}")
+            fail(req, "decode", e)
+            done = True
         finally:
+            if not done:
+                cleanup_req(req)
+            M.busy_add("decode", time.monotonic() - t_busy)
             decode_q.task_done()
 
-def main():
-    tp = threading.Thread(target=prefill_worker, daemon=True)
-    td = threading.Thread(target=decode_worker, daemon=True)
-    tp.start(); td.start()
 
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        req = {}
+# ---------------------------------------------------------------- submit
+RID_CLEAN = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def _submit(msg):
+    rid = msg.get("id")
+    rid = str(rid) if rid is not None else f"r{int(time.time() * 1000) % 10 ** 9}"
+    M.inc("submitted")
+    if not rid or len(rid) > 64 or RID_CLEAN.sub("", rid) != rid:
+        M.inc("rejected")
+        emit({"id": None, "status": "error", "stage": "submit",
+              "error": "bad id (allowed: A-Z a-z 0-9 . _ -, max 64)"})
+        return
+    prompt = msg.get("prompt")
+    hidden = msg.get("hidden")
+    try:
+        if prompt is not None:
+            if not isinstance(prompt, str) or not prompt:
+                raise StageError("submit", "prompt must be a non-empty string")
+            if len(prompt) > 16384:
+                raise StageError("submit", "prompt longer than 16384 chars")
+        elif hidden is not None:
+            if not isinstance(hidden, str) or not os.path.isabs(hidden):
+                raise StageError("submit", "hidden must be an absolute path")
+            _check_hidden(hidden)
+        else:
+            raise StageError("submit", "need prompt or hidden")
+        n = int(msg.get("n") or 16)
+        if not 1 <= n <= 1024:
+            raise StageError("submit", "n out of range 1..1024")
+        pos0 = int(msg.get("pos0") or SEQ)
+        if not 1 <= pos0 <= SEQ:
+            raise StageError("submit", "pos0 out of range 1..512")
+        first_row = int(msg.get("first_row", -1))
+        if not -SEQ <= first_row < SEQ:
+            raise StageError("submit", "first_row out of range")
+        req = Req(rid, n, prompt=prompt, hidden=hidden,
+                  first_row=first_row, pos0=pos0)
+        if not REG.add(req):
+            M.inc("rejected")
+            emit({"id": rid, "status": "error", "stage": "submit",
+                  "error": "duplicate id"})
+            return
+        M.observe_depth("prefill", prefill_q.qsize() + 1)
+        prefill_q.put_nowait(req)
+        if PROGRESS:
+            emit({"id": rid, "event": "accepted",
+                  "queue_depth": prefill_q.qsize()})
+    except queue.Full:
+        REG.pop(rid)
+        M.inc("busy")
+        emit({"id": rid, "status": "busy", "stage": "submit",
+              "error": f"prefill queue full (max {MAX_QUEUE})"})
+    except StageError as e:
+        M.inc("rejected")
+        emit({"id": rid, "status": "error", "stage": e.stage, "error": e.detail})
+    except (TypeError, ValueError) as e:
+        M.inc("rejected")
+        emit({"id": rid, "status": "error", "stage": "submit",
+              "error": f"bad field: {e}"})
+
+
+def _drop_from_queue(q, req):
+    """Remove an unstarted request from a queue without hanging join()."""
+    with q.mutex:
         try:
-            req = json.loads(line)
-            rid = req.get("id", str(int(time.time()*1000)))
-            hidden = req.get("hidden")
-            if not hidden:
-                hidden = f"/tmp/engine_prompt_{rid}.bin"
-                ph = sh(f"{PY_A} {SX}/tools/prompt-hidden.py /home/user/models/Qwen3-1.7B "
-                        f"{shlex.quote(req['prompt'])} {hidden} 512")
-                real_len = int(re.search(r"real_len\s+(\d+)", ph).group(1))
-                first_row = real_len - 1
-                pos0 = real_len
-            else:
-                first_row = int(req.get("first_row", -1))
-                pos0 = int(req.get("pos0", 512))
-            prefill_q.put_nowait((rid, hidden, int(req.get("n", 16)), first_row, pos0))
-        except queue.Full:
-            print(json.dumps({"id": req.get("id"), "status": "busy", "error": "prefill queue full"}), flush=True)
-        except Exception as e:
-            print(json.dumps({"id": None, "status": "error", "error": str(e)}), flush=True)
+            q.queue.remove(req)
+        except ValueError:
+            return False
+        q.unfinished_tasks -= 1
+        q.not_full.notify()
+    return True
 
+
+def _cancel(msg):
+    rid = msg.get("id")
+    if rid == "all":
+        targets = REG.all()
+    else:
+        r = REG.get(str(rid))
+        targets = [r] if r else []
+        if not targets:
+            emit({"id": rid, "status": "error", "stage": "cancel",
+                  "error": "unknown id"})
+            return
+    for req in targets:
+        req.cancel = True
+        dropped = _drop_from_queue(prefill_q, req) or _drop_from_queue(decode_q, req)
+        if dropped:
+            note(f"[cancel] dropped queued {req.rid}")
+            _cancel_terminal(req, "queued")
+        else:
+            emit({"id": req.rid, "event": "cancel_ack",
+                  "stage": req.stage, "accepted": True})
+
+
+# ------------------------------------------------------------------ main
+def main():
+    lock_f = open(LOCK_PATH, "w")
+    try:
+        fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        emit({"id": None, "status": "error", "stage": "startup",
+              "error": f"another engine instance holds {LOCK_PATH} "
+                       f"(fixed remote scratch names collide); set SX_LOCK to override"})
+        return 2
+
+    sweep(TMP_TTL, "startup")
+    tp = threading.Thread(target=prefill_worker, name="prefill", daemon=True)
+    td = threading.Thread(target=decode_worker, name="decode", daemon=True)
+    tp.start()
+    td.start()
+    note("[engine] ready (PD workers up)")
+
+    stop = threading.Event()
+
+    def _sig(signum, frame):
+        stop.set()
+        raise KeyboardInterrupt
+
+    for s in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(s, _sig)
+        except ValueError:
+            pass
+
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError as e:
+                M.inc("rejected")
+                emit({"id": None, "status": "error", "stage": "parse",
+                      "error": f"bad json: {e.msg} at col {e.colno}"})
+                continue
+            if not isinstance(msg, dict):
+                M.inc("rejected")
+                emit({"id": None, "status": "error", "stage": "parse",
+                      "error": "line must be a json object"})
+                continue
+            op = msg.get("op")
+            if op in (None, "submit"):
+                _submit(msg)
+            elif op == "metrics":
+                emit(M.snapshot(REG))
+            elif op == "cancel":
+                _cancel(msg)
+            elif op == "ping":
+                emit({"op": "ping", "status": "ok",
+                      "uptime_s": round(time.monotonic() - M.t0, 2),
+                      "queue_depth": prefill_q.qsize(),
+                      "in_flight": sum(REG.stage_counts().values())})
+            elif op == "shutdown":
+                break
+            else:
+                M.inc("unknown_op")
+                emit({"id": msg.get("id"), "status": "error", "stage": "op",
+                      "error": f"unknown op {op!r}"})
+    except KeyboardInterrupt:
+        note("[engine] signal, draining")
+
+    # drain: refuse new work, cancel what has not started, let in-flight finish.
+    # Sentinels go in stages: the prefill worker may still hand a request to the
+    # decode worker, so decode_q must only be closed after prefill has stopped.
+    for req in REG.all():
+        if req.stage == "queued":
+            req.cancel = True
+            _drop_from_queue(prefill_q, req) or _drop_from_queue(decode_q, req)
+            _cancel_terminal(req, "queued")
     prefill_q.put(None)
-    prefill_q.join()
+    tp.join(max(1.0, T_NPU + 60))
     decode_q.put(None)
-    decode_q.join()
+    td.join(max(1.0, 300))
+    if tp.is_alive() or td.is_alive():
+        note("[engine] exit with workers still busy; startup sweep will collect")
+    else:
+        sweep(None, "shutdown")
+    emit({"op": "shutdown", "status": "ok", "uptime_s": round(time.monotonic() - M.t0, 2),
+          "requests": dict(M.counts)})
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
