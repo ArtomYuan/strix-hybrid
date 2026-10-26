@@ -93,16 +93,25 @@ Do not spend more time on N-tile changes until the engine is complete.
 
 Done:
 
-- first token from NPU layer-27 hidden + Arc final norm/lm_head (no GPU prefill);
+- first token from NPU layer-27 hidden, final norm + lm_head from the `.sx`
+  weights on `host-b` (no GPU prefill, no Arc subprocess);
+- request path fully local to `host-b`: tokenize + embed + NPU prefill + state
+  build + final norm/lm_head + GPU decode; `host-as` is out of the path;
 - persistent request entry (`tools/sx-engine.py`);
 - bounded FIFO queue;
-- PD-separated prefill/decode workers; two requests ~30 s vs ~58 s serial.
+- PD-separated prefill/decode workers; two requests ~30 s vs ~58 s serial;
+- scheduler telemetry, cooperative cancel, per-request cleanup, flock, SIGTERM
+  drain;
+- short prompt: first=444, tokens `64721 11 323`, e2e **21.47 s** (was 33.7 s);
+  16/16 greedy tokens match the GPU prefill reference.
 
 Blocked:
 
 - multi-sequence decode: `llama_state_seq_set_data` requires `n_stream` to match `n_seq_max`; SKV1 is single-stream. A two-stream state would duplicate cells and K/V.
 
-Next: scheduler metrics and engine hardening.
+Next: move the whole-file `.sx` CRC validation out of the per-request
+`sx-npu-all` path (~13.2 s of the 20.5 s npu stage); then 512-token prompt
+measurements.
 
 ## P3 — full Qwen3-1.7B prefill/decode split
 
