@@ -42,6 +42,10 @@ sx-anchor-cpu: tools/sx-anchor-cpu.cpp src/backends/npu_xrt.cpp $(SX_SRC) includ
 		-o $@ tools/sx-anchor-cpu.cpp src/backends/npu_xrt.cpp $(SX_SRC) \
 		-L/opt/xilinx/xrt/lib -lxrt_coreutil -luuid
 
+sx-npu-all: tools/sx-npu-all.cpp src/backends/npu_xrt.cpp $(SX_SRC) include/sx/npu_backend.h include/sx/format.h include/sx/kv_cache.h
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Iinclude -I/opt/xilinx/xrt/include \
+		-o $@ tools/sx-npu-all.cpp src/backends/npu_xrt.cpp $(SX_SRC) \
+		-L/opt/xilinx/xrt/lib -lxrt_coreutil -luuid
 sx-npu-layer-runner: tools/sx-npu-layer-runner.cpp src/backends/npu_xrt.cpp $(SX_SRC) include/sx/npu_backend.h include/sx/format.h
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Iinclude \
 		-I/opt/xilinx/xrt/include \
