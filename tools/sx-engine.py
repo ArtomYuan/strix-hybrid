@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Persistent request queue for the hybrid engine.
+"""PD-separated hybrid engine.
 
-stdin:  one JSON request per line:
-        {"id": "r1", "hidden": "/path/layer0_in.bin", "n": 16}
-stdout: one JSON result per line, with status/error.
+stdin:  {"id":"r1","hidden":"/path/layer0_in.bin","n":16}
+stdout: {"id":"r1","status":"ok","first":...,"tokens":[...],"prefill_s":...,"decode_s":...}
 
-NPU prefill and GPU decode run on B; final norm + lm_head run on A's Arc XPU.
-Only one request is executed at a time (the NPU and GPU are shared), so the
-queue is a FIFO with bounded backpressure rather than parallel execution.
+Prefill worker: NPU prefill on B -> state -> final norm/lm_head on A's Arc.
+Decode worker:  GPU decode on B from the imported state.
+
+The two workers run concurrently, so a prefill for request N+1 overlaps the
+decode of request N. Each request uses its own KV/state paths.
 """
 import json
 import queue
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
 B = "user@10.0.0.11"
 SX = "~/source/strix-hybrid"
@@ -24,49 +26,73 @@ INSTS = "/tmp/wa512_4c_i8.bin"
 MODEL = "~/models/Qwen3-1.7B-gptq-xpu.sx"
 GGUF = "~/models/Qwen3-1.7B-f16.gguf"
 PY_A = "/home/user/xpu-venv/bin/python"
-MAX_QUEUE = 4
+MAX_QUEUE = 8
+
+prefill_q = queue.Queue(maxsize=MAX_QUEUE)
+decode_q = queue.Queue(maxsize=MAX_QUEUE)
 
 def sh(cmd):
     return subprocess.run(cmd, shell=True, check=True, text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
 
-def run(hidden, n):
-    sh(f"ssh -n {B} 'rm -rf /tmp/engine_kv && mkdir -p /tmp/engine_kv && cd {SX} && "
-       f"LD_LIBRARY_PATH=/opt/xilinx/xrt/lib:/opt/rocm/lib SX_ALL=1 "
-       f"SX_PACK_CACHE=/tmp/sx_pack_old SX_KV_DIR=/tmp/engine_kv "
-       f"./sx-npu-all {MODEL} {XCLBIN} {INSTS} 0 {hidden} >/dev/null'")
-    sh(f"ssh -n {B} 'cd {SX} && python3 tools/skv-to-state.py /tmp/engine_kv /tmp/engine_state.bin >/dev/null'")
-    sh(f"scp -q {B}:/tmp/layer27_out.bin /tmp/engine_layer27.bin")
-    out = sh(f"{PY_A} {SX}/tools/first-token.py /home/user/models/Qwen3-1.7B /tmp/engine_layer27.bin -1")
-    first = int(re.search(r"first_token\s+(\d+)", out).group(1))
-    sh(f"scp -q {B}:/tmp/engine_state.bin /tmp/engine_state.bin")
-    sh(f"scp -q /tmp/engine_state.bin {B}:/tmp/engine_state.bin")
-    dec = sh(f"ssh -n {B} 'cd ~/source/strix.cpp && LD_LIBRARY_PATH=/opt/rocm/lib "
-             f"/tmp/state-decode {GGUF} /tmp/engine_state.bin {first} {n}'")
-    toks = [int(x.split()[1]) for x in dec.strip().splitlines() if x.strip() and x.split()[0].isdigit()]
-    return first, toks
-
-def worker(q):
+def prefill_worker():
     while True:
-        item = q.get()
+        item = prefill_q.get()
         if item is None:
-            q.task_done()
-            return
+            prefill_q.task_done(); return
         rid, hidden, n = item
+        print(f"[prefill] start {rid}", flush=True)
         t0 = time.time()
+        tag = uuid.uuid4().hex[:8]
+        kv_remote = f"/tmp/engine_{tag}_kv"
+        state_remote = f"/tmp/engine_{tag}_state.bin"
+        state_local = f"/tmp/engine_{tag}_state.bin"
+        layer_local = f"/tmp/engine_{tag}_layer27.bin"
         try:
-            first, toks = run(hidden, n)
-            print(json.dumps({"id": rid, "status": "ok", "first": first,
-                              "tokens": toks, "elapsed_s": round(time.time()-t0, 2)}), flush=True)
+            sh(f"ssh -n {B} 'rm -rf {kv_remote} && mkdir -p {kv_remote} && cd {SX} && "
+               f"LD_LIBRARY_PATH=/opt/xilinx/xrt/lib:/opt/rocm/lib SX_ALL=1 "
+               f"SX_PACK_CACHE=/tmp/sx_pack_old SX_KV_DIR={kv_remote} "
+               f"./sx-npu-all {MODEL} {XCLBIN} {INSTS} 0 {hidden} >/dev/null'")
+            sh(f"ssh -n {B} 'cd {SX} && python3 tools/skv-to-state.py {kv_remote} {state_remote} >/dev/null'")
+            sh(f"scp -q {B}:/tmp/layer27_out.bin {layer_local}")
+            out = sh(f"{PY_A} {SX}/tools/first-token.py /home/user/models/Qwen3-1.7B {layer_local} -1")
+            first = int(re.search(r"first_token\s+(\d+)", out).group(1))
+            sh(f"scp -q {B}:{state_remote} {state_local}")
+            prefill_s = round(time.time() - t0, 2)
+            print(f"[prefill] done {rid} {prefill_s}s", flush=True)
+            decode_q.put((rid, n, first, state_local, tag, prefill_s))
         except Exception as e:
-            print(json.dumps({"id": rid, "status": "error", "error": str(e)}), flush=True)
+            print(json.dumps({"id": rid, "status": "error", "stage": "prefill", "error": str(e)}), flush=True)
         finally:
-            q.task_done()
+            prefill_q.task_done()
+
+def decode_worker():
+    while True:
+        item = decode_q.get()
+        if item is None:
+            decode_q.task_done(); return
+        rid, n, first, state_local, tag, prefill_s = item
+        print(f"[decode] start {rid}", flush=True)
+        t0 = time.time()
+        remote_state = f"/tmp/engine_{tag}_state.bin"
+        try:
+            sh(f"scp -q {state_local} {B}:{remote_state}")
+            dec = sh(f"ssh -n {B} 'cd ~/source/strix.cpp && LD_LIBRARY_PATH=/opt/rocm/lib "
+                     f"/tmp/state-decode {GGUF} {remote_state} {first} {n}'")
+            toks = [int(x.split()[1]) for x in dec.strip().splitlines() if x.strip() and x.split()[0].isdigit()]
+            print(json.dumps({"id": rid, "status": "ok", "first": first, "tokens": toks,
+                              "prefill_s": prefill_s,
+                              "decode_s": round(time.time() - t0, 2)}), flush=True)
+        except Exception as e:
+            print(json.dumps({"id": rid, "status": "error", "stage": "decode", "error": str(e)}), flush=True)
+        finally:
+            decode_q.task_done()
 
 def main():
-    q = queue.Queue(maxsize=MAX_QUEUE)
-    th = threading.Thread(target=worker, args=(q,), daemon=True)
-    th.start()
+    tp = threading.Thread(target=prefill_worker, daemon=True)
+    td = threading.Thread(target=decode_worker, daemon=True)
+    tp.start(); td.start()
+
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -75,15 +101,16 @@ def main():
         try:
             req = json.loads(line)
             rid = req.get("id", str(int(time.time()*1000)))
-            item = (rid, req["hidden"], int(req.get("n", 16)))
-            q.put_nowait(item)
+            prefill_q.put_nowait((rid, req["hidden"], int(req.get("n", 16))))
         except queue.Full:
-            print(json.dumps({"id": req.get("id"), "status": "busy",
-                              "error": "queue full"}), flush=True)
+            print(json.dumps({"id": req.get("id"), "status": "busy", "error": "prefill queue full"}), flush=True)
         except Exception as e:
             print(json.dumps({"id": None, "status": "error", "error": str(e)}), flush=True)
-    q.put(None)
-    q.join()
+
+    prefill_q.put(None)
+    prefill_q.join()
+    decode_q.put(None)
+    decode_q.join()
 
 if __name__ == "__main__":
     main()
