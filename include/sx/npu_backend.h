@@ -38,6 +38,10 @@ class NpuXrtBackend : public NpuBackend {
            int32_t* c,
            std::string* error) override;
 
+  bool start(int slot, int M, int N, int K,
+             const int8_t* a, const int8_t* b, std::string* error);
+  bool wait(int slot, int32_t* c, std::string* error);
+
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
