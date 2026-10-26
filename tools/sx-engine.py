@@ -41,7 +41,7 @@ def prefill_worker():
         item = prefill_q.get()
         if item is None:
             prefill_q.task_done(); return
-        rid, hidden, n = item
+        rid, hidden, n, first_row = item
         print(f"[prefill] start {rid}", flush=True)
         t0 = time.time()
         tag = uuid.uuid4().hex[:8]
@@ -58,7 +58,7 @@ def prefill_worker():
                f"./sx-npu-all {MODEL} {XCLBIN} {INSTS} 0 {hidden_remote} >/dev/null'")
             sh(f"ssh -n {B} 'cd {SX} && python3 tools/skv-to-state.py {kv_remote} {state_remote} >/dev/null'")
             sh(f"scp -q {B}:/tmp/layer27_out.bin {layer_local}")
-            out = sh(f"{PY_A} {SX}/tools/first-token.py /home/user/models/Qwen3-1.7B {layer_local} -1")
+            out = sh(f"{PY_A} {SX}/tools/first-token.py /home/user/models/Qwen3-1.7B {layer_local} {first_row}")
             first = int(re.search(r"first_token\s+(\d+)", out).group(1))
             sh(f"scp -q {B}:{state_remote} {state_local}")
             prefill_s = round(time.time() - t0, 2)
@@ -107,9 +107,12 @@ def main():
             hidden = req.get("hidden")
             if not hidden:
                 hidden = f"/tmp/engine_prompt_{rid}.bin"
-                sh(f"{PY_A} {SX}/tools/prompt-hidden.py /home/user/models/Qwen3-1.7B "
-                   f"{shlex.quote(req['prompt'])} {hidden} 512")
-            prefill_q.put_nowait((rid, hidden, int(req.get("n", 16))))
+                ph = sh(f"{PY_A} {SX}/tools/prompt-hidden.py /home/user/models/Qwen3-1.7B "
+                        f"{shlex.quote(req['prompt'])} {hidden} 512")
+                first_row = int(re.search(r"real_len\s+(\d+)", ph).group(1)) - 1
+            else:
+                first_row = int(req.get("first_row", -1))
+            prefill_q.put_nowait((rid, hidden, int(req.get("n", 16)), first_row))
         except queue.Full:
             print(json.dumps({"id": req.get("id"), "status": "busy", "error": "prefill queue full"}), flush=True)
         except Exception as e:

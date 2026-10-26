@@ -102,7 +102,7 @@ Blocked:
 
 - multi-sequence decode: `llama_state_seq_set_data` requires `n_stream` to match `n_seq_max`; SKV1 is single-stream. A two-stream state would duplicate cells and K/V.
 
-Next: pad mask for short prompts, then scheduler metrics.
+Next: validate short-prompt outputs against HF, then scheduler metrics.
 
 ## P3 — full Qwen3-1.7B prefill/decode split
 
