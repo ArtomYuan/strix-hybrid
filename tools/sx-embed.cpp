@@ -63,28 +63,48 @@ long parse_long(const char* s, const char* what) {
 }
 
 void usage(const char* argv0) {
-    std::fprintf(stderr, "usage: %s <model.sx> <out.bin> <token_id>... [--seq N]\n", argv0);
+    std::fprintf(stderr,
+                 "usage: %s <model.sx> <out.bin> <token_id>... [--seq N]\n"
+                 "       %s <model.sx> <token_id>... --out <out.bin> [--seq N]\n",
+                 argv0, argv0);
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 4) {
-        usage(argv[0]);
-        return 2;
-    }
-    const std::string model_path = argv[1];
-    const std::string out_path = argv[2];
+    std::string model_path, out_path;
+    std::vector<std::string> positional;
     std::vector<int> ids;
     int seq = SEQ;
     try {
-        for (int i = 3; i < argc; ++i) {
+        for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--seq" && i + 1 < argc) {
                 seq = (int)parse_long(argv[++i], "seq");
+            } else if (arg == "--out" && i + 1 < argc) {
+                out_path = argv[++i];
             } else {
-                ids.push_back((int)parse_long(argv[i], "token id"));
+                positional.push_back(argv[i]);
             }
+        }
+        // Either: <model.sx> <out.bin> <token_id>..., or <model.sx> <token_id>...
+        // with --out. The second form is what the profiling instructions use.
+        size_t id_start = 1;
+        if (positional.size() < 2) {
+            usage(argv[0]);
+            return 2;
+        }
+        model_path = positional[0];
+        if (out_path.empty()) {
+            out_path = positional[1];
+            id_start = 2;
+        }
+        if (positional.size() <= id_start) {
+            usage(argv[0]);
+            return 2;
+        }
+        for (size_t i = id_start; i < positional.size(); ++i) {
+            ids.push_back((int)parse_long(positional[i].c_str(), "token id"));
         }
         if (seq < 1 || seq > 4096) throw std::runtime_error("seq out of range 1..4096");
 
