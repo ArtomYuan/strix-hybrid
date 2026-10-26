@@ -76,6 +76,14 @@ bool NpuXrtBackend::run(int M, int N, int K,
     auto bo_c = xrt::bo(impl_->device, c_size, XRT_BO_FLAGS_HOST_ONLY,
                         impl_->kernel.group_id(5));
 
+    std::vector<xrt::bo> bo_rtp;
+    for (unsigned i = 0; i < 2; ++i) {
+      try {
+        bo_rtp.emplace_back(impl_->device, 2 * sizeof(int32_t), XRT_BO_FLAGS_HOST_ONLY,
+                            impl_->kernel.group_id(6 + i));
+      } catch (...) { break; }
+    }
+
     std::memcpy(bo_instr.map(), impl_->instr.data(), instr_bytes);
     std::memcpy(bo_a.map(), a, a_size);
     std::memcpy(bo_b.map(), b, b_size);
@@ -93,6 +101,7 @@ bool NpuXrtBackend::run(int M, int N, int K,
     run.set_arg(3, bo_a);
     run.set_arg(4, bo_b);
     run.set_arg(5, bo_c);
+    for (unsigned i = 0; i < bo_rtp.size(); ++i) run.set_arg(6 + i, bo_rtp[i]);
     run.start();
     run.wait();
 
