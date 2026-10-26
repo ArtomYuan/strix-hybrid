@@ -77,6 +77,33 @@ Gate:
 - KV handoff uses the shared arena;
 - no silent fallback.
 
+## Deferred — NPU kernel throughput (2026-10-26)
+
+NPU prefill is frozen at **20.5 s / 512 tokens (25 tok/s)** with the N=512, 4-column, BO-reuse, double-buffered path. N=1024 was verified correct but slower (22.4 s), so it is not on the main path.
+
+Deferred work:
+
+- larger K tiles, QKV fusion, or a kernel shape that actually beats 512×512×512;
+- moving host accumulation to GPU;
+- revisiting limb pruning with a per-layer error budget.
+
+Do not spend more time on N-tile changes until the engine is complete.
+
+## Engine status (2026-10-26)
+
+Done:
+
+- first token from NPU layer-27 hidden + Arc final norm/lm_head (no GPU prefill);
+- persistent request entry (`tools/sx-engine.py`);
+- bounded FIFO queue;
+- PD-separated prefill/decode workers; two requests ~30 s vs ~58 s serial.
+
+Blocked:
+
+- multi-sequence decode: `llama_state_seq_set_data` requires `n_stream` to match `n_seq_max`; SKV1 is single-stream. A two-stream state would duplicate cells and K/V.
+
+Next: engine hardening and interface, then scheduler metrics.
+
 ## P3 — full Qwen3-1.7B prefill/decode split
 
 **Goal:** full model, NPU prefill, GPU decode.
