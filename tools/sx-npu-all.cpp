@@ -313,7 +313,7 @@ int main(int argc, char** argv) {
         if (std::fread(xref_file.data(), sizeof(float), xref_file.size(), fr) != xref_file.size()) { std::printf("short layer0 out\n"); return 1; }
         std::fclose(fr);
 
-        double npu_ms = 0.0, pack_ms = 0.0;
+        double npu_ms = 0.0, pack_ms = 0.0, host_ms = 0.0, norm_ms = 0.0, attn_ms = 0.0;
         auto t_pack0 = std::chrono::steady_clock::now();
         auto qB = pack_cached(qq, 2048, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_q", cache_dir);
         auto kB = pack_cached(kq, 1024, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_k", cache_dir);
@@ -337,6 +337,7 @@ int main(int argc, char** argv) {
             out.assign((size_t)TOKENS * out_dim, 0.0f);
             for (int n = 0; n < nt; ++n) {
                 std::fill(acc_t.begin(), acc_t.end(), 0);
+                auto h0 = std::chrono::steady_clock::now();
                 for (int kt = 0; kt < kt_count; ++kt) {
                     const int8_t* bb = b.data() + ((size_t)n * kt_count + kt) * TILE * TILE;
                     auto t0 = std::chrono::steady_clock::now();
@@ -368,6 +369,7 @@ int main(int argc, char** argv) {
             std::vector<int64_t> acc64((size_t)TOKENS * TILE);
             for (int n = 0; n < nt; ++n) {
                 std::fill(acc64.begin(), acc64.end(), 0);
+                auto h0 = std::chrono::steady_clock::now();
                 for (int kt = 0; kt < kt_count; ++kt) {
                     const int8_t* bb = b.data() + ((size_t)n * kt_count + kt) * TILE * TILE;
                     std::vector<int64_t> limb_sum((size_t)TILE * TILE, 0);
@@ -381,12 +383,14 @@ int main(int argc, char** argv) {
                         for (size_t i = 0; i < (size_t)TILE * TILE; ++i)
                             limb_sum[i] += (int64_t)C[i] * mult;
                     }
-                    for (int t = 0; t < TOKENS; ++t)
+for (int t = 0; t < TOKENS; ++t)
                         for (int nn = 0; nn < TILE; ++nn)
                             acc64[(size_t)t * TILE + nn] +=
                                 (int64_t)std::llround((double)limb_sum[(size_t)t * TILE + nn] *
                                                       (double)scale[(size_t)t * kt_count + kt]);
                 }
+                auto h1 = std::chrono::steady_clock::now();
+                host_ms += std::chrono::duration<double, std::milli>(h1 - h0).count();
                 for (int t = 0; t < TOKENS; ++t)
                     for (int nn = 0; nn < TILE; ++nn)
                         out[(size_t)t * out_dim + n * TILE + nn] =
@@ -401,7 +405,7 @@ int main(int argc, char** argv) {
             for (int l = 0; l < 3; ++l) limbs[l].resize(kt_count);
             for (int kt = 0; kt < kt_count; ++kt)
                 for (int l = 0; l < 3; ++l) limbs[l][kt].assign((size_t)TILE * TILE, 0);
-            for (int t = 0; t < TOKENS; ++t)
+for (int t = 0; t < TOKENS; ++t)
                 for (int kt = 0; kt < kt_count; ++kt) {
                     float amax = 0.0f;
                     for (int k = 0; k < TILE; ++k)
@@ -421,11 +425,15 @@ int main(int argc, char** argv) {
         };
 
         std::vector<float> norm_a, norm_r;
+        auto n0 = std::chrono::steady_clock::now();
         rmsnorm(x, g1, norm_a, TOKENS, HIDDEN, EPS);
         rmsnorm(x, g1, norm_r, TOKENS, HIDDEN, EPS);
+        norm_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - n0).count();
         std::vector<float> a_scale;
         std::vector<std::vector<int8_t>> a_limbs[3];
+        auto l0 = std::chrono::steady_clock::now();
         make_limbs(norm_a, 4, a_limbs, a_scale);
+        host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l0).count();
 
         std::vector<float> qa, ka, va;
         run_tiled_multi(qB, 2048, a_limbs, 4, QKV_LIMBS, a_scale, qs, qa);
@@ -443,12 +451,16 @@ int main(int argc, char** argv) {
             sx::save_kv(kp, layer, ka, va, TOKENS, 8, 128);
         }
         std::vector<float> attn_a((size_t)TOKENS * 16 * 128);
+        auto a0 = std::chrono::steady_clock::now();
         if (attention_gpu(qa.data(), ka.data(), va.data(), attn_a.data(), TOKENS, 16, 8, 128) != 0)
             throw std::runtime_error("attention_gpu failed");
+        attn_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a0).count();
 
         std::vector<float> attn_scale;
         std::vector<std::vector<int8_t>> attn_limbs[3];
+        auto l1 = std::chrono::steady_clock::now();
         make_limbs(attn_a, 4, attn_limbs, attn_scale);
+        host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l1).count();
         std::vector<float> oa;
         run_tiled_multi(oB, 2048, attn_limbs, 4, QKV_LIMBS, attn_scale, os, oa);
 
@@ -458,6 +470,7 @@ int main(int argc, char** argv) {
 
         std::vector<float> n2a;
         rmsnorm(xa, g2, n2a, TOKENS, HIDDEN, EPS);
+        auto n20 = std::chrono::steady_clock::now();
         std::vector<float> n2_scale((size_t)TOKENS * 4);
         std::vector<int16_t> n2_q16((size_t)TOKENS * HIDDEN);
         for (int t = 0; t < TOKENS; ++t)
@@ -487,6 +500,7 @@ int main(int argc, char** argv) {
                     n2_limbs[2][kt][(size_t)t * TILE + k] = (int8_t)a2;
                 }
 
+        host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - n20).count();
         std::vector<float> gate_a, up_a;
         run_tiled_multi(gB, INTER, n2_limbs, 4, LIMBS, n2_scale, reinterpret_cast<const uint16_t*>(f.base + gw->scale_offset), gate_a);
         run_tiled_multi(uB, INTER, n2_limbs, 4, LIMBS, n2_scale, reinterpret_cast<const uint16_t*>(f.base + uw->scale_offset), up_a);
@@ -507,6 +521,7 @@ int main(int argc, char** argv) {
 
         // int16 activation emulated by three int8 limbs:
         // q16 = a0 + 64*a1 + 4096*a2
+        auto d20 = std::chrono::steady_clock::now();
         std::vector<float> dt_scale((size_t)TOKENS * 12);
         std::vector<int16_t> dt_q16((size_t)TOKENS * INTER);
         for (int t = 0; t < TOKENS; ++t)
@@ -537,7 +552,9 @@ int main(int argc, char** argv) {
                     limb[2][kt][(size_t)t * TILE + k] = (int8_t)a2;
                 }
 
+        host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - d20).count();
         const uint16_t* dsw = reinterpret_cast<const uint16_t*>(f.base + dw->scale_offset);
+        auto d30 = std::chrono::steady_clock::now();
         std::vector<float> down_a((size_t)TOKENS * HIDDEN, 0.0f);
         std::vector<int64_t> acc_d((size_t)TOKENS * TILE);
         for (int nt = 0; nt < 4; ++nt) {
@@ -567,6 +584,7 @@ int main(int argc, char** argv) {
                         (float)acc_d[(size_t)t * TILE + n] * half_to_float(dsw[nt * TILE + n]);
         }
 
+        host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - d30).count();
         std::vector<float> out((size_t)TOKENS * HIDDEN);
         for (int t = 0; t < TOKENS; ++t)
             for (int i = 0; i < HIDDEN; ++i) out[(size_t)t * HIDDEN + i] = xa[(size_t)t * HIDDEN + i] + down_a[(size_t)t * HIDDEN + i];
@@ -740,8 +758,8 @@ int main(int argc, char** argv) {
                 std::string out_path = "/tmp/layer" + std::to_string(layer) + "_out.bin";
         FILE* fout = std::fopen(out_path.c_str(), "wb");
         if (fout) { std::fwrite(out.data(), sizeof(float), out.size(), fout); std::fclose(fout); }
-        std::printf("pack_ms=%.3f npu_ms=%.3f tok_per_s=%.1f gemm_calls=576\n",
-                    pack_ms, npu_ms, TOKENS * 1000.0 / npu_ms);
+        std::printf("pack_ms=%.3f npu_ms=%.3f host_ms=%.3f norm_ms=%.3f attn_ms=%.3f tok_per_s=%.1f gemm_calls=576\n",
+                    pack_ms, npu_ms, host_ms, norm_ms, attn_ms, TOKENS * 1000.0 / npu_ms);
     }
         return 0;
     } catch (const std::exception& e) {
