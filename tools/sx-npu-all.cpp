@@ -327,37 +327,6 @@ int main(int argc, char** argv) {
 
         std::vector<int32_t> C((size_t)TILE * TILE);
         std::vector<int32_t> acc_t((size_t)TOKENS * TILE);
-        auto run_tiled = [&](const std::vector<int8_t>& b, int out_dim,
-                             const std::vector<std::vector<int8_t>>& at,
-                             int kt_count,
-                             const std::vector<float>& scale,
-                             const uint16_t* ws2,
-                             std::vector<float>& out) {
-            const int nt = out_dim / TILE;
-            out.assign((size_t)TOKENS * out_dim, 0.0f);
-            for (int n = 0; n < nt; ++n) {
-                std::fill(acc_t.begin(), acc_t.end(), 0);
-                auto h0 = std::chrono::steady_clock::now();
-                for (int kt = 0; kt < kt_count; ++kt) {
-                    const int8_t* bb = b.data() + ((size_t)n * kt_count + kt) * TILE * TILE;
-                    auto t0 = std::chrono::steady_clock::now();
-                    bool ok = backend->run(TILE, TILE, TILE, at[kt].data(), bb, C.data(), &error);
-                    auto t1 = std::chrono::steady_clock::now();
-                    npu_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-                    if (!ok) throw std::runtime_error("npu tiled: " + error);
-                    for (int t = 0; t < TOKENS; ++t)
-                        for (int nn = 0; nn < TILE; ++nn)
-                            acc_t[(size_t)t * TILE + nn] +=
-                                (int32_t)std::lround((double)C[(size_t)t * TILE + nn] *
-                                                     scale[(size_t)t * kt_count + kt]);
-                }
-                for (int t = 0; t < TOKENS; ++t)
-                    for (int nn = 0; nn < TILE; ++nn)
-                        out[(size_t)t * out_dim + n * TILE + nn] =
-                            (float)acc_t[(size_t)t * TILE + nn] * half_to_float(ws2[n * TILE + nn]);
-            }
-        };
-
         auto run_tiled_multi = [&](const std::vector<int8_t>& b, int out_dim,
                                    std::vector<std::vector<int8_t>>* limbs,
                                    int kt_count, int limbs_n,
@@ -367,34 +336,57 @@ int main(int argc, char** argv) {
             const int nt = out_dim / TILE;
             out.assign((size_t)TOKENS * out_dim, 0.0f);
             std::vector<int64_t> acc64((size_t)TOKENS * TILE);
+            struct Pending { int n=-1, kt=-1, l=-1; std::vector<int64_t> ls; };
             for (int n = 0; n < nt; ++n) {
                 std::fill(acc64.begin(), acc64.end(), 0);
                 auto h0 = std::chrono::steady_clock::now();
+                Pending prev;
+                int prev_slot = -1;
+                int count = 0;
+                auto flush_prev = [&]() {
+                    if (prev.n < 0) return;
+                    std::vector<int32_t> cp((size_t)TILE * TILE);
+                    if (!backend->wait(prev_slot, cp.data(), &error))
+                        throw std::runtime_error("npu wait: " + error);
+                    const int mult = (prev.l == 0) ? 1 : (prev.l == 1) ? 64 : 4096;
+                    for (size_t i = 0; i < (size_t)TILE * TILE; ++i)
+                        prev.ls[i] += (int64_t)cp[i] * mult;
+                    if (prev.l == limbs_n - 1) {
+                        for (int t = 0; t < TOKENS; ++t)
+                            for (int nn = 0; nn < TILE; ++nn)
+                                acc64[(size_t)t * TILE + nn] +=
+                                    (int64_t)((double)prev.ls[(size_t)t * TILE + nn] *
+                                              (double)scale[(size_t)t * kt_count + prev.kt]);
+                        if (prev.kt == kt_count - 1) {
+                            for (int t = 0; t < TOKENS; ++t)
+                                for (int nn = 0; nn < TILE; ++nn)
+                                    out[(size_t)t * out_dim + n * TILE + nn] =
+                                        (float)acc64[(size_t)t * TILE + nn] * half_to_float(ws2[n * TILE + nn]);
+                        }
+                        prev.ls.assign((size_t)TILE * TILE, 0);
+                        prev.n = prev.kt = prev.l = -1;
+                    } else {
+                        ++prev.l;
+                    }
+                };
                 for (int kt = 0; kt < kt_count; ++kt) {
                     const int8_t* bb = b.data() + ((size_t)n * kt_count + kt) * TILE * TILE;
-                    std::vector<int64_t> limb_sum((size_t)TILE * TILE, 0);
                     for (int l = 0; l < limbs_n; ++l) {
-                        auto t0 = std::chrono::steady_clock::now();
-                        bool ok = backend->run(TILE, TILE, TILE, limbs[l][kt].data(), bb, C.data(), &error);
-                        auto t1 = std::chrono::steady_clock::now();
-                        npu_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-                        if (!ok) throw std::runtime_error("npu multi: " + error);
-                        const int mult = (l == 0) ? 1 : (l == 1) ? 64 : 4096;
-                        for (size_t i = 0; i < (size_t)TILE * TILE; ++i)
-                            limb_sum[i] += (int64_t)C[i] * mult;
+                        const int slot = count & 1;
+                        if (!backend->start(slot, TILE, TILE, TILE, limbs[l][kt].data(), bb, &error))
+                            throw std::runtime_error("npu start: " + error);
+                        flush_prev();
+                        if (prev.n < 0) {
+                            prev.n = n; prev.kt = kt; prev.l = l;
+                            prev.ls.assign((size_t)TILE * TILE, 0);
+                        }
+                        prev_slot = slot;
+                        ++count;
                     }
-for (int t = 0; t < TOKENS; ++t)
-                        for (int nn = 0; nn < TILE; ++nn)
-                            acc64[(size_t)t * TILE + nn] +=
-                                (int64_t)((double)limb_sum[(size_t)t * TILE + nn] *
-                                                      (double)scale[(size_t)t * kt_count + kt]);
                 }
+                flush_prev();
                 auto h1 = std::chrono::steady_clock::now();
                 host_ms += std::chrono::duration<double, std::milli>(h1 - h0).count();
-                for (int t = 0; t < TOKENS; ++t)
-                    for (int nn = 0; nn < TILE; ++nn)
-                        out[(size_t)t * out_dim + n * TILE + nn] =
-                            (float)acc64[(size_t)t * TILE + nn] * half_to_float(ws2[n * TILE + nn]);
             }
         };
 
