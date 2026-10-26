@@ -265,6 +265,7 @@ int main(int argc, char** argv) {
     constexpr int HIDDEN = 2048;
     constexpr int INTER = 6144;
     constexpr int TILE = 512;
+    constexpr int N_TILE = 1024;
     constexpr int REF_T = 0;
     constexpr int LIMBS = 3;
     constexpr int QKV_LIMBS = 3;
@@ -315,17 +316,17 @@ int main(int argc, char** argv) {
 
         double npu_ms = 0.0, pack_ms = 0.0, host_ms = 0.0, norm_ms = 0.0, attn_ms = 0.0;
         auto t_pack0 = std::chrono::steady_clock::now();
-        auto qB = pack_cached(qq, 2048, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_q", cache_dir);
-        auto kB = pack_cached(kq, 1024, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_k", cache_dir);
-        auto vB = pack_cached(vq, 1024, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_v", cache_dir);
-        auto oB = pack_cached(oq, 2048, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_o", cache_dir);
+        auto qB = pack_cached_wa(qq, 2048, HIDDEN, cache_tag + "_" + std::to_string(layer) + "_q", cache_dir);
+        auto kB = pack_cached_wa(kq, 1024, HIDDEN, cache_tag + "_" + std::to_string(layer) + "_k", cache_dir);
+        auto vB = pack_cached_wa(vq, 1024, HIDDEN, cache_tag + "_" + std::to_string(layer) + "_v", cache_dir);
+        auto oB = pack_cached_wa(oq, 2048, HIDDEN, cache_tag + "_" + std::to_string(layer) + "_o", cache_dir);
         auto gB = pack_cached(reinterpret_cast<const int8_t*>(f.base + gw->data_offset), INTER, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_g", cache_dir);
         auto uB = pack_cached(reinterpret_cast<const int8_t*>(f.base + uw->data_offset), INTER, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_u", cache_dir);
         auto dB = pack_cached(reinterpret_cast<const int8_t*>(f.base + dw->data_offset), HIDDEN, INTER, TILE, cache_tag + "_" + std::to_string(layer) + "_d", cache_dir);
         auto t_pack1 = std::chrono::steady_clock::now();
         pack_ms += std::chrono::duration<double, std::milli>(t_pack1 - t_pack0).count();
 
-        std::vector<int32_t> C((size_t)TILE * TILE);
+        std::vector<int32_t> C((size_t)TILE * N_TILE);
         std::vector<int32_t> acc_t((size_t)TOKENS * TILE);
         auto run_tiled_multi = [&](const std::vector<int8_t>& b, int out_dim,
                                    std::vector<std::vector<int8_t>>* limbs,
@@ -333,9 +334,9 @@ int main(int argc, char** argv) {
                                    const std::vector<float>& scale,
                                    const uint16_t* ws2,
                                    std::vector<float>& out) {
-            const int nt = out_dim / TILE;
+            const int nt = out_dim / N_TILE;
             out.assign((size_t)TOKENS * out_dim, 0.0f);
-            std::vector<int64_t> acc64((size_t)TOKENS * TILE);
+            std::vector<int64_t> acc64((size_t)TOKENS * N_TILE);
             struct Pending { int n=-1, kt=-1, l=-1; std::vector<int64_t> ls; };
             for (int n = 0; n < nt; ++n) {
                 std::fill(acc64.begin(), acc64.end(), 0);
@@ -345,7 +346,7 @@ int main(int argc, char** argv) {
                 int count = 0;
                 auto flush_prev = [&]() {
                     if (prev.n < 0) return;
-                    std::vector<int32_t> cp((size_t)TILE * TILE);
+                    std::vector<int32_t> cp((size_t)TILE * N_TILE);
                     if (!backend->wait(prev_slot, cp.data(), &error))
                         throw std::runtime_error("npu wait: " + error);
                     const int mult = (prev.l == 0) ? 1 : (prev.l == 1) ? 64 : 4096;
@@ -353,32 +354,36 @@ int main(int argc, char** argv) {
                         prev.ls[i] += (int64_t)cp[i] * mult;
                     if (prev.l == limbs_n - 1) {
                         for (int t = 0; t < TOKENS; ++t)
-                            for (int nn = 0; nn < TILE; ++nn)
-                                acc64[(size_t)t * TILE + nn] +=
-                                    (int64_t)((double)prev.ls[(size_t)t * TILE + nn] *
+                            for (int nn = 0; nn < N_TILE; ++nn)
+                                acc64[(size_t)t * N_TILE + nn] +=
+                                    (int64_t)((double)prev.ls[(size_t)t * N_TILE + nn] *
                                               (double)scale[(size_t)t * kt_count + prev.kt]);
                         if (prev.kt == kt_count - 1) {
                             for (int t = 0; t < TOKENS; ++t)
-                                for (int nn = 0; nn < TILE; ++nn)
-                                    out[(size_t)t * out_dim + n * TILE + nn] =
-                                        (float)acc64[(size_t)t * TILE + nn] * half_to_float(ws2[n * TILE + nn]);
+                                for (int nn = 0; nn < N_TILE; ++nn)
+                                    out[(size_t)t * out_dim + n * N_TILE + nn] =
+                                        (float)acc64[(size_t)t * N_TILE + nn] * half_to_float(ws2[n * N_TILE + nn]);
                         }
-                        prev.ls.assign((size_t)TILE * TILE, 0);
+                        prev.ls.assign((size_t)TILE * N_TILE, 0);
                         prev.n = prev.kt = prev.l = -1;
                     } else {
                         ++prev.l;
                     }
                 };
                 for (int kt = 0; kt < kt_count; ++kt) {
-                    const int8_t* bb = b.data() + ((size_t)n * kt_count + kt) * TILE * TILE;
+                    std::vector<int8_t> bt((size_t)TILE * N_TILE);
+                    for (int kk = 0; kk < TILE; ++kk)
+                        for (int nn = 0; nn < N_TILE; ++nn)
+                            bt[(size_t)kk * N_TILE + nn] = b[(size_t)(kt * TILE + kk) * out_dim + n * N_TILE + nn];
+                    const int8_t* bb = bt.data();
                     for (int l = 0; l < limbs_n; ++l) {
                         const int slot = count & 1;
-                        if (!backend->start(slot, TILE, TILE, TILE, limbs[l][kt].data(), bb, &error))
+                        if (!backend->start(slot, TILE, N_TILE, TILE, limbs[l][kt].data(), bb, &error))
                             throw std::runtime_error("npu start: " + error);
                         flush_prev();
                         if (prev.n < 0) {
                             prev.n = n; prev.kt = kt; prev.l = l;
-                            prev.ls.assign((size_t)TILE * TILE, 0);
+                            prev.ls.assign((size_t)TILE * N_TILE, 0);
                         }
                         prev_slot = slot;
                         ++count;
@@ -548,32 +553,36 @@ for (int t = 0; t < TOKENS; ++t)
         const uint16_t* dsw = reinterpret_cast<const uint16_t*>(f.base + dw->scale_offset);
         auto d30 = std::chrono::steady_clock::now();
         std::vector<float> down_a((size_t)TOKENS * HIDDEN, 0.0f);
-        std::vector<int64_t> acc_d((size_t)TOKENS * TILE);
-        for (int nt = 0; nt < 4; ++nt) {
+        std::vector<int64_t> acc_d((size_t)TOKENS * N_TILE);
+        for (int nt = 0; nt < HIDDEN / N_TILE; ++nt) {
             std::fill(acc_d.begin(), acc_d.end(), 0);
             for (int kt = 0; kt < 12; ++kt) {
-                const int8_t* bb = dB.data() + ((size_t)nt * 12 + kt) * TILE * TILE;
-                int64_t limb_sum[(size_t)TILE * TILE] = {0};
+                std::vector<int8_t> bt((size_t)TILE * N_TILE);
+                for (int kk = 0; kk < TILE; ++kk)
+                    for (int nn = 0; nn < N_TILE; ++nn)
+                        bt[(size_t)kk * N_TILE + nn] = dB[(size_t)(kt * TILE + kk) * HIDDEN + nt * N_TILE + nn];
+                const int8_t* bb = bt.data();
+                std::vector<int64_t> limb_sum((size_t)TILE * N_TILE, 0);
                 for (int l = 0; l < LIMBS; ++l) {
                     auto t0 = std::chrono::steady_clock::now();
-                    bool ok = backend->run(TILE, TILE, TILE, limb[l][kt].data(), bb, C.data(), &error);
+                    bool ok = backend->run(TILE, N_TILE, TILE, limb[l][kt].data(), bb, C.data(), &error);
                     auto t1 = std::chrono::steady_clock::now();
                     npu_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
                     if (!ok) throw std::runtime_error("npu down limb: " + error);
                     const int mult = (l == 0) ? 1 : (l == 1) ? 64 : 4096;
-                    for (size_t i = 0; i < (size_t)TILE * TILE; ++i)
+                    for (size_t i = 0; i < (size_t)TILE * N_TILE; ++i)
                         limb_sum[i] += (int64_t)C[i] * mult;
                 }
                 for (int t = 0; t < TOKENS; ++t)
-                    for (int n = 0; n < TILE; ++n)
-                        acc_d[(size_t)t * TILE + n] +=
-                            (int64_t)((double)limb_sum[(size_t)t * TILE + n] *
+                    for (int n = 0; n < N_TILE; ++n)
+                        acc_d[(size_t)t * N_TILE + n] +=
+                            (int64_t)((double)limb_sum[(size_t)t * N_TILE + n] *
                                                   (double)dt_scale[(size_t)t * 12 + kt]);
             }
             for (int t = 0; t < TOKENS; ++t)
-                for (int n = 0; n < TILE; ++n)
-                    down_a[(size_t)t * HIDDEN + nt * TILE + n] =
-                        (float)acc_d[(size_t)t * TILE + n] * half_to_float(dsw[nt * TILE + n]);
+                for (int n = 0; n < N_TILE; ++n)
+                    down_a[(size_t)t * HIDDEN + nt * N_TILE + n] =
+                        (float)acc_d[(size_t)t * N_TILE + n] * half_to_float(dsw[nt * N_TILE + n]);
         }
 
         host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - d30).count();
