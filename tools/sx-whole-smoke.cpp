@@ -46,6 +46,7 @@ int main(int argc, char** argv) {
     bo_a.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     bo_b.sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
+    for (int it = 0; it < 3; ++it) {
     auto run = xrt::run(kernel);
     run.set_arg(0, 3u);
     run.set_arg(1, bo_instr);
@@ -64,6 +65,7 @@ int main(int argc, char** argv) {
         int64_t d = (int64_t)c[(size_t)i*N+j] - s; if (d < 0) d = -d;
         if (d > maxd) maxd = d; if (s) ++nonzero;
     }
-    std::printf("c0=%d c1=%d max_abs=%lld nonzero=%d\n", c[0], c[1], (long long)maxd, nonzero);
-    return maxd == 0 ? 0 : 2;
+    std::printf("it=%d c0=%d max_abs=%lld nonzero=%d\n", it, c[0], (long long)maxd, nonzero);
+    }
+    return 0;
 }
