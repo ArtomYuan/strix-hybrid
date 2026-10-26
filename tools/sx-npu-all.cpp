@@ -315,10 +315,10 @@ int main(int argc, char** argv) {
 
         double npu_ms = 0.0, pack_ms = 0.0;
         auto t_pack0 = std::chrono::steady_clock::now();
-        auto qB = pack_cached_wa(qq, 2048, HIDDEN, cache_tag + "_" + std::to_string(layer) + "_q", cache_dir);
-        auto kB = pack_cached_wa(kq, 1024, HIDDEN, cache_tag + "_" + std::to_string(layer) + "_k", cache_dir);
-        auto vB = pack_cached_wa(vq, 1024, HIDDEN, cache_tag + "_" + std::to_string(layer) + "_v", cache_dir);
-        auto oB = pack_cached_wa(oq, 2048, HIDDEN, cache_tag + "_" + std::to_string(layer) + "_o", cache_dir);
+        auto qB = pack_cached(qq, 2048, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_q", cache_dir);
+        auto kB = pack_cached(kq, 1024, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_k", cache_dir);
+        auto vB = pack_cached(vq, 1024, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_v", cache_dir);
+        auto oB = pack_cached(oq, 2048, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_o", cache_dir);
         auto gB = pack_cached(reinterpret_cast<const int8_t*>(f.base + gw->data_offset), INTER, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_g", cache_dir);
         auto uB = pack_cached(reinterpret_cast<const int8_t*>(f.base + uw->data_offset), INTER, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_u", cache_dir);
         auto dB = pack_cached(reinterpret_cast<const int8_t*>(f.base + dw->data_offset), HIDDEN, INTER, TILE, cache_tag + "_" + std::to_string(layer) + "_d", cache_dir);
@@ -369,11 +369,7 @@ int main(int argc, char** argv) {
             for (int n = 0; n < nt; ++n) {
                 std::fill(acc64.begin(), acc64.end(), 0);
                 for (int kt = 0; kt < kt_count; ++kt) {
-                    std::vector<int8_t> bt((size_t)TILE * TILE);
-                    for (int kk = 0; kk < TILE; ++kk)
-                        for (int nn = 0; nn < TILE; ++nn)
-                            bt[(size_t)kk * TILE + nn] = b[(size_t)(kt * TILE + kk) * out_dim + n * TILE + nn];
-                    const int8_t* bb = bt.data();
+                    const int8_t* bb = b.data() + ((size_t)n * kt_count + kt) * TILE * TILE;
                     std::vector<int64_t> limb_sum((size_t)TILE * TILE, 0);
                     for (int l = 0; l < limbs_n; ++l) {
                         auto t0 = std::chrono::steady_clock::now();
@@ -547,11 +543,7 @@ int main(int argc, char** argv) {
         for (int nt = 0; nt < 4; ++nt) {
             std::fill(acc_d.begin(), acc_d.end(), 0);
             for (int kt = 0; kt < 12; ++kt) {
-                std::vector<int8_t> bt((size_t)TILE * TILE);
-                for (int kk = 0; kk < TILE; ++kk)
-                    for (int nn = 0; nn < TILE; ++nn)
-                        bt[(size_t)kk * TILE + nn] = dB[(size_t)(kt * TILE + kk) * HIDDEN + nt * TILE + nn];
-                const int8_t* bb = bt.data();
+                const int8_t* bb = dB.data() + ((size_t)nt * 12 + kt) * TILE * TILE;
                 int64_t limb_sum[(size_t)TILE * TILE] = {0};
                 for (int l = 0; l < LIMBS; ++l) {
                     auto t0 = std::chrono::steady_clock::now();
