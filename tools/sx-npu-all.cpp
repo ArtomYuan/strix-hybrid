@@ -44,6 +44,15 @@ struct Prof {
     double host_other_ms = 0.0; // everything else on the host: residual adds,
                                 // SwiGLU, tensor allocations and copies, KV write,
                                 // reference/diagnostic block, layer output write
+    // host_other_ms is split into the four disjoint buckets below. Every host
+    // span is partitioned where it is measured: the explicitly timed parts go to
+    // io/residual/alloc and only the measured remainder of that same span goes to
+    // host_misc. Nothing is spread across buckets after the fact.
+    double io_ms = 0.0;         // layer input read + layer output write only
+    double residual_ms = 0.0;   // the two residual adds
+    double alloc_ms = 0.0;      // vector allocation / initialisation / copies
+    double host_misc_ms = 0.0;  // remainder of each host span: SwiGLU, magnitude
+                                // scans, bookkeeping, loop overhead
     long gemm_calls = 0;
     double wall_ms = 0.0;       // measured layer wall (not part of accounted_ms)
 
@@ -51,6 +60,10 @@ struct Prof {
         return npu_ms + quant_ms + acc_ms + norm_ms + attn_ms + pack_ms + host_other_ms;
     }
     double unaccounted_ms() const { return wall_ms - accounted_ms(); }
+    double host_split_sum_ms() const {
+        return io_ms + residual_ms + alloc_ms + host_misc_ms;
+    }
+    double host_split_gap_ms() const { return host_other_ms - host_split_sum_ms(); }
 
     void add(const Prof& o) {
         npu_ms += o.npu_ms;
@@ -61,10 +74,25 @@ struct Prof {
         attn_ms += o.attn_ms;
         pack_ms += o.pack_ms;
         host_other_ms += o.host_other_ms;
+        io_ms += o.io_ms;
+        residual_ms += o.residual_ms;
+        alloc_ms += o.alloc_ms;
+        host_misc_ms += o.host_misc_ms;
         gemm_calls += o.gemm_calls;
         wall_ms += o.wall_ms;
     }
 };
+
+// Close one host span: credit the outer bucket, the explicitly timed sub-parts
+// and only the measured remainder to host_misc.
+void close_host_span(Prof& p, double span_ms, double alloc_ms, double io_ms,
+                     double residual_ms) {
+    p.host_other_ms += span_ms;
+    p.alloc_ms += alloc_ms;
+    p.io_ms += io_ms;
+    p.residual_ms += residual_ms;
+    p.host_misc_ms += span_ms - alloc_ms - io_ms - residual_ms;
+}
 
 const sx::Tensor* find_tensor(const sx::File& f, const std::string& name) {
     for (const auto& t : f.tensors) if (name == t.name) return &t;
@@ -79,7 +107,7 @@ float half_to_float(uint16_t h) {
 
 void rmsnorm(const std::vector<float>& x, const float* gamma, std::vector<float>& out,
              int tokens, int cols, float eps) {
-    out.assign((size_t)tokens * cols, 0.0f);
+    out.resize((size_t)tokens * cols);
     for (int t = 0; t < tokens; ++t) {
         float ss = 0.0f;
         for (int i = 0; i < cols; ++i) { float v = x[(size_t)t * cols + i]; ss += v * v; }
@@ -193,6 +221,28 @@ void report(const char* name, const std::vector<float>& a, const std::vector<flo
     std::printf("  %-10s max_abs=%.6g mean_abs=%.6g\n", name, max_abs, mean_abs);
 }
 
+// Host scratch reused by every layer. All of it is sized once, before the layer
+// loop; each layer overwrites every buffer completely before reading it, so no
+// zero-fill is needed after the initial sizing. Keeping the buffers alive is
+// what removes the per-GEMM/per-layer allocation and memset churn: only the
+// per-layer weights (pack_ms) are still allocated inside the loop.
+struct Scratch {
+    // activations and projections
+    std::vector<float> x, xref_file;
+    std::vector<float> norm_a;
+    std::vector<float> qa, ka, va, oa, attn_a, xa, n2a, gate_a, up_a, down_a, out;
+    // REF_T > 0 only: pre-normalisation copies for the reference report
+    std::vector<float> qa_raw, ka_raw, gate_raw, up_raw;
+    std::vector<float> a_scale, attn_scale, n2_scale, dt_scale;
+    std::vector<std::vector<int8_t>> a_limbs[3], attn_limbs[3], n2_limbs[3], dt_limbs[3];
+    std::vector<int16_t> n2_q16, dt_q16;
+    // tiled GEMM scratch
+    std::vector<int32_t> C, acc_t;
+    std::vector<int64_t> acc64, acc_d, limb_sum;
+    std::vector<int32_t> cp[2];   // wait() read-back, one buffer per NPU slot
+    std::vector<int64_t> ls[2];   // pending-tile limb accumulator, one per slot
+};
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -240,6 +290,68 @@ int main(int argc, char** argv) {
         }
         const double open_s = ms_since(t_open) / 1000.0;
 
+        // One-time sizing of the layer scratch (host: allocation). Every buffer
+        // below is rewritten in place by every layer, so the layer loop never
+        // allocates scratch again; the cost is printed on its own line because
+        // it happens before the loop and is therefore not per-layer.
+        Scratch sc;
+        const auto t_scratch = Clock::now();
+        sc.x.resize((size_t)TOKENS * HIDDEN);
+        sc.xref_file.resize((size_t)REF_T * HIDDEN);
+        sc.norm_a.resize((size_t)TOKENS * HIDDEN);
+        sc.qa.resize((size_t)TOKENS * 2048);
+        sc.ka.resize((size_t)TOKENS * 1024);
+        sc.va.resize((size_t)TOKENS * 1024);
+        sc.oa.resize((size_t)TOKENS * 2048);
+        sc.attn_a.resize((size_t)TOKENS * 2048);
+        sc.xa.resize((size_t)TOKENS * HIDDEN);
+        sc.n2a.resize((size_t)TOKENS * HIDDEN);
+        sc.gate_a.resize((size_t)TOKENS * INTER);
+        sc.up_a.resize((size_t)TOKENS * INTER);
+        sc.down_a.resize((size_t)TOKENS * HIDDEN);
+        sc.out.resize((size_t)TOKENS * HIDDEN);
+        if (REF_T > 0) {  // only the reference report reads these copies
+            sc.qa_raw.resize((size_t)TOKENS * 2048);
+            sc.ka_raw.resize((size_t)TOKENS * 1024);
+            sc.gate_raw.resize((size_t)TOKENS * INTER);
+            sc.up_raw.resize((size_t)TOKENS * INTER);
+        }
+        sc.a_scale.resize((size_t)TOKENS * 4);
+        sc.attn_scale.resize((size_t)TOKENS * 4);
+        sc.n2_scale.resize((size_t)TOKENS * 4);
+        sc.dt_scale.resize((size_t)TOKENS * 12);
+        for (int l = 0; l < 3; ++l) {
+            sc.a_limbs[l].resize(4);
+            sc.attn_limbs[l].resize(4);
+            sc.n2_limbs[l].resize(4);
+            sc.dt_limbs[l].resize(12);
+            for (int kt = 0; kt < 4; ++kt) {
+                sc.a_limbs[l][kt].resize((size_t)TILE * TILE);
+                sc.attn_limbs[l][kt].resize((size_t)TILE * TILE);
+                sc.n2_limbs[l][kt].resize((size_t)TILE * TILE);
+            }
+            for (int kt = 0; kt < 12; ++kt) sc.dt_limbs[l][kt].resize((size_t)TILE * TILE);
+        }
+        sc.n2_q16.resize((size_t)TOKENS * HIDDEN);
+        sc.dt_q16.resize((size_t)TOKENS * INTER);
+        sc.C.resize((size_t)TILE * TILE);
+        sc.acc_t.resize((size_t)TOKENS * TILE);
+        sc.acc64.resize((size_t)TOKENS * TILE);
+        sc.acc_d.resize((size_t)TOKENS * TILE);
+        sc.limb_sum.resize((size_t)TILE * TILE);
+        for (int s = 0; s < 2; ++s) {
+            sc.cp[s].resize((size_t)TILE * TILE);
+            sc.ls[s].resize((size_t)TILE * TILE);
+        }
+        const double scratch_ms = ms_since(t_scratch);
+        std::printf("scratch prealloc_ms=%.3f\n", scratch_ms);
+
+        // Limb buffers are sized once above; the limb-split loops write every
+        // element, so this only ever grows a buffer that is still empty.
+        auto ensure_tile = [&](std::vector<int8_t>& v) {
+            if (v.size() != (size_t)TILE * TILE) v.resize((size_t)TILE * TILE);
+        };
+
     Prof total;
     for (int layer = layer_begin; layer < layer_end; ++layer) {
     Prof p;
@@ -279,23 +391,39 @@ int main(int argc, char** argv) {
         const uint16_t* vs = reinterpret_cast<const uint16_t*>(f.base + vw->scale_offset);
         const uint16_t* os = reinterpret_cast<const uint16_t*>(f.base + ow->scale_offset);
 
-        // input hidden (host: allocation + read)
-        std::vector<float> x;
-        std::vector<float> xref_file;
+        // Layer scratch (host: aliases into the buffers sized before the loop).
+        auto& x = sc.x;
+        auto& xref_file = sc.xref_file;
         {
             const auto t_in = Clock::now();
-            x.assign((size_t)TOKENS * HIDDEN, 0.0f);
-            FILE* fi = std::fopen(input_path.c_str(), "rb");
-            if (!fi) { std::printf("missing input_path\n"); return 1; }
-            if (std::fread(x.data(), sizeof(float), x.size(), fi) != x.size()) { std::printf("short layer0 out\n"); return 1; }
-            std::fclose(fi);
-
-            xref_file.assign((size_t)REF_T * HIDDEN, 0.0f);
-            FILE* fr = std::fopen(input_path.c_str(), "rb");
-            if (!fr) { std::printf("missing input_path\n"); return 1; }
-            if (std::fread(xref_file.data(), sizeof(float), xref_file.size(), fr) != xref_file.size()) { std::printf("short layer0 out\n"); return 1; }
-            std::fclose(fr);
-            p.host_other_ms += ms_since(t_in);
+            double in_alloc = 0.0, in_io = 0.0;
+            {
+                const auto ta = Clock::now();
+                x.resize((size_t)TOKENS * HIDDEN);
+                in_alloc += ms_since(ta);
+            }
+            {
+                const auto tio = Clock::now();
+                FILE* fi = std::fopen(input_path.c_str(), "rb");
+                if (!fi) { std::printf("missing input_path\n"); return 1; }
+                if (std::fread(x.data(), sizeof(float), x.size(), fi) != x.size()) { std::printf("short layer0 out\n"); return 1; }
+                std::fclose(fi);
+                in_io += ms_since(tio);
+            }
+            {
+                const auto ta = Clock::now();
+                xref_file.resize((size_t)REF_T * HIDDEN);
+                in_alloc += ms_since(ta);
+            }
+            {
+                const auto tio = Clock::now();
+                FILE* fr = std::fopen(input_path.c_str(), "rb");
+                if (!fr) { std::printf("missing input_path\n"); return 1; }
+                if (std::fread(xref_file.data(), sizeof(float), xref_file.size(), fr) != xref_file.size()) { std::printf("short layer0 out\n"); return 1; }
+                std::fclose(fr);
+                in_io += ms_since(tio);
+            }
+            close_host_span(p, ms_since(t_in), in_alloc, in_io, 0.0);
         }
 
         // weight packing (pack_ms)
@@ -312,14 +440,23 @@ int main(int argc, char** argv) {
             p.pack_ms += ms_since(t_pack);
         }
 
-        // GEMM scratch (host: allocation)
-        std::vector<int32_t> C;
-        std::vector<int32_t> acc_t;
+        // GEMM scratch (host: aliases into the buffers sized before the loop)
+        auto& C = sc.C;
+        auto& acc_t = sc.acc_t;
         {
             const auto t_buf = Clock::now();
-            C.assign((size_t)TILE * TILE, 0);
-            acc_t.assign((size_t)TOKENS * TILE, 0);
-            p.host_other_ms += ms_since(t_buf);
+            double buf_alloc = 0.0;
+            {
+                const auto ta = Clock::now();
+                C.resize((size_t)TILE * TILE);
+                buf_alloc += ms_since(ta);
+            }
+            {
+                const auto ta = Clock::now();
+                acc_t.resize((size_t)TOKENS * TILE);
+                buf_alloc += ms_since(ta);
+            }
+            close_host_span(p, ms_since(t_buf), buf_alloc, 0.0, 0.0);
         }
 
         // Pipelined int8 GEMM: start + wait in two slots.
@@ -334,34 +471,55 @@ int main(int argc, char** argv) {
                                    const uint16_t* ws2,
                                    std::vector<float>& out) {
             const auto t_fn = Clock::now();
-            double fn_npu = 0.0, fn_wait = 0.0, fn_acc = 0.0;
+            double fn_npu = 0.0, fn_wait = 0.0, fn_acc = 0.0, fn_alloc = 0.0;
             const int nt = out_dim / TILE;
-            out.assign((size_t)TOKENS * out_dim, 0.0f);
-            std::vector<int64_t> acc64((size_t)TOKENS * TILE);
-            struct Pending { int n=-1, kt=-1, l=-1; std::vector<int64_t> ls; };
+            {
+                const auto ta = Clock::now();
+                out.resize((size_t)TOKENS * out_dim);
+                fn_alloc += ms_since(ta);
+            }
+            // acc64 / cp / ls are the scratch sized before the layer loop. Each
+            // pending tile owns one ls buffer and consecutive pendings alternate
+            // between the two slots, so the two in-flight GEMMs never share an
+            // accumulator; cp is one wait() read-back buffer per slot.
+            auto& cp = sc.cp;
+            auto& ls = sc.ls;
+            auto& acc64 = sc.acc64;
+            const size_t tile_n = (size_t)TILE * TILE;
+            struct Pending { int n = -1, kt = -1, l = -1, ls_slot = -1; };
+            int next_ls_slot = 0;
             for (int n = 0; n < nt; ++n) {
-                std::fill(acc64.begin(), acc64.end(), 0);
                 Pending prev;
                 int prev_slot = -1;
                 int count = 0;
                 auto flush_prev = [&]() {
                     if (prev.n < 0) return;
-                    std::vector<int32_t> cp((size_t)TILE * TILE);
+                    int32_t* cpv = cp[prev_slot].data();
                     const auto tw = Clock::now();
-                    if (!backend->wait(prev_slot, cp.data(), &error))
+                    if (!backend->wait(prev_slot, cpv, &error))
                         throw std::runtime_error("npu wait: " + error);
                     fn_wait += ms_since(tw);
                     const int mult = (prev.l == 0) ? 1 : (prev.l == 1) ? 64 : 4096;
+                    const bool first_limb = (prev.l == 0);
                     const bool last_limb = (prev.l == limbs_n - 1);
+                    int64_t* pls = ls[prev.ls_slot].data();
                     const auto ta = Clock::now();
-                    for (size_t i = 0; i < (size_t)TILE * TILE; ++i)
-                        prev.ls[i] += (int64_t)cp[i] * mult;
+                    // The first limb of a pending tile initialises its
+                    // accumulator, so the buffer never needs a zero-fill.
+                    if (first_limb)
+                        for (size_t i = 0; i < tile_n; ++i) pls[i] = (int64_t)cpv[i];
+                    else
+                        for (size_t i = 0; i < tile_n; ++i) pls[i] += (int64_t)cpv[i] * mult;
                     if (last_limb) {
+                        const bool first_kt = (prev.kt == 0);
                         for (int t = 0; t < TOKENS; ++t)
-                            for (int nn = 0; nn < TILE; ++nn)
-                                acc64[(size_t)t * TILE + nn] +=
-                                    (int64_t)((double)prev.ls[(size_t)t * TILE + nn] *
+                            for (int nn = 0; nn < TILE; ++nn) {
+                                const int64_t v =
+                                    (int64_t)((double)pls[(size_t)t * TILE + nn] *
                                               (double)scale[(size_t)t * kt_count + prev.kt]);
+                                if (first_kt) acc64[(size_t)t * TILE + nn] = v;
+                                else acc64[(size_t)t * TILE + nn] += v;
+                            }
                         if (prev.kt == kt_count - 1) {
                             for (int t = 0; t < TOKENS; ++t)
                                 for (int nn = 0; nn < TILE; ++nn)
@@ -371,7 +529,6 @@ int main(int argc, char** argv) {
                     }
                     fn_acc += ms_since(ta);
                     if (last_limb) {
-                        prev.ls.assign((size_t)TILE * TILE, 0);
                         prev.n = prev.kt = prev.l = -1;
                     } else {
                         ++prev.l;
@@ -389,7 +546,8 @@ int main(int argc, char** argv) {
                         flush_prev();
                         if (prev.n < 0) {
                             prev.n = n; prev.kt = kt; prev.l = l;
-                            prev.ls.assign((size_t)TILE * TILE, 0);
+                            prev.ls_slot = next_ls_slot;
+                            next_ls_slot ^= 1;
                         }
                         prev_slot = slot;
                         ++count;
@@ -397,11 +555,14 @@ int main(int argc, char** argv) {
                 }
                 flush_prev();
             }
+            const double fn_span = ms_since(t_fn);
             fn_npu += fn_wait;
             p.npu_ms += fn_npu;
             p.npu_wait_ms += fn_wait;
             p.acc_ms += fn_acc;
-            p.host_other_ms += ms_since(t_fn) - fn_npu - fn_acc;
+            p.host_other_ms += fn_span - fn_npu - fn_acc;
+            p.alloc_ms += fn_alloc;
+            p.host_misc_ms += fn_span - fn_npu - fn_acc - fn_alloc;
         };
 
         // Activation -> int16 -> three int8 limbs. quant_ms is the amax search,
@@ -411,11 +572,12 @@ int main(int argc, char** argv) {
                              std::vector<float>& scale) {
             const auto t_ml = Clock::now();
             double ml_quant = 0.0;
-            scale.assign((size_t)TOKENS * kt_count, 0.0f);
+            scale.resize((size_t)TOKENS * kt_count);
             for (int l = 0; l < 3; ++l) limbs[l].resize(kt_count);
             for (int kt = 0; kt < kt_count; ++kt)
-                for (int l = 0; l < 3; ++l) limbs[l][kt].assign((size_t)TILE * TILE, 0);
+                for (int l = 0; l < 3; ++l) ensure_tile(limbs[l][kt]);
             const auto tq = Clock::now();
+            const double ml_alloc = ms_since(t_ml);
             for (int t = 0; t < TOKENS; ++t)
                 for (int kt = 0; kt < kt_count; ++kt) {
                     float amax = 0.0f;
@@ -434,32 +596,40 @@ int main(int argc, char** argv) {
                     }
                 }
             ml_quant += ms_since(tq);
+            const double ml_span = ms_since(t_ml);
             p.quant_ms += ml_quant;
-            p.host_other_ms += ms_since(t_ml) - ml_quant;
+            p.host_other_ms += ml_span - ml_quant;
+            p.alloc_ms += ml_alloc;
+            p.host_misc_ms += ml_span - ml_quant - ml_alloc;
         };
 
-        std::vector<float> norm_a, norm_r;
+        auto& norm_a = sc.norm_a;
         {
             const auto t_norm = Clock::now();
             rmsnorm(x, g1, norm_a, TOKENS, HIDDEN, EPS);
-            rmsnorm(x, g1, norm_r, TOKENS, HIDDEN, EPS);
             p.norm_ms += ms_since(t_norm);
         }
-        std::vector<float> a_scale;
-        std::vector<std::vector<int8_t>> a_limbs[3];
+        auto& a_scale = sc.a_scale;
+        auto& a_limbs = sc.a_limbs;
         make_limbs(norm_a, 4, a_limbs, a_scale);
 
-        std::vector<float> qa, ka, va;
+        auto& qa = sc.qa;
+        auto& ka = sc.ka;
+        auto& va = sc.va;
         run_tiled_multi(qB, 2048, a_limbs, 4, QKV_LIMBS, a_scale, qs, qa);
         run_tiled_multi(kB, 1024, a_limbs, 4, QKV_LIMBS, a_scale, ks, ka);
         run_tiled_multi(vB, 1024, a_limbs, 4, QKV_LIMBS, a_scale, vs, va);
 
-        std::vector<float> qa_raw, ka_raw;
-        {
+        auto& qa_raw = sc.qa_raw;
+        auto& ka_raw = sc.ka_raw;
+        // Pre-norm copies feed only the REF_T > 0 report; with REF_T == 0 the
+        // whole block below is dead and must not pay for a 6 MiB copy.
+        if (REF_T > 0) {
             const auto t_copy = Clock::now();
             qa_raw = qa;
             ka_raw = ka;
-            p.host_other_ms += ms_since(t_copy);
+            const double copy_span = ms_since(t_copy);
+            close_host_span(p, copy_span, copy_span, 0.0, 0.0);
         }
         {
             const auto t_norm = Clock::now();
@@ -473,13 +643,15 @@ int main(int argc, char** argv) {
             const auto t_kv = Clock::now();
             std::string kp = std::string(kvdir) + "/layer" + std::to_string(layer) + ".kv";
             sx::save_kv(kp, layer, ka, va, TOKENS, 8, 128);
-            p.host_other_ms += ms_since(t_kv);
+            const double kv_span = ms_since(t_kv);
+            close_host_span(p, kv_span, 0.0, kv_span, 0.0);
         }
-        std::vector<float> attn_a;
+        auto& attn_a = sc.attn_a;
         {
             const auto t_alloc = Clock::now();
-            attn_a.assign((size_t)TOKENS * 16 * 128, 0.0f);
-            p.host_other_ms += ms_since(t_alloc);
+            attn_a.resize((size_t)TOKENS * 16 * 128);
+            const double alloc_span = ms_since(t_alloc);
+            close_host_span(p, alloc_span, alloc_span, 0.0, 0.0);
         }
         {
             const auto t_attn = Clock::now();
@@ -488,22 +660,31 @@ int main(int argc, char** argv) {
             p.attn_ms += ms_since(t_attn);
         }
 
-        std::vector<float> attn_scale;
-        std::vector<std::vector<int8_t>> attn_limbs[3];
+        auto& attn_scale = sc.attn_scale;
+        auto& attn_limbs = sc.attn_limbs;
         make_limbs(attn_a, 4, attn_limbs, attn_scale);
-        std::vector<float> oa;
+        auto& oa = sc.oa;
         run_tiled_multi(oB, 2048, attn_limbs, 4, QKV_LIMBS, attn_scale, os, oa);
 
-        std::vector<float> xa;
+        auto& xa = sc.xa;
         {
             const auto t_res = Clock::now();
-            xa.assign((size_t)TOKENS * HIDDEN, 0.0f);
-            for (int t = 0; t < TOKENS; ++t)
-                for (int i = 0; i < HIDDEN; ++i) xa[(size_t)t * HIDDEN + i] = x[(size_t)t * HIDDEN + i] + oa[(size_t)t * HIDDEN + i];
-            p.host_other_ms += ms_since(t_res);
+            double res_alloc = 0.0, res_add = 0.0;
+            {
+                const auto ta = Clock::now();
+                xa.resize((size_t)TOKENS * HIDDEN);
+                res_alloc += ms_since(ta);
+            }
+            {
+                const auto tr = Clock::now();
+                for (int t = 0; t < TOKENS; ++t)
+                    for (int i = 0; i < HIDDEN; ++i) xa[(size_t)t * HIDDEN + i] = x[(size_t)t * HIDDEN + i] + oa[(size_t)t * HIDDEN + i];
+                res_add += ms_since(tr);
+            }
+            close_host_span(p, ms_since(t_res), res_alloc, 0.0, res_add);
         }
 
-        std::vector<float> n2a;
+        auto& n2a = sc.n2a;
         {
             const auto t_norm = Clock::now();
             rmsnorm(xa, g2, n2a, TOKENS, HIDDEN, EPS);
@@ -511,14 +692,18 @@ int main(int argc, char** argv) {
         }
 
         // gate/up activation quantisation (int16 -> three int8 limbs)
-        std::vector<float> n2_scale;
-        std::vector<std::vector<int8_t>> n2_limbs[3];
+        auto& n2_scale = sc.n2_scale;
+        auto& n2_limbs = sc.n2_limbs;
         {
             const auto t_n2 = Clock::now();
-            double n2_quant = 0.0;
-            std::vector<int16_t> n2_q16;
-            n2_scale.assign((size_t)TOKENS * 4, 0.0f);
-            n2_q16.assign((size_t)TOKENS * HIDDEN, 0);
+            double n2_quant = 0.0, n2_alloc = 0.0;
+            auto& n2_q16 = sc.n2_q16;
+            {
+                const auto ta = Clock::now();
+                n2_scale.resize((size_t)TOKENS * 4);
+                n2_q16.resize((size_t)TOKENS * HIDDEN);
+                n2_alloc += ms_since(ta);
+            }
             const auto tq = Clock::now();
             for (int t = 0; t < TOKENS; ++t)
                 for (int kt = 0; kt < 4; ++kt) {
@@ -532,9 +717,13 @@ int main(int argc, char** argv) {
                             (int16_t)std::lround(n2a[(size_t)t * HIDDEN + kt * TILE + k] / sc);
                 }
             n2_quant += ms_since(tq);
-            for (int l = 0; l < 3; ++l) n2_limbs[l].resize(4);
-            for (int kt = 0; kt < 4; ++kt)
-                for (int l = 0; l < 3; ++l) n2_limbs[l][kt].assign((size_t)TILE * TILE, 0);
+            {
+                const auto ta = Clock::now();
+                for (int l = 0; l < 3; ++l) n2_limbs[l].resize(4);
+                for (int kt = 0; kt < 4; ++kt)
+                    for (int l = 0; l < 3; ++l) ensure_tile(n2_limbs[l][kt]);
+                n2_alloc += ms_since(ta);
+            }
             const auto tq2 = Clock::now();
             for (int t = 0; t < TOKENS; ++t)
                 for (int kt = 0; kt < 4; ++kt)
@@ -548,30 +737,41 @@ int main(int argc, char** argv) {
                         n2_limbs[2][kt][(size_t)t * TILE + k] = (int8_t)a2;
                     }
             n2_quant += ms_since(tq2);
+            const double n2_span = ms_since(t_n2);
             p.quant_ms += n2_quant;
-            p.host_other_ms += ms_since(t_n2) - n2_quant;
+            p.host_other_ms += n2_span - n2_quant;
+            p.alloc_ms += n2_alloc;
+            p.host_misc_ms += n2_span - n2_quant - n2_alloc;
         }
 
-        std::vector<float> gate_a, up_a;
+        auto& gate_a = sc.gate_a;
+        auto& up_a = sc.up_a;
         run_tiled_multi(gB, INTER, n2_limbs, 4, LIMBS, n2_scale, reinterpret_cast<const uint16_t*>(f.base + gw->scale_offset), gate_a);
         run_tiled_multi(uB, INTER, n2_limbs, 4, LIMBS, n2_scale, reinterpret_cast<const uint16_t*>(f.base + uw->scale_offset), up_a);
 
-        std::vector<float> gate_raw, up_raw;
+        auto& gate_raw = sc.gate_raw;
+        auto& up_raw = sc.up_raw;
         {
-            const auto t_copy = Clock::now();
-            gate_raw = gate_a;
-            up_raw = up_a;
-            p.host_other_ms += ms_since(t_copy);
-        }
-        {
+            // Max-magnitude diagnostic on the pre-activation gate/up values,
+            // read straight from the projections instead of from a copy.
             const auto t_mag = Clock::now();
             float xm = 0.0f, nm = 0.0f, gm = 0.0f, um = 0.0f;
             for (float v : x) xm = std::max(xm, std::fabs(v));
             for (float v : n2a) nm = std::max(nm, std::fabs(v));
-            for (float v : gate_raw) gm = std::max(gm, std::fabs(v));
-            for (float v : up_raw) um = std::max(um, std::fabs(v));
+            for (float v : gate_a) gm = std::max(gm, std::fabs(v));
+            for (float v : up_a) um = std::max(um, std::fabs(v));
             std::printf("  mag x=%.6g n2=%.6g gate=%.6g up=%.6g\n", xm, nm, gm, um);
-            p.host_other_ms += ms_since(t_mag);
+            const double mag_span = ms_since(t_mag);
+            close_host_span(p, mag_span, 0.0, 0.0, 0.0);
+        }
+        // The REF_T > 0 report compares the pre-activation values, so copy them
+        // before SwiGLU overwrites gate_a; REF_T == 0 never reads them.
+        if (REF_T > 0) {
+            const auto t_copy = Clock::now();
+            gate_raw = gate_a;
+            up_raw = up_a;
+            const double copy_span = ms_since(t_copy);
+            close_host_span(p, copy_span, copy_span, 0.0, 0.0);
         }
         {
             const auto t_act = Clock::now();
@@ -579,18 +779,23 @@ int main(int argc, char** argv) {
                 float v = gate_a[i];
                 gate_a[i] = (v / (1.0f + std::exp(-v))) * up_a[i];
             }
-            p.host_other_ms += ms_since(t_act);
+            const double act_span = ms_since(t_act);
+            close_host_span(p, act_span, 0.0, 0.0, 0.0);
         }
 
         // down activation quantisation (int16 -> three int8 limbs)
-        std::vector<float> dt_scale;
-        std::vector<std::vector<int8_t>> limb[3];
+        auto& dt_scale = sc.dt_scale;
+        auto& limb = sc.dt_limbs;
         {
             const auto t_dt = Clock::now();
-            double dt_quant = 0.0;
-            std::vector<int16_t> dt_q16;
-            dt_scale.assign((size_t)TOKENS * 12, 0.0f);
-            dt_q16.assign((size_t)TOKENS * INTER, 0);
+            double dt_quant = 0.0, dt_alloc = 0.0;
+            auto& dt_q16 = sc.dt_q16;
+            {
+                const auto ta = Clock::now();
+                dt_scale.resize((size_t)TOKENS * 12);
+                dt_q16.resize((size_t)TOKENS * INTER);
+                dt_alloc += ms_since(ta);
+            }
             const auto tq = Clock::now();
             for (int t = 0; t < TOKENS; ++t)
                 for (int kt = 0; kt < 12; ++kt) {
@@ -604,9 +809,13 @@ int main(int argc, char** argv) {
                             (int16_t)std::lround(gate_a[(size_t)t * INTER + kt * TILE + k] / sc);
                 }
             dt_quant += ms_since(tq);
-            for (int l = 0; l < 3; ++l) limb[l].resize(12);
-            for (int kt = 0; kt < 12; ++kt)
-                for (int l = 0; l < 3; ++l) limb[l][kt].assign((size_t)TILE * TILE, 0);
+            {
+                const auto ta = Clock::now();
+                for (int l = 0; l < 3; ++l) limb[l].resize(12);
+                for (int kt = 0; kt < 12; ++kt)
+                    for (int l = 0; l < 3; ++l) ensure_tile(limb[l][kt]);
+                dt_alloc += ms_since(ta);
+            }
             const auto tq2 = Clock::now();
             for (int t = 0; t < TOKENS; ++t)
                 for (int kt = 0; kt < 12; ++kt)
@@ -620,23 +829,29 @@ int main(int argc, char** argv) {
                         limb[2][kt][(size_t)t * TILE + k] = (int8_t)a2;
                     }
             dt_quant += ms_since(tq2);
+            const double dt_span = ms_since(t_dt);
             p.quant_ms += dt_quant;
-            p.host_other_ms += ms_since(t_dt) - dt_quant;
+            p.host_other_ms += dt_span - dt_quant;
+            p.alloc_ms += dt_alloc;
+            p.host_misc_ms += dt_span - dt_quant - dt_alloc;
         }
 
         const uint16_t* dsw = reinterpret_cast<const uint16_t*>(f.base + dw->scale_offset);
-        std::vector<float> down_a;
-        std::vector<int64_t> acc_d;
+        auto& down_a = sc.down_a;
+        auto& acc_d = sc.acc_d;
+        auto& limb_sum = sc.limb_sum;
         {
             const auto t_down = Clock::now();
-            double down_npu = 0.0, down_acc = 0.0;
-            down_a.assign((size_t)TOKENS * HIDDEN, 0.0f);
-            acc_d.assign((size_t)TOKENS * TILE, 0);
+            double down_npu = 0.0, down_acc = 0.0, down_alloc = 0.0;
+            {
+                const auto ta = Clock::now();
+                down_a.resize((size_t)TOKENS * HIDDEN);
+                acc_d.resize((size_t)TOKENS * TILE);
+                down_alloc += ms_since(ta);
+            }
             for (int nt = 0; nt < 4; ++nt) {
-                std::fill(acc_d.begin(), acc_d.end(), 0);
                 for (int kt = 0; kt < 12; ++kt) {
                     const int8_t* bb = dB.data() + ((size_t)nt * 12 + kt) * TILE * TILE;
-                    int64_t limb_sum[(size_t)TILE * TILE] = {0};
                     for (int l = 0; l < LIMBS; ++l) {
                         const auto t0 = Clock::now();
                         bool ok = backend->run(TILE, TILE, TILE, limb[l][kt].data(), bb, C.data(), &error);
@@ -645,16 +860,26 @@ int main(int argc, char** argv) {
                         if (!ok) throw std::runtime_error("npu down limb: " + error);
                         const int mult = (l == 0) ? 1 : (l == 1) ? 64 : 4096;
                         const auto ta = Clock::now();
-                        for (size_t i = 0; i < (size_t)TILE * TILE; ++i)
-                            limb_sum[i] += (int64_t)C[i] * mult;
+                        // The first limb initialises limb_sum, the next two add
+                        // to it; no zero-fill of the accumulator is needed.
+                        if (l == 0)
+                            for (size_t i = 0; i < (size_t)TILE * TILE; ++i)
+                                limb_sum[i] = (int64_t)C[i];
+                        else
+                            for (size_t i = 0; i < (size_t)TILE * TILE; ++i)
+                                limb_sum[i] += (int64_t)C[i] * mult;
                         down_acc += ms_since(ta);
                     }
                     const auto ta2 = Clock::now();
+                    const bool first_kt = (kt == 0);
                     for (int t = 0; t < TOKENS; ++t)
-                        for (int n = 0; n < TILE; ++n)
-                            acc_d[(size_t)t * TILE + n] +=
+                        for (int n = 0; n < TILE; ++n) {
+                            const int64_t v =
                                 (int64_t)((double)limb_sum[(size_t)t * TILE + n] *
-                                                      (double)dt_scale[(size_t)t * 12 + kt]);
+                                          (double)dt_scale[(size_t)t * 12 + kt]);
+                            if (first_kt) acc_d[(size_t)t * TILE + n] = v;
+                            else acc_d[(size_t)t * TILE + n] += v;
+                        }
                     down_acc += ms_since(ta2);
                 }
                 const auto ta3 = Clock::now();
@@ -669,16 +894,28 @@ int main(int argc, char** argv) {
             // whole run is counted as wait time here (documented in the devlog).
             p.npu_wait_ms += down_npu;
             p.acc_ms += down_acc;
-            p.host_other_ms += ms_since(t_down) - down_npu - down_acc;
+            const double down_span = ms_since(t_down);
+            p.host_other_ms += down_span - down_npu - down_acc;
+            p.alloc_ms += down_alloc;
+            p.host_misc_ms += down_span - down_npu - down_acc - down_alloc;
         }
 
-        std::vector<float> out;
+        auto& out = sc.out;
         {
             const auto t_res = Clock::now();
-            out.assign((size_t)TOKENS * HIDDEN, 0.0f);
-            for (int t = 0; t < TOKENS; ++t)
-                for (int i = 0; i < HIDDEN; ++i) out[(size_t)t * HIDDEN + i] = xa[(size_t)t * HIDDEN + i] + down_a[(size_t)t * HIDDEN + i];
-            p.host_other_ms += ms_since(t_res);
+            double out_alloc = 0.0, out_add = 0.0;
+            {
+                const auto ta = Clock::now();
+                out.resize((size_t)TOKENS * HIDDEN);
+                out_alloc += ms_since(ta);
+            }
+            {
+                const auto tr = Clock::now();
+                for (int t = 0; t < TOKENS; ++t)
+                    for (int i = 0; i < HIDDEN; ++i) out[(size_t)t * HIDDEN + i] = xa[(size_t)t * HIDDEN + i] + down_a[(size_t)t * HIDDEN + i];
+                out_add += ms_since(tr);
+            }
+            close_host_span(p, ms_since(t_res), out_alloc, 0.0, out_add);
         }
 
         // Reference only for the first REF_T tokens (REF_T == 0: diagnostics only).
@@ -849,7 +1086,8 @@ int main(int argc, char** argv) {
             mean_abs /= (double)REF_T * HIDDEN;
             std::printf("layer%d tokens=%d ref_tokens=%d max_abs=%.6g max_rel=%.6g mean_abs=%.6g\n",
                         layer, TOKENS, REF_T, max_abs, max_rel, mean_abs);
-            p.host_other_ms += ms_since(t_ref);
+            const double ref_span = ms_since(t_ref);
+            close_host_span(p, ref_span, 0.0, 0.0, 0.0);
         }
 
         std::string out_path = "/tmp/layer" + std::to_string(layer) + "_out.bin";
@@ -857,14 +1095,16 @@ int main(int argc, char** argv) {
             const auto t_write = Clock::now();
             FILE* fout = std::fopen(out_path.c_str(), "wb");
             if (fout) { std::fwrite(out.data(), sizeof(float), out.size(), fout); std::fclose(fout); }
-            p.host_other_ms += ms_since(t_write);
+            const double write_span = ms_since(t_write);
+            close_host_span(p, write_span, 0.0, write_span, 0.0);
         }
 
         p.wall_ms = ms_since(t_layer0);
         const double unaccounted = p.unaccounted_ms();
-        std::printf("prof layer=%d wall_ms=%.3f npu_ms=%.3f npu_wait_ms=%.3f quant_ms=%.3f acc_ms=%.3f norm_ms=%.3f attn_ms=%.3f pack_ms=%.3f host_other_ms=%.3f gemm_calls=%ld unaccounted_ms=%.3f\n",
+        std::printf("prof layer=%d wall_ms=%.3f npu_ms=%.3f npu_wait_ms=%.3f quant_ms=%.3f acc_ms=%.3f norm_ms=%.3f attn_ms=%.3f pack_ms=%.3f host_other_ms=%.3f host_io_ms=%.3f host_residual_ms=%.3f host_alloc_ms=%.3f host_misc_ms=%.3f gemm_calls=%ld unaccounted_ms=%.3f\n",
                     layer, p.wall_ms, p.npu_ms, p.npu_wait_ms, p.quant_ms, p.acc_ms,
                     p.norm_ms, p.attn_ms, p.pack_ms, p.host_other_ms,
+                    p.io_ms, p.residual_ms, p.alloc_ms, p.host_misc_ms,
                     p.gemm_calls, unaccounted);
         total.add(p);
     }
@@ -873,14 +1113,20 @@ int main(int argc, char** argv) {
         const double pct = total.wall_ms > 0.0 ? 100.0 * unaccounted / total.wall_ms : 0.0;
         const double process_wall_s = ms_since(t_proc0) / 1000.0;
         const double outside_loop_ms = process_wall_s * 1000.0 - total.wall_ms;
-        std::printf("total layers=%d wall_s=%.3f npu_ms=%.3f quant_ms=%.3f acc_ms=%.3f norm_ms=%.3f attn_ms=%.3f pack_ms=%.3f host_other_ms=%.3f gemm_calls=%ld unaccounted_ms=%.3f load_ms=%.3f validate_ms=%.3f crc_full=%d open_ms=%.3f\n",
+        std::printf("total layers=%d wall_s=%.3f npu_ms=%.3f quant_ms=%.3f acc_ms=%.3f norm_ms=%.3f attn_ms=%.3f pack_ms=%.3f host_other_ms=%.3f host_io_ms=%.3f host_residual_ms=%.3f host_alloc_ms=%.3f host_misc_ms=%.3f gemm_calls=%ld unaccounted_ms=%.3f load_ms=%.3f validate_ms=%.3f crc_full=%d open_ms=%.3f\n",
                     n_layers, wall_s, total.npu_ms, total.quant_ms, total.acc_ms,
                     total.norm_ms, total.attn_ms, total.pack_ms, total.host_other_ms,
+                    total.io_ms, total.residual_ms, total.alloc_ms, total.host_misc_ms,
                     total.gemm_calls, unaccounted, load_s * 1000.0, validate_s * 1000.0,
                     crc_full ? 1 : 0, open_s * 1000.0);
-        std::printf("extra unaccounted_vs_wall_pct=%.3f npu_wait_ms=%.3f tok_per_s=%.1f tokens=%d outside_loop_ms=%.3f process_wall_s=%.3f\n",
+        const double split_sum = total.host_split_sum_ms();
+        const double split_gap = total.host_split_gap_ms();
+        const double split_gap_pct = total.host_other_ms > 0.0
+            ? 100.0 * split_gap / total.host_other_ms : 0.0;
+        std::printf("extra unaccounted_vs_wall_pct=%.3f npu_wait_ms=%.3f tok_per_s=%.1f tokens=%d outside_loop_ms=%.3f process_wall_s=%.3f host_split_sum_ms=%.3f host_split_gap_ms=%.6f host_split_gap_pct=%.6f\n",
                     pct, total.npu_wait_ms, TOKENS / wall_s, TOKENS,
-                    outside_loop_ms, process_wall_s);
+                    outside_loop_ms, process_wall_s,
+                    split_sum, split_gap, split_gap_pct);
         return 0;
     } catch (const std::exception& e) {
         std::printf("error: %s\n", e.what());
