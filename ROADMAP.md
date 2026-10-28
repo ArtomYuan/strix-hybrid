@@ -103,25 +103,31 @@ Done:
   15.9 s serial, overlap saves ~0.6 s/req (bounded by one 0.9 s decode);
 - scheduler telemetry, cooperative cancel, per-request cleanup, flock, SIGTERM
   drain;
-- short prompt: first=444, tokens `64721 11 323`, e2e **7.07–7.49 s** (was
-  7.96 s before the scratch fix, 21.40 s before the CRC fix, and 33.7 s before
-  the Arc scaffold removal); 16/16 greedy tokens match the GPU prefill
-  reference;
+- short prompt: first=444, tokens `64721 11 323`, e2e **7.04–7.24 s** (median
+  7.07; was 7.07–7.49 s before the pack fix, 7.96 s before the scratch fix,
+  21.40 s before the CRC fix, and 33.7 s before the Arc scaffold removal);
+  16/16 greedy tokens match the GPU prefill reference;
 - `.sx` CRC is table-driven (slice-by-8, same zlib polynomial) with a
   verification stamp keyed on path+size+mtime+inode+head-256 B: a full 2.045 GB
   pass is 0.58-0.75 s (was 13.1-13.4 s) and a repeat validation is 0.02 ms;
   `sx-info --verify` / `SX_VERIFY=1` still force the full pass, and a corrupted
   tensor still fails with `crc mismatch`;
-- `sx-npu-all` timing is itemised: 512 tokens / 28 layers = 6.11–6.29 s wall
-  (NPU calls 3.60–3.74 s, host ops ~0.27 s, HIP attention 0.45 s, unaccounted
-  0.007 %); `host_other` is split into `host_io / host_residual / host_alloc /
-  host_misc` with a printed gap, and its `total` line carries
-  `load_ms / validate_ms / crc_full / open_ms` and `outside_loop_ms`, so the
-  startup intercept is never implicit again. The per-request scratch is sized
-  once before the layer loop and reused: `host_alloc` is 0.09 ms in the loop
-  (was 672 ms) plus a one-time 13–16 ms sizing pass. The `npu` stage in the
-  engine is now 6.15–6.55 s: 28 layers 6.11–6.29 s + startup 0.1–0.3 s
-  (+0.6–0.75 s only when the full CRC is forced).
+- `sx-npu-all` timing is itemised: 512 tokens / 28 layers = 5.84–5.95 s wall
+  (NPU calls 3.59–3.68 s, host ops ~0.28–0.30 s, HIP attention ~0.45 s,
+  unaccounted 0.007 %); `host_other` is split into `host_io / host_residual /
+  host_alloc / host_misc` with a printed gap, and its `total` line carries
+  `load_ms / validate_ms / crc_full / open_ms`, `outside_loop_ms` and
+  `pack_mapped / pack_misses / pack_map_ms`, so the startup intercept and cache
+  behaviour are never implicit again. The per-request scratch is sized once
+  before the layer loop and reused: `host_alloc` is 0.09 ms in the loop (was
+  672 ms) plus a one-time 13–16 ms sizing pass. The packed weights are mmapped
+  read-only instead of copied: `pack_ms` 277–295 → 1.01–1.07 ms for the 196
+  cache files (1.344 GiB), no cache write on a hit; the page-fault cost of the
+  first touch lands in `npu_ms` (the GEMM BO copy), not in `pack_ms`. The `npu`
+  stage in the engine is now 6.0–6.3 s: 28 layers 5.84–5.95 s + startup 0.1–0.3 s
+  (+0.6–0.75 s only when the full CRC is forced). If the NPU has autosuspended
+  (runtime PM, 5 s) before a run, the cold XRT open adds 130–148 ms to both
+  binaries before the layer loop.
 
 Blocked:
 
