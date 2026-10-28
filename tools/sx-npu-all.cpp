@@ -1,9 +1,16 @@
 #include "sx/format.h"
 #include "sx/npu_backend.h"
 #include "sx/kv_cache.h"
+// Bit-exact vectorised versions of the activation-quantisation and int64
+// accumulation loops. The scalar code in this file stays the reference; the
+// header explains why lround and the double->int64 cast have to be rebuilt by
+// hand instead of using the rounding intrinsics.
+#include "sx-vec.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <new>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -97,6 +104,37 @@ void close_host_span(Prof& p, double span_ms, double alloc_ms, double io_ms,
     p.io_ms += io_ms;
     p.residual_ms += residual_ms;
     p.host_misc_ms += span_ms - alloc_ms - io_ms - residual_ms;
+}
+
+// 64-byte aligned allocation for the buffers that the vector kernels stream
+// through: std::vector only guarantees 16-byte alignment, and unaligned 64-byte
+// loads/stores (three limb read-backs, the accumulator) split every cache line.
+template <typename T>
+struct AlignedAlloc {
+    using value_type = T;
+    AlignedAlloc() = default;
+    template <typename U> AlignedAlloc(const AlignedAlloc<U>&) {}
+    T* allocate(std::size_t n) {
+        void* p = nullptr;
+        if (posix_memalign(&p, 64, n * sizeof(T)) != 0) throw std::bad_alloc();
+        return static_cast<T*>(p);
+    }
+    void deallocate(T* p, std::size_t) { std::free(p); }
+    template <typename U> bool operator==(const AlignedAlloc<U>&) const { return true; }
+    template <typename U> bool operator!=(const AlignedAlloc<U>&) const { return false; }
+};
+template <typename T> using AlignedVec = std::vector<T, AlignedAlloc<T>>;
+
+// Exactness guard for the int32 accumulator in sx-vec.h.  A tile sums
+// kt_count terms, each of which is a dequantised int16 dot product bounded by
+// |sum_k w*a16| <= 512*128*32767 = 2147418112, so
+//     |acc| <= kt_count * 2147418112 * max_scale,
+// and kt_count * max_scale < 1 therefore keeps every intermediate sum inside
+// int32.  The int64 kernel is used when the guard does not hold.
+bool acc32_safe(const std::vector<float>& scale, int kt_count) {
+    float m = 0.0f;
+    for (float s : scale) m = std::max(m, s);
+    return (double)kt_count * 2147418112.0 * (double)m < 2147483647.0;
 }
 
 const sx::Tensor* find_tensor(const sx::File& f, const std::string& name) {
@@ -324,10 +362,16 @@ struct Scratch {
     std::vector<std::vector<int8_t>> a_limbs[3], attn_limbs[3], n2_limbs[3], dt_limbs[3];
     std::vector<int16_t> n2_q16, dt_q16;
     // tiled GEMM scratch
-    std::vector<int32_t> C, acc_t;
-    std::vector<int64_t> acc64, acc_d, limb_sum;
-    std::vector<int32_t> cp[2];   // wait() read-back, one buffer per NPU slot
-    std::vector<int64_t> ls[2];   // pending-tile limb accumulator, one per slot
+    std::vector<int32_t> acc_t;
+    AlignedVec<int64_t> acc64, acc_d;
+    // One host read-back buffer per limb. The int32 limb sum is built from
+    // these three in a single pass; see sx-vec.h for why int32 is exact here
+    // (the reconstructed int16 activation is bounded by 32767, the int8 weights
+    // by 128 and a tile has K = 512, so the sum is bounded by 512*128*32767).
+    AlignedVec<int32_t> C_limb[3];
+    // int32 accumulators for the tiles that pass acc32_safe(); the int64
+    // accumulators remain for the tiles that do not.
+    AlignedVec<int32_t> acc32, acc_d32;
 };
 
 } // namespace
@@ -421,15 +465,12 @@ int main(int argc, char** argv) {
         }
         sc.n2_q16.resize((size_t)TOKENS * HIDDEN);
         sc.dt_q16.resize((size_t)TOKENS * INTER);
-        sc.C.resize((size_t)TILE * TILE);
         sc.acc_t.resize((size_t)TOKENS * TILE);
         sc.acc64.resize((size_t)TOKENS * TILE);
         sc.acc_d.resize((size_t)TOKENS * TILE);
-        sc.limb_sum.resize((size_t)TILE * TILE);
-        for (int s = 0; s < 2; ++s) {
-            sc.cp[s].resize((size_t)TILE * TILE);
-            sc.ls[s].resize((size_t)TILE * TILE);
-        }
+        sc.acc32.resize((size_t)TOKENS * TILE);
+        sc.acc_d32.resize((size_t)TOKENS * TILE);
+        for (int l = 0; l < 3; ++l) sc.C_limb[l].resize((size_t)TILE * TILE);
         const double scratch_ms = ms_since(t_scratch);
         std::printf("scratch prealloc_ms=%.3f\n", scratch_ms);
 
@@ -528,16 +569,10 @@ int main(int argc, char** argv) {
         }
 
         // GEMM scratch (host: aliases into the buffers sized before the loop)
-        auto& C = sc.C;
         auto& acc_t = sc.acc_t;
         {
             const auto t_buf = Clock::now();
             double buf_alloc = 0.0;
-            {
-                const auto ta = Clock::now();
-                C.resize((size_t)TILE * TILE);
-                buf_alloc += ms_since(ta);
-            }
             {
                 const auto ta = Clock::now();
                 acc_t.resize((size_t)TOKENS * TILE);
@@ -565,57 +600,66 @@ int main(int argc, char** argv) {
                 out.resize((size_t)TOKENS * out_dim);
                 fn_alloc += ms_since(ta);
             }
-            // acc64 / cp / ls are the scratch sized before the layer loop. Each
-            // pending tile owns one ls buffer and consecutive pendings alternate
-            // between the two slots, so the two in-flight GEMMs never share an
-            // accumulator; cp is one wait() read-back buffer per slot.
-            auto& cp = sc.cp;
-            auto& ls = sc.ls;
+            // C_limb is the per-limb read-back scratch sized before the layer
+            // loop. The BO slots alternate, but each limb gets its own host
+            // destination, so the three limb results of one tile stay available
+            // until the last limb arrives and a single fused pass consumes them.
             auto& acc64 = sc.acc64;
-            const size_t tile_n = (size_t)TILE * TILE;
-            struct Pending { int n = -1, kt = -1, l = -1, ls_slot = -1; };
-            int next_ls_slot = 0;
+            auto& acc32 = sc.acc32;
+            auto& C_limb = sc.C_limb;
+            const bool use32 = acc32_safe(scale, kt_count);
+            struct Pending { int n = -1, kt = -1, l = -1; };
             for (int n = 0; n < nt; ++n) {
                 Pending prev;
                 int prev_slot = -1;
                 int count = 0;
                 auto flush_prev = [&]() {
                     if (prev.n < 0) return;
-                    int32_t* cpv = cp[prev_slot].data();
+                    // Each limb is read back into its own host buffer (the BO
+                    // slots alternate, the destinations do not), so the three
+                    // int32 limb results of one tile stay in memory until the
+                    // last limb arrives and one pass fuses them. This removes
+                    // the int32 (previously int64) limb accumulator and its two
+                    // read-modify-write passes per tile.
                     const auto tw = Clock::now();
-                    if (!backend->wait(prev_slot, cpv, &error))
+                    if (!backend->wait(prev_slot, C_limb[prev.l].data(), &error))
                         throw std::runtime_error("npu wait: " + error);
                     fn_wait += ms_since(tw);
-                    const int mult = (prev.l == 0) ? 1 : (prev.l == 1) ? 64 : 4096;
-                    const bool first_limb = (prev.l == 0);
-                    const bool last_limb = (prev.l == limbs_n - 1);
-                    int64_t* pls = ls[prev.ls_slot].data();
                     const auto ta = Clock::now();
-                    // The first limb of a pending tile initialises its
-                    // accumulator, so the buffer never needs a zero-fill.
-                    if (first_limb)
-                        for (size_t i = 0; i < tile_n; ++i) pls[i] = (int64_t)cpv[i];
-                    else
-                        for (size_t i = 0; i < tile_n; ++i) pls[i] += (int64_t)cpv[i] * mult;
-                    if (last_limb) {
+                    if (prev.l == limbs_n - 1) {
+                        // Last limb: build the int32 limb sum, apply the
+                        // per-token scale, accumulate, and on the last kt
+                        // dequantise, all in one sweep.
                         const bool first_kt = (prev.kt == 0);
-                        for (int t = 0; t < TOKENS; ++t)
-                            for (int nn = 0; nn < TILE; ++nn) {
-                                const int64_t v =
-                                    (int64_t)((double)pls[(size_t)t * TILE + nn] *
-                                              (double)scale[(size_t)t * kt_count + prev.kt]);
-                                if (first_kt) acc64[(size_t)t * TILE + nn] = v;
-                                else acc64[(size_t)t * TILE + nn] += v;
-                            }
-                        if (prev.kt == kt_count - 1) {
+                        const bool last_kt = (prev.kt == kt_count - 1);
+                        if (use32) {
                             for (int t = 0; t < TOKENS; ++t)
-                                for (int nn = 0; nn < TILE; ++nn)
-                                    out[(size_t)t * out_dim + n * TILE + nn] =
-                                        (float)acc64[(size_t)t * TILE + nn] * half_to_float(ws2[n * TILE + nn]);
+                                sxvec::acc_fuse012_i32(
+                                    acc32.data() + (size_t)t * TILE,
+                                    C_limb[0].data() + (size_t)t * TILE,
+                                    C_limb[1].data() + (size_t)t * TILE,
+                                    C_limb[2].data() + (size_t)t * TILE, TILE,
+                                    (double)scale[(size_t)t * kt_count + prev.kt],
+                                    first_kt,
+                                    last_kt ? out.data() + (size_t)t * out_dim + (size_t)n * TILE
+                                            : nullptr,
+                                    last_kt ? ws2 + (size_t)n * TILE : nullptr);
+                        } else {
+                            for (int t = 0; t < TOKENS; ++t)
+                                sxvec::acc_fuse012(
+                                    acc64.data() + (size_t)t * TILE,
+                                    C_limb[0].data() + (size_t)t * TILE,
+                                    C_limb[1].data() + (size_t)t * TILE,
+                                    C_limb[2].data() + (size_t)t * TILE, TILE,
+                                    (double)scale[(size_t)t * kt_count + prev.kt],
+                                    first_kt,
+                                    last_kt ? out.data() + (size_t)t * out_dim + (size_t)n * TILE
+                                            : nullptr,
+                                    last_kt ? ws2 + (size_t)n * TILE : nullptr);
                         }
                     }
                     fn_acc += ms_since(ta);
-                    if (last_limb) {
+                    if (prev.l == limbs_n - 1) {
                         prev.n = prev.kt = prev.l = -1;
                     } else {
                         ++prev.l;
@@ -633,8 +677,6 @@ int main(int argc, char** argv) {
                         flush_prev();
                         if (prev.n < 0) {
                             prev.n = n; prev.kt = kt; prev.l = l;
-                            prev.ls_slot = next_ls_slot;
-                            next_ls_slot ^= 1;
                         }
                         prev_slot = slot;
                         ++count;
@@ -667,20 +709,13 @@ int main(int argc, char** argv) {
             const double ml_alloc = ms_since(t_ml);
             for (int t = 0; t < TOKENS; ++t)
                 for (int kt = 0; kt < kt_count; ++kt) {
-                    float amax = 0.0f;
-                    for (int k = 0; k < TILE; ++k)
-                        amax = std::max(amax, std::fabs(src[(size_t)t * HIDDEN + kt * TILE + k]));
-                    float sc = std::max(amax, 1e-12f) / 32767.0f;
-                    scale[(size_t)t * kt_count + kt] = sc;
-                    for (int k = 0; k < TILE; ++k) {
-                        int v = (int)std::lround(src[(size_t)t * HIDDEN + kt * TILE + k] / sc);
-                        int a0 = v % 64; v /= 64;
-                        int a1 = v % 64; v /= 64;
-                        int a2 = v;
-                        limbs[0][kt][(size_t)t * TILE + k] = (int8_t)a0;
-                        limbs[1][kt][(size_t)t * TILE + k] = (int8_t)a1;
-                        limbs[2][kt][(size_t)t * TILE + k] = (int8_t)a2;
-                    }
+                    const size_t off = (size_t)t * HIDDEN + (size_t)kt * TILE;
+                    const size_t loff = (size_t)t * TILE;
+                    sxvec::quant_limbs(src.data() + off, TILE,
+                                       &scale[(size_t)t * kt_count + kt],
+                                       limbs[0][kt].data() + loff,
+                                       limbs[1][kt].data() + loff,
+                                       limbs[2][kt].data() + loff);
                 }
             ml_quant += ms_since(tq);
             const double ml_span = ms_since(t_ml);
@@ -794,14 +829,10 @@ int main(int argc, char** argv) {
             const auto tq = Clock::now();
             for (int t = 0; t < TOKENS; ++t)
                 for (int kt = 0; kt < 4; ++kt) {
-                    float amax = 0.0f;
-                    for (int k = 0; k < TILE; ++k)
-                        amax = std::max(amax, std::fabs(n2a[(size_t)t * HIDDEN + kt * TILE + k]));
-                    float sc = std::max(amax, 1e-12f) / 32767.0f;
-                    n2_scale[(size_t)t * 4 + kt] = sc;
-                    for (int k = 0; k < TILE; ++k)
-                        n2_q16[(size_t)t * HIDDEN + kt * TILE + k] =
-                            (int16_t)std::lround(n2a[(size_t)t * HIDDEN + kt * TILE + k] / sc);
+                    const size_t off = (size_t)t * HIDDEN + (size_t)kt * TILE;
+                    sxvec::quant_i16(n2a.data() + off, TILE,
+                                     &n2_scale[(size_t)t * 4 + kt],
+                                     n2_q16.data() + off);
                 }
             n2_quant += ms_since(tq);
             {
@@ -813,16 +844,14 @@ int main(int argc, char** argv) {
             }
             const auto tq2 = Clock::now();
             for (int t = 0; t < TOKENS; ++t)
-                for (int kt = 0; kt < 4; ++kt)
-                    for (int k = 0; k < TILE; ++k) {
-                        int v = n2_q16[(size_t)t * HIDDEN + kt * TILE + k];
-                        int a0 = v % 64; v /= 64;
-                        int a1 = v % 64; v /= 64;
-                        int a2 = v;
-                        n2_limbs[0][kt][(size_t)t * TILE + k] = (int8_t)a0;
-                        n2_limbs[1][kt][(size_t)t * TILE + k] = (int8_t)a1;
-                        n2_limbs[2][kt][(size_t)t * TILE + k] = (int8_t)a2;
-                    }
+                for (int kt = 0; kt < 4; ++kt) {
+                    const size_t off = (size_t)t * HIDDEN + (size_t)kt * TILE;
+                    const size_t loff = (size_t)t * TILE;
+                    sxvec::split_i16_limbs(n2_q16.data() + off, TILE,
+                                           n2_limbs[0][kt].data() + loff,
+                                           n2_limbs[1][kt].data() + loff,
+                                           n2_limbs[2][kt].data() + loff);
+                }
             n2_quant += ms_since(tq2);
             const double n2_span = ms_since(t_n2);
             p.quant_ms += n2_quant;
@@ -886,14 +915,10 @@ int main(int argc, char** argv) {
             const auto tq = Clock::now();
             for (int t = 0; t < TOKENS; ++t)
                 for (int kt = 0; kt < 12; ++kt) {
-                    float amax = 0.0f;
-                    for (int k = 0; k < TILE; ++k)
-                        amax = std::max(amax, std::fabs(gate_a[(size_t)t * INTER + kt * TILE + k]));
-                    float sc = std::max(amax, 1e-12f) / 32767.0f;
-                    dt_scale[(size_t)t * 12 + kt] = sc;
-                    for (int k = 0; k < TILE; ++k)
-                        dt_q16[(size_t)t * INTER + kt * TILE + k] =
-                            (int16_t)std::lround(gate_a[(size_t)t * INTER + kt * TILE + k] / sc);
+                    const size_t off = (size_t)t * INTER + (size_t)kt * TILE;
+                    sxvec::quant_i16(gate_a.data() + off, TILE,
+                                     &dt_scale[(size_t)t * 12 + kt],
+                                     dt_q16.data() + off);
                 }
             dt_quant += ms_since(tq);
             {
@@ -905,16 +930,14 @@ int main(int argc, char** argv) {
             }
             const auto tq2 = Clock::now();
             for (int t = 0; t < TOKENS; ++t)
-                for (int kt = 0; kt < 12; ++kt)
-                    for (int k = 0; k < TILE; ++k) {
-                        int v = dt_q16[(size_t)t * INTER + kt * TILE + k];
-                        int a0 = v % 64; v /= 64;
-                        int a1 = v % 64; v /= 64;
-                        int a2 = v;
-                        limb[0][kt][(size_t)t * TILE + k] = (int8_t)a0;
-                        limb[1][kt][(size_t)t * TILE + k] = (int8_t)a1;
-                        limb[2][kt][(size_t)t * TILE + k] = (int8_t)a2;
-                    }
+                for (int kt = 0; kt < 12; ++kt) {
+                    const size_t off = (size_t)t * INTER + (size_t)kt * TILE;
+                    const size_t loff = (size_t)t * TILE;
+                    sxvec::split_i16_limbs(dt_q16.data() + off, TILE,
+                                           limb[0][kt].data() + loff,
+                                           limb[1][kt].data() + loff,
+                                           limb[2][kt].data() + loff);
+                }
             dt_quant += ms_since(tq2);
             const double dt_span = ms_since(t_dt);
             p.quant_ms += dt_quant;
@@ -926,7 +949,9 @@ int main(int argc, char** argv) {
         const uint16_t* dsw = reinterpret_cast<const uint16_t*>(f.base + dw->scale_offset);
         auto& down_a = sc.down_a;
         auto& acc_d = sc.acc_d;
-        auto& limb_sum = sc.limb_sum;
+        auto& acc_d32 = sc.acc_d32;
+        auto& C_limb = sc.C_limb;
+        const bool use32_down = acc32_safe(dt_scale, 12);
         {
             const auto t_down = Clock::now();
             double down_npu = 0.0, down_acc = 0.0, down_alloc = 0.0;
@@ -939,42 +964,44 @@ int main(int argc, char** argv) {
             for (int nt = 0; nt < 4; ++nt) {
                 for (int kt = 0; kt < 12; ++kt) {
                     const int8_t* bb = dB.data + ((size_t)nt * 12 + kt) * TILE * TILE;
+                    // run() is start + wait, so the three limb read-backs have
+                    // to live in three buffers; the fused pass then builds the
+                    // int32 limb sum, scales, accumulates and (on the last kt)
+                    // dequantises in a single sweep.
                     for (int l = 0; l < LIMBS; ++l) {
                         const auto t0 = Clock::now();
-                        bool ok = backend->run(TILE, TILE, TILE, limb[l][kt].data(), bb, C.data(), &error);
+                        bool ok = backend->run(TILE, TILE, TILE, limb[l][kt].data(), bb,
+                                               C_limb[l].data(), &error);
                         down_npu += ms_since(t0);
                         ++p.gemm_calls;
                         if (!ok) throw std::runtime_error("npu down limb: " + error);
-                        const int mult = (l == 0) ? 1 : (l == 1) ? 64 : 4096;
-                        const auto ta = Clock::now();
-                        // The first limb initialises limb_sum, the next two add
-                        // to it; no zero-fill of the accumulator is needed.
-                        if (l == 0)
-                            for (size_t i = 0; i < (size_t)TILE * TILE; ++i)
-                                limb_sum[i] = (int64_t)C[i];
-                        else
-                            for (size_t i = 0; i < (size_t)TILE * TILE; ++i)
-                                limb_sum[i] += (int64_t)C[i] * mult;
-                        down_acc += ms_since(ta);
                     }
                     const auto ta2 = Clock::now();
                     const bool first_kt = (kt == 0);
-                    for (int t = 0; t < TOKENS; ++t)
-                        for (int n = 0; n < TILE; ++n) {
-                            const int64_t v =
-                                (int64_t)((double)limb_sum[(size_t)t * TILE + n] *
-                                          (double)dt_scale[(size_t)t * 12 + kt]);
-                            if (first_kt) acc_d[(size_t)t * TILE + n] = v;
-                            else acc_d[(size_t)t * TILE + n] += v;
-                        }
+                    const bool last_kt = (kt == 11);
+                    for (int t = 0; t < TOKENS; ++t) {
+                        const double sc = (double)dt_scale[(size_t)t * 12 + kt];
+                        float* orow = last_kt
+                            ? down_a.data() + (size_t)t * HIDDEN + (size_t)nt * TILE
+                            : nullptr;
+                        const uint16_t* wrow = last_kt ? dsw + (size_t)nt * TILE : nullptr;
+                        if (use32_down)
+                            sxvec::acc_fuse012_i32(
+                                acc_d32.data() + (size_t)t * TILE,
+                                C_limb[0].data() + (size_t)t * TILE,
+                                C_limb[1].data() + (size_t)t * TILE,
+                                C_limb[2].data() + (size_t)t * TILE, TILE,
+                                sc, first_kt, orow, wrow);
+                        else
+                            sxvec::acc_fuse012(
+                                acc_d.data() + (size_t)t * TILE,
+                                C_limb[0].data() + (size_t)t * TILE,
+                                C_limb[1].data() + (size_t)t * TILE,
+                                C_limb[2].data() + (size_t)t * TILE, TILE,
+                                sc, first_kt, orow, wrow);
+                    }
                     down_acc += ms_since(ta2);
                 }
-                const auto ta3 = Clock::now();
-                for (int t = 0; t < TOKENS; ++t)
-                    for (int n = 0; n < TILE; ++n)
-                        down_a[(size_t)t * HIDDEN + nt * TILE + n] =
-                            (float)acc_d[(size_t)t * TILE + n] * half_to_float(dsw[nt * TILE + n]);
-                down_acc += ms_since(ta3);
             }
             p.npu_ms += down_npu;
             // run() = start + wait; the backend does not expose the split, so the
