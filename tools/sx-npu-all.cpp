@@ -12,6 +12,11 @@
 #include <string>
 #include <vector>
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 extern "C" int attention_gpu(const float*, const float*, const float*, float*, int, int, int, int);
 
 namespace {
@@ -131,23 +136,105 @@ std::vector<int8_t> pack_weight(const int8_t* w, int out_dim, int in_dim, int ti
     return packed;
 }
 
-std::vector<int8_t> pack_cached(const int8_t* w, int out_dim, int in_dim, int tile,
-                                const std::string& tag, const std::string& cache_dir) {
+// One packed weight matrix. A cache hit is a read-only mapping of the cache
+// file: the kernel maps the file's pages, so the layer loop touches the packed
+// bytes in place instead of copying 48 MiB through a fresh vector on every
+// request. The pack path (cache miss or cache disabled) keeps the freshly packed
+// bytes in `owned`; only that path attempts the cache write.
+struct PackedWeight {
+    std::vector<int8_t> owned;  // pack path only
+    void* map = nullptr;
+    size_t map_bytes = 0;
+    const int8_t* data = nullptr;
+
+    PackedWeight() = default;
+    PackedWeight(const PackedWeight&) = delete;
+    PackedWeight& operator=(const PackedWeight&) = delete;
+    PackedWeight(PackedWeight&& o) noexcept { take(o); }
+    PackedWeight& operator=(PackedWeight&& o) noexcept {
+        if (this != &o) { reset(); take(o); }
+        return *this;
+    }
+    ~PackedWeight() { reset(); }
+
+    void reset() {
+        if (map) ::munmap(map, map_bytes);
+        map = nullptr;
+        map_bytes = 0;
+        data = nullptr;
+        owned.clear();
+    }
+    void take(PackedWeight& o) {
+        owned = std::move(o.owned);
+        map = o.map;
+        map_bytes = o.map_bytes;
+        data = map ? static_cast<const int8_t*>(map) : owned.data();
+        o.map = nullptr;
+        o.map_bytes = 0;
+        o.data = nullptr;
+    }
+};
+
+// Pack-cache counters. `mapped` counts hits (cache file mapped, no copy);
+// `packed` counts the matrices that could not be mapped and went through
+// pack_weight (cache disabled, file absent, wrong size, or mmap failed), so
+// mapped + packed == one per matrix. Both are printed on the total line so a
+// cache write is never silent.
+struct PackStats {
+    long mapped = 0;
+    long packed = 0;
+    double map_ms = 0.0;
+};
+PackStats g_pack;
+
+// Map the cache file for one packed matrix. Returns a view over the mapping, or
+// a null view when the file is absent, has the wrong size, or cannot be mapped;
+// the caller then packs the matrix and attempts the cache write.
+PackedWeight pack_cached(const int8_t* w, int out_dim, int in_dim, int tile,
+                         const std::string& tag, const std::string& cache_dir) {
     const size_t n = (size_t)out_dim * in_dim;
+    PackedWeight out;
     if (!cache_dir.empty()) {
         const std::string path = cache_dir + "/" + tag + ".bin";
-        std::FILE* f = std::fopen(path.c_str(), "rb");
-        if (f) {
-            std::vector<int8_t> out(n);
-            bool ok = std::fread(out.data(), 1, n, f) == n;
-            std::fclose(f);
-            if (ok) return out;
+        const auto t_map = Clock::now();
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            struct stat st;
+            // Exact size is the cache validity test. This is slightly stricter
+            // than the old short-read test: fopen/fread accepted any file with
+            // at least n readable bytes and used the first n, so an oversized
+            // file was a hit there and is a repack here.
+            if (::fstat(fd, &st) == 0 && (size_t)st.st_size == n) {
+                // PROT_READ + MAP_PRIVATE: the kernel maps the file's pages
+                // read-only, so the GEMM reads the packed bytes in place
+                // instead of copying them through a fresh destination vector.
+                // No MAP_POPULATE: with a warm page cache the demand faults map
+                // the resident pages in batches (fault-around), while
+                // pre-faulting every matrix up front measured ~30 ms slower per
+                // request. With a cold page cache the first touch pays the file
+                // read; that first touch is the GEMM's BO copy, so its cost
+                // lands in npu_ms, not in pack_ms.
+                void* p = ::mmap(nullptr, n, PROT_READ, MAP_PRIVATE, fd, 0);
+                if (p != MAP_FAILED) {
+                    ::close(fd);
+                    out.map = p;
+                    out.map_bytes = n;
+                    out.data = static_cast<const int8_t*>(p);
+                    ++g_pack.mapped;
+                    g_pack.map_ms += ms_since(t_map);
+                    return out;
+                }
+            }
+            ::close(fd);
         }
+        g_pack.map_ms += ms_since(t_map);
     }
-    auto out = pack_weight(w, out_dim, in_dim, tile);
+    out.owned = pack_weight(w, out_dim, in_dim, tile);
+    out.data = out.owned.data();
+    ++g_pack.packed;
     if (!cache_dir.empty()) {
         std::FILE* f = std::fopen((cache_dir + "/" + tag + ".bin").c_str(), "wb");
-        if (f) { std::fwrite(out.data(), 1, n, f); std::fclose(f); }
+        if (f) { std::fwrite(out.owned.data(), 1, n, f); std::fclose(f); }
     }
     return out;
 }
@@ -224,8 +311,8 @@ void report(const char* name, const std::vector<float>& a, const std::vector<flo
 // Host scratch reused by every layer. All of it is sized once, before the layer
 // loop; each layer overwrites every buffer completely before reading it, so no
 // zero-fill is needed after the initial sizing. Keeping the buffers alive is
-// what removes the per-GEMM/per-layer allocation and memset churn: only the
-// per-layer weights (pack_ms) are still allocated inside the loop.
+// what removes the per-GEMM/per-layer allocation and memset churn. The packed
+// weights are not scratch: a cache hit maps them and holds no copy at all.
 struct Scratch {
     // activations and projections
     std::vector<float> x, xref_file;
@@ -426,8 +513,8 @@ int main(int argc, char** argv) {
             close_host_span(p, ms_since(t_in), in_alloc, in_io, 0.0);
         }
 
-        // weight packing (pack_ms)
-        std::vector<int8_t> qB, kB, vB, oB, gB, uB, dB;
+        // weight packing (pack_ms): cache hits map the file, misses pack+write
+        PackedWeight qB, kB, vB, oB, gB, uB, dB;
         {
             const auto t_pack = Clock::now();
             qB = pack_cached(qq, 2048, HIDDEN, TILE, cache_tag + "_" + std::to_string(layer) + "_q", cache_dir);
@@ -464,7 +551,7 @@ int main(int argc, char** argv) {
         // wait-only part for the report; start() submission/BO copies stay in
         // npu_ms because they are inside the NPU call. The rest of the function
         // (buffer fills, bookkeeping) is host_other.
-        auto run_tiled_multi = [&](const std::vector<int8_t>& b, int out_dim,
+        auto run_tiled_multi = [&](const PackedWeight& b, int out_dim,
                                    std::vector<std::vector<int8_t>>* limbs,
                                    int kt_count, int limbs_n,
                                    const std::vector<float>& scale,
@@ -535,7 +622,7 @@ int main(int argc, char** argv) {
                     }
                 };
                 for (int kt = 0; kt < kt_count; ++kt) {
-                    const int8_t* bb = b.data() + ((size_t)n * kt_count + kt) * TILE * TILE;
+                    const int8_t* bb = b.data + ((size_t)n * kt_count + kt) * TILE * TILE;
                     for (int l = 0; l < limbs_n; ++l) {
                         const int slot = count & 1;
                         const auto ts = Clock::now();
@@ -851,7 +938,7 @@ int main(int argc, char** argv) {
             }
             for (int nt = 0; nt < 4; ++nt) {
                 for (int kt = 0; kt < 12; ++kt) {
-                    const int8_t* bb = dB.data() + ((size_t)nt * 12 + kt) * TILE * TILE;
+                    const int8_t* bb = dB.data + ((size_t)nt * 12 + kt) * TILE * TILE;
                     for (int l = 0; l < LIMBS; ++l) {
                         const auto t0 = Clock::now();
                         bool ok = backend->run(TILE, TILE, TILE, limb[l][kt].data(), bb, C.data(), &error);
@@ -1113,12 +1200,21 @@ int main(int argc, char** argv) {
         const double pct = total.wall_ms > 0.0 ? 100.0 * unaccounted / total.wall_ms : 0.0;
         const double process_wall_s = ms_since(t_proc0) / 1000.0;
         const double outside_loop_ms = process_wall_s * 1000.0 - total.wall_ms;
-        std::printf("total layers=%d wall_s=%.3f npu_ms=%.3f quant_ms=%.3f acc_ms=%.3f norm_ms=%.3f attn_ms=%.3f pack_ms=%.3f host_other_ms=%.3f host_io_ms=%.3f host_residual_ms=%.3f host_alloc_ms=%.3f host_misc_ms=%.3f gemm_calls=%ld unaccounted_ms=%.3f load_ms=%.3f validate_ms=%.3f crc_full=%d open_ms=%.3f\n",
+        // pack_mapped is the number of matrices read through a cache mapping and
+        // pack_misses the number that could not be mapped and went through
+        // pack_weight (cache disabled, file absent, wrong size, or mmap failed);
+        // mapped + misses == one per matrix. pack_map_ms is the open/fstat/mmap
+        // part of pack_ms, so a cold or broken cache shows up as a non-zero
+        // miss count instead of an unexplained pack_ms jump. The page-fault cost
+        // of first touching a mapped matrix is not here: the first touch is the
+        // GEMM's BO copy in NpuXrtBackend::start(), so it is measured in npu_ms.
+        std::printf("total layers=%d wall_s=%.3f npu_ms=%.3f quant_ms=%.3f acc_ms=%.3f norm_ms=%.3f attn_ms=%.3f pack_ms=%.3f host_other_ms=%.3f host_io_ms=%.3f host_residual_ms=%.3f host_alloc_ms=%.3f host_misc_ms=%.3f gemm_calls=%ld unaccounted_ms=%.3f load_ms=%.3f validate_ms=%.3f crc_full=%d open_ms=%.3f pack_mapped=%ld pack_misses=%ld pack_map_ms=%.3f\n",
                     n_layers, wall_s, total.npu_ms, total.quant_ms, total.acc_ms,
                     total.norm_ms, total.attn_ms, total.pack_ms, total.host_other_ms,
                     total.io_ms, total.residual_ms, total.alloc_ms, total.host_misc_ms,
                     total.gemm_calls, unaccounted, load_s * 1000.0, validate_s * 1000.0,
-                    crc_full ? 1 : 0, open_s * 1000.0);
+                    crc_full ? 1 : 0, open_s * 1000.0,
+                    g_pack.mapped, g_pack.packed, g_pack.map_ms);
         const double split_sum = total.host_split_sum_ms();
         const double split_gap = total.host_split_gap_ms();
         const double split_gap_pct = total.host_other_ms > 0.0
