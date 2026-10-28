@@ -89,7 +89,7 @@ Deferred work:
 
 Do not spend more time on N-tile changes until the engine is complete.
 
-## Engine status (2026-10-26)
+## Engine status (2026-10-28)
 
 Done:
 
@@ -99,22 +99,31 @@ Done:
   build + final norm/lm_head + GPU decode; `host-as` is out of the path;
 - persistent request entry (`tools/sx-engine.py`);
 - bounded FIFO queue;
-- PD-separated prefill/decode workers; two requests ~30 s vs ~58 s serial;
+- PD-separated prefill/decode workers; two requests 14.7 s (7.4 s/req) vs
+  15.9 s serial, overlap saves ~0.6 s/req (bounded by one 0.9 s decode);
 - scheduler telemetry, cooperative cancel, per-request cleanup, flock, SIGTERM
   drain;
-- short prompt: first=444, tokens `64721 11 323`, e2e **21.40 s** (was 33.7 s);
-  16/16 greedy tokens match the GPU prefill reference;
-- `sx-npu-all` timing is itemised: 512 tokens / 28 layers = 6.63 s wall
-  (NPU calls 3.48 s, host ops 2.73 s, HIP attention 0.41 s, unaccounted 0.019 %);
-  the 20.6 s `npu` stage is CRC validation 13.49 s + 28 layers 6.63 s + 0.4 s.
+- short prompt: first=444, tokens `64721 11 323`, e2e **7.96 s** (was 21.40 s,
+  and 33.7 s before the Arc scaffold removal); 16/16 greedy tokens match the GPU
+  prefill reference;
+- `.sx` CRC is table-driven (slice-by-8, same zlib polynomial) with a
+  verification stamp keyed on path+size+mtime+inode+head-256 B: a full 2.045 GB
+  pass is 0.58-0.75 s (was 13.1-13.4 s) and a repeat validation is 0.02 ms;
+  `sx-info --verify` / `SX_VERIFY=1` still force the full pass, and a corrupted
+  tensor still fails with `crc mismatch`;
+- `sx-npu-all` timing is itemised: 512 tokens / 28 layers = 6.65 s wall
+  (NPU calls 3.48 s, host ops 2.73 s, HIP attention 0.41 s, unaccounted 0.02 %);
+  its `total` line carries `load_ms / validate_ms / crc_full / open_ms` and
+  `outside_loop_ms`, so the startup intercept is never implicit again. The
+  `npu` stage in the engine is now 7.03 s: 28 layers 6.65 s + startup 0.32 s
+  (+0.74 s only when the full CRC is forced).
 
 Blocked:
 
 - multi-sequence decode: `llama_state_seq_set_data` requires `n_stream` to match `n_seq_max`; SKV1 is single-stream. A two-stream state would duplicate cells and K/V.
 
-Next: move the whole-file `.sx` CRC validation out of the per-request
-`sx-npu-all` path (measured 13.49 s of the 20.6 s npu stage; this round only
-measured, no optimisation); then engine measurements for a full 512-token prompt.
+Next: engine measurements for a full 512-token prompt (the stage accounting is
+now closed: npu = layers + startup); then revisit multi-sequence decode.
 
 ## P3 — full Qwen3-1.7B prefill/decode split
 
