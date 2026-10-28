@@ -1,18 +1,31 @@
 #include "sx/format.h"
 
 #include <cstdio>
+#include <cstring>
 #include <exception>
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::fprintf(stderr, "usage: %s <model.sx>\n", argv[0]);
+    bool force_verify = false;
+    const char* path = nullptr;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--verify") == 0) {
+            force_verify = true;
+        } else if (path == nullptr) {
+            path = argv[i];
+        } else {
+            path = nullptr;
+            break;
+        }
+    }
+    if (path == nullptr) {
+        std::fprintf(stderr, "usage: %s [--verify] <model.sx>\n", argv[0]);
         return 1;
     }
     try {
-        sx::File file = sx::load(argv[1]);
-        sx::validate(file);
+        sx::File file = sx::load(path);
+        const bool full = sx::validate(file, force_verify);
         const sx::Header& h = file.header;
-        std::printf("file: %s (%zu bytes)\n", argv[1], file.size);
+        std::printf("file: %s (%zu bytes)\n", path, file.size);
         std::printf("model: %s\n", h.model);
         std::printf("version: %u  quant: %s  tensors: %u\n",
                     h.version, sx::quant_name(h.quant), h.tensor_count);
@@ -24,6 +37,9 @@ int main(int argc, char** argv) {
                     (unsigned long long)h.npu_artifact_offset, (unsigned long long)h.npu_artifact_size);
         std::printf("tokenizer: off=%llu size=%llu\n",
                     (unsigned long long)h.tokenizer_offset, (unsigned long long)h.tokenizer_size);
+        std::printf("verify: %s (%u tensors)\n",
+                    full ? "full-crc" : "stamp-hit (CRC skipped; --verify forces full)",
+                    h.tensor_count);
 
         for (uint32_t i = 0; i < h.tensor_count; ++i) {
             const sx::Tensor& t = file.tensors[i];

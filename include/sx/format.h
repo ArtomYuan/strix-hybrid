@@ -78,13 +78,22 @@ struct File {
     std::vector<Tensor> tensors;
     const uint8_t* base = nullptr;
     size_t size = 0;
+    // On-disk identity, filled by load(); validate() uses it as the
+    // verification-stamp key so an unchanged file is not re-hashed per run.
+    std::string path;
+    uint64_t inode = 0;
+    uint64_t mtime_ns = 0;
+    uint64_t head_hash = 0; // FNV-1a over the first min(256, size) bytes
 };
 
 // mmap and validate a .sx file. Throws std::runtime_error on malformed input.
 File load(const std::string& path);
 
-// Validate all tensor ranges, alignment and CRCs. Throws on failure.
-void validate(const File& file);
+// Validate all tensor ranges, alignment and CRCs. Throws on failure. A stamp
+// under $XDG_CACHE_HOME/sx-verify vouches for the CRCs of an unchanged file;
+// force_verify (sx-info --verify, SX_VERIFY=1) ignores the stamp and re-hashes
+// every tensor. Returns true when the full CRC pass ran, false when skipped.
+bool validate(const File& file, bool force_verify = false);
 
 const char* dtype_name(uint32_t dtype);
 const char* quant_name(uint32_t quant);

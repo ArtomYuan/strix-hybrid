@@ -231,7 +231,7 @@ int main(int argc, char** argv) {
         f = sx::load(argv[1]);
         const double load_s = ms_since(t_load) / 1000.0;
         const auto t_validate = Clock::now();
-        sx::validate(f);
+        const bool crc_full = sx::validate(f);
         const double validate_s = ms_since(t_validate) / 1000.0;
         const auto t_open = Clock::now();
         if (!backend->open(argv[2], argv[3], &error)) {
@@ -872,13 +872,15 @@ int main(int argc, char** argv) {
         const double unaccounted = total.wall_ms - total.accounted_ms();
         const double pct = total.wall_ms > 0.0 ? 100.0 * unaccounted / total.wall_ms : 0.0;
         const double process_wall_s = ms_since(t_proc0) / 1000.0;
-        std::printf("total layers=%d wall_s=%.3f npu_ms=%.3f quant_ms=%.3f acc_ms=%.3f norm_ms=%.3f attn_ms=%.3f pack_ms=%.3f host_other_ms=%.3f gemm_calls=%ld unaccounted_ms=%.3f\n",
+        const double outside_loop_ms = process_wall_s * 1000.0 - total.wall_ms;
+        std::printf("total layers=%d wall_s=%.3f npu_ms=%.3f quant_ms=%.3f acc_ms=%.3f norm_ms=%.3f attn_ms=%.3f pack_ms=%.3f host_other_ms=%.3f gemm_calls=%ld unaccounted_ms=%.3f load_ms=%.3f validate_ms=%.3f crc_full=%d open_ms=%.3f\n",
                     n_layers, wall_s, total.npu_ms, total.quant_ms, total.acc_ms,
                     total.norm_ms, total.attn_ms, total.pack_ms, total.host_other_ms,
-                    total.gemm_calls, unaccounted);
-        std::printf("extra unaccounted_vs_wall_pct=%.3f npu_wait_ms=%.3f tok_per_s=%.1f tokens=%d startup_load_s=%.3f startup_validate_s=%.3f startup_open_s=%.3f process_wall_s=%.3f\n",
+                    total.gemm_calls, unaccounted, load_s * 1000.0, validate_s * 1000.0,
+                    crc_full ? 1 : 0, open_s * 1000.0);
+        std::printf("extra unaccounted_vs_wall_pct=%.3f npu_wait_ms=%.3f tok_per_s=%.1f tokens=%d outside_loop_ms=%.3f process_wall_s=%.3f\n",
                     pct, total.npu_wait_ms, TOKENS / wall_s, TOKENS,
-                    load_s, validate_s, open_s, process_wall_s);
+                    outside_loop_ms, process_wall_s);
         return 0;
     } catch (const std::exception& e) {
         std::printf("error: %s\n", e.what());

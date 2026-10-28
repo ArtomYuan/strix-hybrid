@@ -382,9 +382,11 @@ def phase_one(args):
     rd = eng.wait_terminal("dup", "cancelled", 60)
     check("duplicate-then-cancel closes out", rd is not None, rd)
 
-    # cancel while queued behind a live request
+    # cancel while queued behind a live request: wait for b1 to actually be
+    # inside the npu stage before queueing b2, so b2 is unambiguously queued
     eng.send({"id": "b1", "prompt": "Hello, my name is", "n": 2})
-    eng.wait_event("b1", "accepted", 20)
+    ev_b1 = eng.wait_event("b1", "npu_start", 180)
+    check("b1 reached npu stage", ev_b1 is not None, ev_b1)
     eng.send({"id": "b2", "prompt": "Hello, my name is", "n": 2})
     time.sleep(0.2)
     t_cancel = time.time()
@@ -392,6 +394,7 @@ def phase_one(args):
     r2 = eng.wait("b2", 30)
     check("queued cancel is terminal and fast",
           r2 is not None and r2["status"] == "cancelled"
+          and r2.get("stage") == "queued"
           and time.time() - t_cancel < 5, r2)
     r1 = eng.wait("b1", 600)
     check("live request unaffected by queued cancel",
@@ -410,8 +413,23 @@ def phase_one(args):
     r3 = eng.wait_terminal("c1", "cancelled", 400)
     check("mid-prefill cancel -> cancelled", r3 is not None, r3)
     took = time.time() - t_mid
+    # The NPU call must not be killed: the request is only closed at the next
+    # stage boundary (stage == "state"), i.e. after the npu stage ran to
+    # completion. Compare against c1's own npu span rather than a constant
+    # calibrated to the old ~20 s NPU time, so the check stays about
+    # cooperative semantics instead of wall-clock duration.
+    try:
+        t_npu0 = next(e["t_s"] for e in eng.events
+                      if e.get("id") == "c1" and e.get("stage") == "npu_start")
+        t_npu1 = next(e["t_s"] for e in eng.events
+                      if e.get("id") == "c1" and e.get("stage") == "npu_done")
+        c1_npu_s = t_npu1 - t_npu0
+    except StopIteration:
+        c1_npu_s = None
     check("cancel is cooperative: npu runs to completion",
-          r3 is not None and took > 10, f"{took:.1f}s after cancel")
+          r3 is not None and r3.get("stage") == "state"
+          and c1_npu_s is not None and took > 0.8 * c1_npu_s,
+          f"{took:.1f}s after cancel, c1 npu={c1_npu_s}s")
 
     # two concurrent requests: decode of N overlaps prefill of N+1
     t_par = time.time()
