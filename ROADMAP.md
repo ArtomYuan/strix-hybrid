@@ -195,6 +195,18 @@ Done:
   (no systemctl); `contrib/systemd/sx-server.service` is a delivered template
   only. Limits unchanged and documented: greedy, single sequence, 512-token
   context.
+- Service hardening (2026-10-30, strix.cpp `ac09236` + strix-hybrid
+  `8212d3d`): one token-accounting convention (completion == engine post-first
+  tokens; `text == decode(sx.tokens)`, `usage.completion_tokens ==
+  len(sx.tokens)`, `sx.first_token` separate); SSE streaming (`stream:true`,
+  per-token decode events -> engine -> `text/event-stream`, first chunk after
+  the first token, final usage/sx + `[DONE]`, disconnect cancels the in-flight
+  prefill); `SX_DECODE_MODE=proc` keeps a reconciled single-delta fallback.
+  Measured NPU concurrency: two 512-token/28-layer prefills serial 6.58 s vs
+  concurrent 29.7-29.9 s (two full engine requests 6.72 s vs 28.85 s), so
+  parallel prefill is negative value (0.069 vs 0.297 req/s) and the fixed
+  `/tmp/layer*_out.bin` chain is intentionally NOT refactored; serial prefill
+  ~0.30 req/s is the practical ceiling.
 - HIP attention was measured, then made exact-tiled (2026-10-30, `02e14b6`):
   the old 459 ms was K/V re-read traffic, not launch or compute (1 launch/layer
   already, causal already implemented; kernel 10.70 ms/layer at 201 GB/s =
