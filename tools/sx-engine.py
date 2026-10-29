@@ -57,9 +57,9 @@ MODEL = os.environ.get("SX_MODEL", "/home/user/models/Qwen3-1.7B-gptq-xpu.sx")
 # binaries live next to the recipe in bench/npu/xclbin/ so a fresh checkout runs
 # without /tmp state; SX_XCLBIN/SX_INSTS still override them.
 XCLBIN = os.environ.get("SX_XCLBIN", os.path.join(
-    REPO, "bench/npu/xclbin/artifacts/wa1536_K512_N512_8c.xclbin"))
+    REPO, "bench/npu/xclbin/artifacts/wa1536_K512_N512_t64_4r.xclbin"))
 INSTS = os.environ.get("SX_INSTS", os.path.join(
-    REPO, "bench/npu/xclbin/artifacts/wa1536_K512_N512_8c.bin"))
+    REPO, "bench/npu/xclbin/artifacts/wa1536_K512_N512_t64_4r.bin"))
 CACHE = os.environ.get("SX_PACK_CACHE", "/tmp/sx_pack_old")
 GGUF = os.environ.get("SX_GGUF", "/home/user/models/Qwen3-1.7B-f16.gguf")
 DECODE_BIN = os.environ.get("SX_DECODE_BIN", "/tmp/state-decode")
