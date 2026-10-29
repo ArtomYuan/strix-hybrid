@@ -26,4 +26,5 @@ compute_s = time.time() - t1
 
 print("first_token", first)
 print("top", top_idx)
+print("logits", [float(v) for v in top.values.tolist()])
 print("timing", f"load_s={load_s:.3f} compute_s={compute_s:.3f}")

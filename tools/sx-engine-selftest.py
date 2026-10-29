@@ -6,20 +6,28 @@ validation, happy path, scheduler metrics, cooperative cancel (queued and
 mid-prefill), queue overlap, duplicate ids, a mid-pipeline fault with cleanup,
 SIGTERM drain, and the absence of temp files on `host-b`.
 
-The engine is local to `host-b` now, so the only cross-machine checks are
-negative ones: `host-as` must have no /tmp/engine_* and no
-/tmp/layer*_out.bin. One extra check compares `sx-first-token` against the
-HuggingFace reference (`tools/first-token.py`, which needs torch and therefore
-runs on `host-as`) on the same NPU layer-27 hidden: top-5 membership and
-argmax must match. Exact rank order 2/3 is not asserted because the int8
-lm_head in the .sx and the fp16 HF lm_head disagree by more than the gap
-between those two candidates (see phase_reference).
+The reference stage is OFFLINE by default: the local pipeline
+(tokenize -> sx-embed -> sx-npu-all -> sx-first-token) must reproduce the
+layer-27 hidden sha256 in `bench/golden/first-token.json`, and sx-first-token's
+top-5 set / argmax / logits are compared with the golden HuggingFace reference
+and the golden sx logits (<=1e-3). The golden file was generated once on
+`host-as` with torch XPU; it is a pinned snapshot, not the source of truth
+(see docs/devlog/2026-10-30-selftest-golden.md for when it must be regenerated).
+
+`SX_LIVE_REF=1` (and host-as reachable) additionally runs the original
+live torch-XPU reference through tools/first-token.py and checks it against
+sx-first-token; the golden checks stay. The request path is entirely local to
+`host-b`; `host-as` is only used by these test-only reference checks and
+by the negative leftover assertion, which is evaluated when reachable and
+explicitly SKIPped (and listed) when not.
 
 Usage: python3 tools/sx-engine-selftest.py [--fast]
 --fast runs only validation + one real request.
 """
 import argparse
+import array
 import glob
+import hashlib
 import json
 import os
 import re
@@ -43,22 +51,49 @@ A_PY = os.environ.get("SX_A_PY", "/home/user/xpu-venv/bin/python")
 A_REPO = os.environ.get("SX_A_REPO", "/home/user/source/strix-hybrid")
 LOGF = "/tmp/sx-engine-selftest.stderr"
 LAYER27 = "/tmp/layer27_out.bin"
+GOLDEN = os.environ.get("SX_GOLDEN", os.path.join(
+    REPO, "bench/golden/first-token.json"))
+LIVE_REF = os.environ.get("SX_LIVE_REF", "0") == "1"
 
-results = []
+results = []          # (name, status, detail), status in PASS/FAIL/SKIP
 SINGLE = {"e2e": None}
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
             "-o", "ConnectTimeout=10"]
 
 
 def check(name, ok, detail=None):
-    results.append((name, bool(ok), detail))
+    status = "PASS" if ok else "FAIL"
+    results.append((name, status, detail))
     text = "" if detail is None else " — " + str(detail)
-    print(("PASS " if ok else "FAIL ") + name + text, flush=True)
+    print(status + " " + name + text, flush=True)
+
+
+def skip(name, detail=None):
+    """Explicit, counted skip (shown in the summary); never a silent pass."""
+    results.append((name, "SKIP", detail))
+    text = "" if detail is None else " — " + str(detail)
+    print("SKIP " + name + text, flush=True)
 
 
 def ssh(cmd, timeout=180):
     return subprocess.run(["ssh", "-n"] + SSH_OPTS + [A_HOST, "--", cmd],
                           capture_output=True, text=True, timeout=timeout)
+
+
+_AGENT_REACHABLE = None
+
+
+def agent_reachable(probe=True):
+    """True if host-as answers ssh; cached once per run."""
+    global _AGENT_REACHABLE
+    if _AGENT_REACHABLE is None:
+        if not probe:
+            return False
+        try:
+            _AGENT_REACHABLE = ssh("true", timeout=20).returncode == 0
+        except (subprocess.TimeoutExpired, OSError):
+            _AGENT_REACHABLE = False
+    return _AGENT_REACHABLE
 
 
 class Engine:
@@ -186,7 +221,12 @@ def local_leftovers():
 
 
 def agent_leftovers():
-    """Negative check: the request path must not touch `host-as`."""
+    """Negative check: the request path must not touch `host-as`.
+
+    Returns None when host-as is unreachable (caller must SKIP explicitly).
+    """
+    if not agent_reachable():
+        return None
     p = ssh("ls -d /tmp/engine_* /tmp/layer*_out.bin 2>/dev/null; true", timeout=60)
     return [x.strip() for x in p.stdout.splitlines() if x.strip()]
 
@@ -218,27 +258,66 @@ def _parse_first(out):
     return (int(m.group(1)) if m else None), top
 
 
-def phase_reference():
-    """Standalone tool check: sx-first-token vs the HuggingFace reference.
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
-    Runs the same pipeline the engine runs (tokenize -> sx-embed -> sx-npu-all
-    -> sx-first-token) once, keeps the layer-27 hidden, copies it to
-    `host-as` and asks tools/first-token.py (torch) for the reference
-    top-5. This is a test-only use of `host-as`; the request path itself
-    stays on `host-b`.
+
+def _load_golden():
+    try:
+        with open(GOLDEN) as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError) as e:                  # noqa: BLE001
+        return {"_error": f"{type(e).__name__}: {e}"}
+
+
+def _sx_logits(path, ids):
+    """Read the full logits file sx-first-token --logits wrote; pick `ids`."""
+    try:
+        n = os.path.getsize(path) // 4
+        arr = array.array("f")
+        with open(path, "rb") as f:
+            arr.fromfile(f, n)
+    except (OSError, EOFError):
+        return None
+    try:
+        return [float(arr[i]) for i in ids]
+    except IndexError:
+        return None
+
+
+def phase_reference():
+    """Standalone tool check: sx-first-token vs the golden HF reference.
+
+    Runs the pipeline the engine runs (tokenize -> sx-embed -> sx-npu-all ->
+    sx-first-token) once and keeps the layer-27 hidden. Offline (default) it
+    requires the hidden sha256 to match `bench/golden/first-token.json` and
+    checks sx-first-token against the golden HF/sx values -- no host-as
+    needed. With SX_LIVE_REF=1 it additionally computes the live torch-XPU
+    reference on host-as (the original check, kept intact); golden checks
+    always run.
     """
     hidden = "/tmp/sx-selftest-hidden.bin"
     remote_hidden = "/tmp/sx-selftest-layer27.bin"
+    logits_path = "/tmp/sx-selftest-logits.bin"
     for path in local_leftovers():
         if path.startswith("/tmp/layer"):
             os.unlink(path)
+    golden = _load_golden()
+    go = "hidden" in golden and "sx" in golden
+    check("golden file present and valid", go,
+          golden.get("_error") or GOLDEN)
     try:
         ids = _tok(MODEL, "Hello, my name is")
         check("tokenizer matches HF ids for short prompt",
               ids == [9707, 11, 847, 829, 374], ids)
         if ids is None:
             return
-        p = _run([os.path.join(REPO, "sx-embed"), MODEL, hidden] + [str(i) for i in ids])
+        p = _run([os.path.join(REPO, "sx-embed"), MODEL, hidden]
+                 + [str(i) for i in ids])
         hid_ok = (p.returncode == 0 and os.path.exists(hidden)
                   and os.path.getsize(hidden) == 512 * 2048 * 4)
         check("sx-embed writes 512x2048 for short prompt", hid_ok,
@@ -260,12 +339,67 @@ def phase_reference():
               (p.returncode, p.stderr.strip()[-200:]))
         if not ok:
             return
+        hidden_sha = _sha256(LAYER27)
         p = _run([os.path.join(REPO, "sx-first-token"), MODEL, LAYER27, "4",
-                  "--topk", "5"])
+                  "--topk", "5", "--logits", logits_path])
         ours_first, ours_top = _parse_first(p.stdout) if p.returncode == 0 else (None, None)
         check("sx-first-token first token 444", ours_first == 444,
               (p.returncode, p.stdout.strip()[:200], p.stderr.strip()[:200]))
         print("[sx-first-token]", p.stdout.strip(), flush=True)
+
+        # ---- offline golden checks (default; no host-as needed) ------
+        g_hidden = golden.get("hidden", {}).get("sha256")
+        golden_ok = bool(g_hidden) and hidden_sha == g_hidden
+        hint = "" if golden_ok else (
+            " -- golden 不适用（hidden 已变）：必须重生 bench/golden/first-token.json"
+            "（见 docs/devlog/2026-10-30-selftest-golden.md），不能跳过")
+        check("golden applies (layer27 hidden sha256 matches)", golden_ok,
+              f"golden={g_hidden} got={hidden_sha}{hint}")
+        g_hf = golden.get("hf", {})
+        g_sx = golden.get("sx", {})
+        g_hf_top = g_hf.get("top5_ids", [])
+        check("sx-first-token top5 set matches golden HF reference",
+              ours_top is not None and sorted(ours_top) == sorted(g_hf_top),
+              f"ours={ours_top} golden_hf={g_hf_top}")
+        check("sx-first-token top3 set matches golden HF reference",
+              ours_top is not None and set(ours_top[:3]) == set(g_hf_top[:3]),
+              f"ours={ours_top[:3]} golden_hf={g_hf_top[:3]}")
+        check("sx-first-token first token matches golden HF reference",
+              ours_first is not None and ours_first == g_hf.get("first"),
+              f"ours={ours_first} golden_hf={g_hf.get('first')}")
+        g_ids = g_sx.get("top5_ids", [])
+        g_logits = g_sx.get("top5_logits", [])
+        ours_logits = _sx_logits(logits_path, g_ids) if g_ids else None
+        if ours_logits is not None and len(ours_logits) == len(g_logits):
+            diffs = [abs(a - b) for a, b in zip(ours_logits, g_logits)]
+            logit_ok = max(diffs) <= 1e-3
+            detail = (f"max_abs_diff={max(diffs):.3e} ids={g_ids} "
+                      f"ours={ours_logits} golden={g_logits}")
+        else:
+            logit_ok = False
+            detail = "cannot read sx logits file"
+        check("sx-first-token logits within 1e-3 of golden sx", logit_ok, detail)
+
+        # ---- live torch-XPU reference (optional; SX_LIVE_REF=1) ------------
+        live_first = "python reference top5 available"
+        live_top5 = "sx-first-token top5 set matches python reference"
+        live_top3 = "sx-first-token top3 set matches python reference"
+        live_argmax = "sx-first-token first token matches python reference"
+        if not LIVE_REF:
+            reason = ("offline mode: golden-only check "
+                      "(set SX_LIVE_REF=1 for the live torch-XPU reference)")
+            skip(live_first, reason)
+            skip(live_top5, reason)
+            skip(live_top3, reason)
+            skip(live_argmax, reason)
+            return
+        if not agent_reachable():
+            reason = "SX_LIVE_REF=1 but host-as unreachable"
+            check(live_first, False, reason)
+            check(live_top5, False, reason)
+            check(live_top3, False, reason)
+            check(live_argmax, False, reason)
+            return
 
         scp = subprocess.run(["scp", "-q"] + SSH_OPTS + [LAYER27,
                                                          f"{A_HOST}:{remote_hidden}"],
@@ -277,38 +411,41 @@ def phase_reference():
             if r.returncode == 0:
                 ref_first, ref_top = _parse_first(r.stdout)
             print("[python reference]", r.stdout.strip()[:300],
-                  ("stderr=" + r.stderr.strip()[-200:]) if r.returncode else "", flush=True)
-        check("python reference top5 available", ref_top is not None,
+                  ("stderr=" + r.stderr.strip()[-200:]) if r.returncode else "",
+                  flush=True)
+        check(live_first, ref_top is not None,
               (scp.returncode, ref_first, ref_top))
         # Rank 2/3 can swap: the int8 lm_head in the .sx and the fp16 HF
         # lm_head disagree by more than the fp16 logit gap of those two
         # candidates (measured: ref gap 0.031 = 2 fp16 ulp, int8 shifts the
         # two logits by +0.033/-0.039). The reference ordering is therefore
         # not reproducible from quantised weights; membership is.
-        check("sx-first-token top5 set matches python reference",
+        check(live_top5,
               ours_top is not None and ref_top is not None
               and sorted(ours_top) == sorted(ref_top),
               f"ours={ours_top} ref={ref_top}")
-        check("sx-first-token top3 set matches python reference",
+        check(live_top3,
               ours_top is not None and ref_top is not None
               and set(ours_top[:3]) == set(ref_top[:3]),
               f"ours={ours_top[:3]} ref={ref_top[:3]}")
-        ref_first_ok = ref_first == ours_first
-        check("sx-first-token first token matches python reference",
-              ref_first_ok, f"ours={ours_first} ref={ref_first}")
+        check(live_argmax,
+              ref_first is not None and ref_first == ours_first,
+              f"ours={ours_first} ref={ref_first}")
     finally:
-        try:
-            os.unlink(hidden)
-        except OSError:
-            pass
+        for path in (hidden, logits_path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
         for path in glob.glob("/tmp/layer*_out.bin"):
             try:
                 os.unlink(path)
             except OSError:
                 pass
-        subprocess.run(["ssh", "-n"] + SSH_OPTS +
-                       [A_HOST, "--", f"rm -f {remote_hidden}"],
-                       capture_output=True, text=True, timeout=60)
+        if agent_reachable():
+            subprocess.run(["ssh", "-n"] + SSH_OPTS +
+                           [A_HOST, "--", f"rm -f {remote_hidden}"],
+                           capture_output=True, text=True, timeout=60)
         subprocess.run(["rm", "-rf", "/tmp/sx-selftest-kv"], capture_output=True)
 
 
@@ -523,8 +660,12 @@ def main():
 
     pre_local = local_leftovers()
     pre_agent = agent_leftovers()
-    print(f"[pre] leftovers host-b={len(pre_local)} host-as={len(pre_agent)}",
+    pre_agent_s = "SKIP(unreachable)" if pre_agent is None else str(len(pre_agent))
+    print(f"[pre] leftovers host-b={len(pre_local)} host-as={pre_agent_s}",
           flush=True)
+    print(f"[mode] reference={'live (SX_LIVE_REF=1)' if LIVE_REF else 'golden (offline)'}"
+          f" host-as={'reachable' if agent_reachable() else 'unreachable'}"
+          f" golden={GOLDEN}", flush=True)
 
     t_start = time.time()
     if not args.fast:
@@ -544,17 +685,27 @@ def main():
     post_local = local_leftovers()
     post_agent = agent_leftovers()
     check("no temp left on host-b", not post_local, post_local)
-    check("no temp left on host-as", not post_agent, post_agent)
+    if post_agent is None:
+        skip("no temp left on host-as",
+             "host-as unreachable — cross-machine negative skipped (not evaluated)")
+    else:
+        check("no temp left on host-as", not post_agent, post_agent)
 
-    passed = sum(1 for _, ok, _ in results if ok)
-    print(f"\n=== {passed}/{len(results)} checks passed in {time.time() - t_start:.1f}s ===",
+    passed = sum(1 for _, st, _ in results if st == "PASS")
+    failed = sum(1 for _, st, _ in results if st == "FAIL")
+    skipped = [name for name, st, _ in results if st == "SKIP"]
+    total = len(results)
+    print(f"\n=== {passed}/{passed + failed} checks passed, {failed} failed, "
+          f"{len(skipped)} skipped / {total} items in {time.time() - t_start:.1f}s ===",
           flush=True)
+    if skipped:
+        print("[skipped] " + "; ".join(skipped), flush=True)
     with open(LOGF) as f:
         tail = f.readlines()[-20:]
     print("[stderr tail]", flush=True)
     for line in tail:
         print("  " + line.rstrip(), flush=True)
-    return 0 if passed == len(results) else 1
+    return 0 if failed == 0 else 1
 
 
 if __name__ == "__main__":
