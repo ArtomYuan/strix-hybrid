@@ -1,0 +1,25 @@
+[Unit]
+# TEMPLATE ONLY -- this file is delivered but NOT enabled/installed.
+# The sanctioned way to run the service on host-b is tools/sx-serverctl.sh
+# (nohup + /tmp/sx-server.pid), which does not touch systemctl. If the host
+# owner decides to use a user unit, copy this file to
+# ~/.config/systemd/user/sx-server.service and adjust the paths, then enable it
+# manually (this project never runs systemctl itself).
+Description=Strix hybrid sx-engine HTTP service (greedy, single-sequence, 512 context)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/source/strix-hybrid
+Environment="LD_LIBRARY_PATH=/opt/xilinx/xrt/lib:/opt/rocm/lib"
+Environment="SX_MAX_QUEUE=8"
+Environment="SX_SERVER_PORT=8088"
+ExecStart=/usr/bin/python3 %h/source/strix-hybrid/tools/sx-server.py --host 127.0.0.1 --port 8088
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+StandardOutput=append:/tmp/sx-server.log
+StandardError=append:/tmp/sx-server-engine.log
+
+[Install]
+WantedBy=default.target
