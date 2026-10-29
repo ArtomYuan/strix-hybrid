@@ -164,6 +164,15 @@ Done:
   1984–2001 ms `npu_ms`** with 28/28 md5, e2e n=3 **4.62 s**, n=32 decode
   **1.52 s**, selftest 52/52. The engine/selftest default to the committed
   artifacts under `bench/npu/xclbin/`.
+- Resident decode worker (2026-10-30, strix.cpp `451d41d` + strix-hybrid
+  `583d953`): `tools/state-decode-server.cpp` loads the GGUF once (mmap) and
+  creates the llama context once; the engine starts it at startup, supervises it
+  (dead server -> in-flight request terminal error, next request restarts) and
+  stops it on exit; the server sets PR_SET_PDEATHSIG. `SX_DECODE_MODE=server`
+  default, `=proc` keeps the per-request path with identical tokens. `decode_s`
+  n=1/3/32 (fresh engine) **0.061 / 0.116 / 0.733 s**, fit
+  `0.0453 + 0.02151 n` (was `0.636 + 0.0224 n`); short-prompt n=3 e2e **3.361 s**
+  mean, 512-token prompt e2e 3.470 s (proc 4.073), selftest 52/52 in both modes.
 - HIP attention was measured, then made exact-tiled (2026-10-30, `02e14b6`):
   the old 459 ms was K/V re-read traffic, not launch or compute (1 launch/layer
   already, causal already implemented; kernel 10.70 ms/layer at 201 GB/s =
@@ -177,11 +186,10 @@ Blocked:
 
 - multi-sequence decode: `llama_state_seq_set_data` requires `n_stream` to match `n_seq_max`; SKV1 is single-stream. A two-stream state would duplicate cells and K/V.
 
-Next: attention's remaining exact item -- the 1.79 ms/layer pageable H2D
-(pinned/mapped staging, measured but not changed yet); a decision on the
-proposed resident decode worker (the only way to remove the remaining ~0.6
-s/request fixed tax); engine measurements for a full 512-token prompt; then
-revisit multi-sequence decode.
+Next: optional decode-server heartbeat/timeout; attention's remaining exact item
+-- the 1.79 ms/layer pageable H2D (pinned/mapped staging, measured but not
+changed yet); engine measurements for a full 512-token prompt; then revisit
+multi-sequence decode.
 
 ## P3 — full Qwen3-1.7B prefill/decode split
 
