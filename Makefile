@@ -1,6 +1,14 @@
 CXX ?= g++
 CXXFLAGS ?= -std=c++17 -O3 -march=native -Wall -Wextra -Iinclude
 
+# HIP attention object (tools/attention_hip.hip). The tiled kernel is built for
+# the Strix Halo iGPU; override HIP_ARCH/HIP_GCC_DIR if the toolchain differs.
+HIPCC ?= hipcc
+HIP_ARCH ?= gfx1151
+HIP_GCC_DIR ?= /usr/lib/gcc/x86_64-linux-gnu/15
+HIPFLAGS ?= -O3 --offload-arch=$(HIP_ARCH) --gcc-install-dir=$(HIP_GCC_DIR)
+ATTN_OBJ := tools/attention_hip.o
+
 SX_SRC := src/sx/loader.cpp src/sx/kv_cache.cpp
 SX_VIEWS_SRC := src/sx/loader.cpp src/sx/views.cpp
 
@@ -48,9 +56,12 @@ sx-anchor-cpu: tools/sx-anchor-cpu.cpp src/backends/npu_xrt.cpp $(SX_SRC) includ
 		-o $@ tools/sx-anchor-cpu.cpp src/backends/npu_xrt.cpp $(SX_SRC) \
 		-L/opt/xilinx/xrt/lib -lxrt_coreutil -luuid
 
-sx-npu-all: tools/sx-npu-all.cpp tools/sx-vec.h src/backends/npu_xrt.cpp $(SX_SRC) include/sx/npu_backend.h include/sx/format.h include/sx/kv_cache.h
+$(ATTN_OBJ): tools/attention_hip.hip
+	$(HIPCC) $(HIPFLAGS) -c $< -o $@
+
+sx-npu-all: tools/sx-npu-all.cpp tools/sx-vec.h src/backends/npu_xrt.cpp $(SX_SRC) include/sx/npu_backend.h include/sx/format.h include/sx/kv_cache.h $(ATTN_OBJ)
 	$(CXX) -std=c++17 -O3 -march=native -Wall -Wextra -Iinclude -isystem /opt/xilinx/xrt/include \
-		-o $@ tools/sx-npu-all.cpp src/backends/npu_xrt.cpp $(SX_SRC) tools/attention_hip.o \
+		-o $@ tools/sx-npu-all.cpp src/backends/npu_xrt.cpp $(SX_SRC) $(ATTN_OBJ) \
 		-L/opt/xilinx/xrt/lib -lxrt_coreutil -luuid -L/opt/rocm/lib -lamdhip64
 # Measurement tools (host-b only: they link XRT).
 callbench: bench/npu/callbench.cpp src/backends/npu_xrt.cpp include/sx/npu_backend.h
@@ -110,6 +121,6 @@ test: sx-info
 	./sx-info /tmp/test.sx
 
 clean:
-	rm -f sx-info sx-views sx-first-token sx-embed sx-npu-smoke sx-npu-layer0 sx-npu-layer1 sx-npu-layer2 sx-npu-layer3 sx-npu-layer4 sx-npu-layer-runner sx-anchor-cpu sx-npu-prefill sx-npu-mlp sx-npu-all callbench call-overhead
+	rm -f sx-info sx-views sx-first-token sx-embed sx-npu-smoke sx-npu-layer0 sx-npu-layer1 sx-npu-layer2 sx-npu-layer3 sx-npu-layer4 sx-npu-layer-runner sx-anchor-cpu sx-npu-prefill sx-npu-mlp sx-npu-all $(ATTN_OBJ) callbench call-overhead
 
 .PHONY: all test clean
