@@ -89,6 +89,22 @@ Deferred work:
 
 Do not spend more time on N-tile changes until the engine is complete.
 
+Status 2026-10-29: the line is unfrozen and the measurement is closed. Fixed
+non-kernel overhead is 29% of `npu_ms` (not >50%), so widening was the main
+lever. 4c→8c (ids changed): `npu_ms` 3833→3010 ms, wall 5.20→4.34 s, md5 28/28.
+Moving `down_proj` from serial `run()` to the same two-slot pipeline as the
+other projections: −680 ms (4c) / −630 ms (8c), md5 28/28. Removing the
+redundant host `memset(C)` (the device-side zero kernel already covers it, and
+the C→device sync stays because it pins the DMA pages): md5 28/28. Stacking the
+three activation limbs on M (M=1536, one call per tile instead of three, calls
+16128→5376): md5 28/28. Final A+B+down+memset removal: 28 layers wall
+3.312–3.325 s, `npu_ms` 1983.8–2000.7 ms, external 3.42 s, engine n=3 e2e
+4.62 s, n=32 decode 1.52 s, selftest 52/52. K-fold and N-merge are negative
+(K-fold is also lossy under per-kt activation scales); a 2-limb gate/up variant
+passes the quality gate but is only −40 ms on top of the exact combo, so it is
+not landed. Build recipe: `docs/npu/xclbin-build.md`. Details:
+`docs/devlog/2026-10-29-npu-unfreeze.md`.
+
 ## Engine status (2026-10-28)
 
 Done:
@@ -134,6 +150,12 @@ Done:
   the full CRC is forced). If the NPU has autosuspended (runtime PM, 5 s) before
   a run, the cold XRT open adds 130–148 ms to both binaries before the layer
   loop.
+- NPU kernel line unfrozen on 2026-10-29: the final kernel path is the
+  M=1536-stacked, 8-column `wa1536_K512_N512_8c` xclbin plus the pipelined
+  `down_proj` and the memset-free backend; 28 layers are **3.31–3.33 s wall /
+  1984–2001 ms `npu_ms`** with 28/28 md5, e2e n=3 **4.62 s**, n=32 decode
+  **1.52 s**, selftest 52/52. The engine/selftest default to the committed
+  artifacts under `bench/npu/xclbin/`.
 
 Blocked:
 
