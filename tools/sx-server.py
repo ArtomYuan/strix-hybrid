@@ -17,10 +17,14 @@ Endpoints
 `temperature` is greedy-only: absent or 0 is accepted, anything else returns
 400 with error.message == "greedy only" (never silently ignored).
 
-`max_tokens` is forwarded as the engine's `n`, i.e. tokens generated AFTER the
-first token (the engine returns the first token separately). The completion
-text therefore contains first_token + n tokens; `usage.completion_tokens`
-counts exactly those. This is documented in the devlog.
+Accounting convention (one convention for all fields): a completion is the
+engine's post-first tokens -- `sx.tokens` -- and the first generated token is
+reported separately as `sx.first_token`. So
+`choices[].text == decode(sx.tokens)` and
+`usage.completion_tokens == len(sx.tokens)`, and `max_tokens` is the engine's
+`n` (post-first token budget). The first token is never folded into the
+completion text; that keeps the three fields consistent. This is documented in
+the devlog.
 
 Non-standard field `sx` = {tokens, first_token, prefill_s, decode_s}: `tokens`
 are the engine's post-first tokens, for reconciliation with the engine logs.
@@ -146,10 +150,13 @@ class Engine:
     def alive(self):
         return self.p.poll() is None
 
-    def submit(self, rid, prompt, n):
+    def submit(self, rid, prompt, n, stream=False):
         with self._cv:
             self._terms[rid] = None
-        self._write({"id": rid, "prompt": prompt, "n": int(n)})
+        msg = {"id": rid, "prompt": prompt, "n": int(n)}
+        if stream:
+            msg["stream"] = True
+        self._write(msg)
 
     def cancel(self, rid):
         try:
@@ -171,6 +178,32 @@ class Engine:
                 poll()
             if time.monotonic() > deadline:
                 raise EngineTimeout(f"request timed out after {timeout_s:.0f}s")
+
+    def stream(self, rid, timeout_s, on_event, poll=None):
+        """Consume engine `event: token` lines as they arrive; return terminal."""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            batch = []
+            with self._cv:
+                evs = self._events.get(rid)
+                if evs:
+                    batch = evs[:]
+                    evs.clear()
+                term = self._terms.get(rid)
+                eof = self._eof
+            for ev in batch:
+                if ev.get("event") == "token":
+                    on_event(ev)
+            if term is not None:
+                return term
+            if eof:
+                raise EngineUnavailable("engine exited while streaming")
+            if poll is not None:
+                poll()
+            if time.monotonic() > deadline:
+                raise EngineTimeout(f"request timed out after {timeout_s:.0f}s")
+            with self._cv:
+                self._cv.wait(0.05)
 
     def finish(self, rid):
         with self._cv:
@@ -475,7 +508,14 @@ class Handler(BaseHTTPRequestHandler):
             self._err(400, err)
             return
         model = body.get("model") or cfg.model_name
-        self._run(chat, model, prompt, max_tokens, stops)
+        stream = body.get("stream", False)
+        if not isinstance(stream, bool):
+            self._err(400, "stream must be a boolean")
+            return
+        if stream:
+            self._run_stream(chat, model, prompt, max_tokens, stops)
+        else:
+            self._run(chat, model, prompt, max_tokens, stops)
 
     def _chat_prompt(self, body):
         msgs = body.get("messages")
@@ -491,6 +531,191 @@ class Handler(BaseHTTPRequestHandler):
                 return None, "each message needs string role and content"
             parts.append(f"{role}: {content}")
         return "\n".join(parts), None
+
+    # -- SSE --------------------------------------------------------------
+    def _sse(self, obj):
+        try:
+            self.wfile.write(("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n")
+                             .encode("utf-8"))
+            self.wfile.flush()
+            return True
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return False
+
+    def _sse_done(self):
+        try:
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _object_name(self, chat):
+        return "chat.completion.chunk" if chat else "text_completion.chunk"
+
+    def _run_stream(self, chat, model, prompt, max_tokens, stops):
+        svc = self.svc
+        cfg = svc.cfg
+        rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex
+        if not svc.admit():
+            svc.log.line(id=rid, status="rejected", reason="queue_full",
+                         prompt_tokens="?", first="?", n=max_tokens, e2e=0.0,
+                         stream=True)
+            self._err(503, f"queue full (max {cfg.max_queue})", "rate_limit_error")
+            return
+        t0 = time.monotonic()
+        deferred = [False]
+        try:
+            svc.mark_request()
+            try:
+                svc.engine.submit(rid, prompt, max_tokens, stream=True)
+            except EngineUnavailable as e:
+                svc.log.line(id=rid, status="engine_down", error=str(e), stream=True)
+                self._err(503, f"engine unavailable: {e}", "server_error")
+                return
+            # SSE headers first; the first data chunk is sent only after the
+            # first engine token event arrives (no fabricated early delta).
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            state = {"tokens": [], "sent": "", "stop_hit": False}
+            finish = ["length"]
+
+            def on_token(ev):
+                if state["stop_hit"]:
+                    return
+                try:
+                    state["tokens"].append(int(ev["token"]))
+                except (KeyError, TypeError, ValueError):
+                    return
+                full = svc.decode(state["tokens"])
+                if stops:
+                    cut = None
+                    for s in stops:
+                        idx = full.find(s)
+                        if idx >= 0 and (cut is None or idx < cut):
+                            cut = idx
+                    if cut is not None:
+                        keep = 0
+                        for k in range(len(state["tokens"]) + 1):
+                            if len(svc.decode(state["tokens"][:k])) <= cut:
+                                keep = k
+                            else:
+                                break
+                        state["tokens"] = state["tokens"][:keep]
+                        trunc = svc.decode(state["tokens"])
+                        delta = trunc[len(state["sent"]):]
+                        state["sent"] = trunc
+                        state["stop_hit"] = True
+                        finish[0] = "stop"
+                        if delta:
+                            self._sse({"id": rid, "object": self._object_name(chat),
+                                       "created": int(time.time()), "model": model,
+                                       "choices": [{"text": delta, "index": 0,
+                                                    "finish_reason": None}]})
+                        return
+                delta = full[len(state["sent"]):]
+                state["sent"] = full
+                if delta:
+                    self._sse({"id": rid, "object": self._object_name(chat),
+                               "created": int(time.time()), "model": model,
+                               "choices": [{"text": delta, "index": 0,
+                                            "finish_reason": None}]})
+
+            gone = [False]
+
+            def poll():
+                if client_gone(self.connection):
+                    gone[0] = True
+                    raise ClientGone("client disconnected")
+
+            try:
+                term = svc.engine.stream(rid, cfg.timeout, on_token, poll)
+            except ClientGone:
+                deferred[0] = True
+                cancel_and_reap(svc, rid)
+                e2e = time.monotonic() - t0
+                svc.log.line(id=rid, status="client_disconnect", prompt_tokens="?",
+                             first="?", n=max_tokens, e2e=round(e2e, 3),
+                             stream=True)
+                return
+            except EngineTimeout:
+                deferred[0] = True
+                cancel_and_reap(svc, rid)
+                e2e = time.monotonic() - t0
+                svc.log.line(id=rid, status="timeout", prompt_tokens="?",
+                             first="?", n=max_tokens, e2e=round(e2e, 3), stream=True)
+                self._sse({"error": {"message":
+                                     f"request timed out after {cfg.timeout:.0f}s",
+                                     "type": "timeout_error"}})
+                self._sse_done()
+                return
+            finally:
+                if not deferred[0]:
+                    svc.engine.finish(rid)
+            e2e = time.monotonic() - t0
+            status = term.get("status")
+            if status != "ok":
+                msg = term.get("error") or f"engine status {status}"
+                svc.log.line(id=rid, status="error", stage=term.get("stage"),
+                             error=msg, n=max_tokens, e2e=round(e2e, 3),
+                             stream=True)
+                self._sse({"error": {"message": msg, "type": "server_error"}})
+                self._sse_done()
+                return
+            first = int(term["first"])
+            # terminal tokens are the same post-first list the events carried.
+            # Reconcile once anyway: if no token events arrived (e.g. the
+            # proc fallback decode path has no streaming), emit the remaining
+            # text as one delta so the streamed text still equals
+            # decode(sx.tokens).
+            streamed = state["tokens"]
+            term_tokens = [int(x) for x in term.get("tokens", [])]
+            if finish[0] == "stop":
+                final_tokens = state["tokens"]
+            else:
+                final_tokens = streamed if streamed else term_tokens
+            full = svc.decode(final_tokens)
+            delta = full[len(state["sent"]):]
+            if delta:
+                self._sse({"id": rid, "object": self._object_name(chat),
+                           "created": int(time.time()), "model": model,
+                           "choices": [{"text": delta, "index": 0,
+                                        "finish_reason": None}]})
+                state["sent"] = full
+            stages = term.get("stages") or {}
+            pt = stages.get("embed_tokens")
+            if pt is None:
+                try:
+                    pt = len(svc.tok.encode(prompt))
+                except (ValueError, KeyError):
+                    pt = None
+            ct = len(final_tokens)
+            payload = {
+                "id": rid,
+                "object": "chat.completion.chunk" if chat else "text_completion.chunk",
+                "created": int(time.time()),
+                "model": model,
+                "choices": [{"text": "", "index": 0, "finish_reason": finish[0]}],
+                "usage": {"prompt_tokens": pt, "completion_tokens": ct,
+                          "total_tokens": (pt + ct) if pt is not None else None},
+                "sx": {"tokens": final_tokens, "first_token": first,
+                       "prefill_s": term.get("prefill_s"),
+                       "decode_s": term.get("decode_s")},
+            }
+            self._sse(payload)
+            self._sse_done()
+            svc.log.line(id=rid, status="ok", prompt_tokens=pt, first=first,
+                         n=max_tokens, e2e=round(e2e, 3), stream=True,
+                         prefill_s=term.get("prefill_s"),
+                         decode_s=term.get("decode_s"))
+        finally:
+            if not deferred[0]:
+                svc.release()
+            with svc.lock:
+                svc.last_request = now_iso()
+                svc.last_request_mono = time.monotonic()
 
     def _run(self, chat, model, prompt, max_tokens, stops):
         svc = self.svc
@@ -572,9 +797,16 @@ class Handler(BaseHTTPRequestHandler):
                     pt = len(svc.tok.encode(prompt))
                 except (ValueError, KeyError):
                     pt = None
-            text = svc.decode([first] + toks)
+            # One accounting convention for the whole service: a completion is
+            # the engine's post-first tokens (the same list as `sx.tokens`);
+            # the first generated token is reported separately as
+            # `sx.first_token`. Therefore text == decode(sx.tokens) and
+            # usage.completion_tokens == len(sx.tokens), with `max_tokens`
+            # being the engine's n (post-first budget). The first token is NOT
+            # folded into the completion text.
+            tokens = toks
+            text = svc.decode(tokens)
             finish = "length"
-            completion_tokens = 1 + len(toks)
             if stops:
                 cut = None
                 for s in stops:
@@ -582,9 +814,16 @@ class Handler(BaseHTTPRequestHandler):
                     if idx >= 0 and (cut is None or idx < cut):
                         cut = idx
                 if cut is not None:
-                    text = text[:cut]
+                    keep = 0
+                    for k in range(len(tokens) + 1):
+                        if len(svc.decode(tokens[:k])) <= cut:
+                            keep = k
+                        else:
+                            break
+                    tokens = tokens[:keep]
+                    text = svc.decode(tokens)
                     finish = "stop"
-                    completion_tokens = len(svc.tok.encode(text)) if text else 0
+            completion_tokens = len(tokens)
             resp = {
                 "id": rid,
                 "object": "chat.completion" if chat else "text_completion",
@@ -597,7 +836,7 @@ class Handler(BaseHTTPRequestHandler):
                     "total_tokens": (pt + completion_tokens) if pt is not None else None,
                 },
                 "sx": {
-                    "tokens": toks,
+                    "tokens": tokens,
                     "first_token": first,
                     "prefill_s": term.get("prefill_s"),
                     "decode_s": term.get("decode_s"),

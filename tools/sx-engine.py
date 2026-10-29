@@ -333,6 +333,7 @@ class Req:
         self.paths = set()          # local files/dirs this engine created
         self.first_top = None
         self.npu_ran = False
+        self.stream = False
 
     def check(self, stage):
         if self.cancel:
@@ -586,6 +587,48 @@ class DecodeServer:
         self.requests += 1
         return resp
 
+    def request_stream(self, obj, timeout_s, on_event):
+        """Like request(), but calls on_event(line) for every intermediate
+        -- wait: only token event lines are delivered; the terminal dict is
+        returned. Used for SSE streaming."""
+        if not self.alive():
+            raise StageError("decode", "decode server is not running")
+        try:
+            self.p.stdin.write((json.dumps(obj, separators=(",", ":")) + "\n").encode())
+            self.p.stdin.flush()
+        except (BrokenPipeError, OSError) as e:
+            raise StageError("decode", f"decode server write failed: {e}")
+        deadline = time.monotonic() + timeout_s
+        while True:
+            while b"\n" in self.buf:
+                raw, self.buf = self.buf.split(b"\n", 1)
+                if not raw.strip():
+                    continue
+                try:
+                    resp = json.loads(raw.decode())
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if resp.get("event") == "token":
+                    on_event(resp)
+                    continue
+                if resp.get("status") in ("ok", "error"):
+                    self.requests += 1
+                    return resp
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise StageError("decode", f"decode server timeout after {timeout_s:.0f}s")
+            try:
+                ready, _, _ = select.select([self.p.stdout], [], [], left)
+            except (OSError, ValueError) as e:
+                raise StageError("decode", f"decode server wait failed: {e}")
+            if not ready:
+                raise StageError("decode", f"decode server timeout after {timeout_s:.0f}s")
+            chunk = os.read(self.p.stdout.fileno(), 65536)
+            if not chunk:
+                raise StageError("decode",
+                                 f"decode server died mid-request (exit {self.p.poll()})")
+            self.buf += chunk
+
     def stop(self):
         p = self.p
         self.p = None
@@ -777,10 +820,20 @@ def decode_worker():
             if DECODE_MODE == "server":
                 srv = _decode_server()
                 t_srv = time.monotonic()
-                resp = srv.request({"op": "decode", "id": req.rid,
-                                    "state": state_local, "first": int(req.first),
-                                    "n": int(req.n),
-                                    "pos0": int(min(req.pos0, SEQ))}, T_DECODE)
+                if req.stream:
+                    def _on_token(ev):
+                        emit({"id": req.rid, "event": "token",
+                              "index": ev.get("index"), "token": ev.get("token")})
+                    resp = srv.request_stream(
+                        {"op": "decode", "id": req.rid, "state": state_local,
+                         "first": int(req.first), "n": int(req.n),
+                         "pos0": int(min(req.pos0, SEQ)), "stream": True},
+                        T_DECODE, _on_token)
+                else:
+                    resp = srv.request({"op": "decode", "id": req.rid,
+                                        "state": state_local, "first": int(req.first),
+                                        "n": int(req.n),
+                                        "pos0": int(min(req.pos0, SEQ))}, T_DECODE)
                 dt = time.monotonic() - t_srv
                 M.stage("decode", dt)
                 if resp.get("status") != "ok":
@@ -889,8 +942,12 @@ def _submit(msg):
         first_row = int(msg.get("first_row", -1))
         if not -SEQ <= first_row < SEQ:
             raise StageError("submit", "first_row out of range")
+        stream = msg.get("stream", False)
+        if not isinstance(stream, bool):
+            raise StageError("submit", "stream must be a boolean")
         req = Req(rid, n, prompt=prompt, hidden=hidden,
                   first_row=first_row, pos0=pos0)
+        req.stream = stream
         if not REG.add(req):
             M.inc("rejected")
             emit({"id": rid, "status": "error", "stage": "submit",
