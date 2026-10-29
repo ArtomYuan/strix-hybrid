@@ -195,6 +195,19 @@ Done:
   (no systemctl); `contrib/systemd/sx-server.service` is a delivered template
   only. Limits unchanged and documented: greedy, single sequence, 512-token
   context.
+- NPU prefill kernel tile changed to 64×64×64 (2026-10-30, `b5ed7c4`):
+  `wa1536_K512_N512_t64_4r` (4 rows × 8 cols = the full 32 compute cores;
+  `6x8` topology counts 2 non-compute rows, so there is no 48-core variant and
+  the earlier "2/3 array" reading was corrected). 32×64×128 is unusable on the
+  engine's N=512 call shape; 32×64×64 and 64×64×64 were measured, 64×64×64
+  wins (callbench: M=1536 249.5 µs/3.228 TFLOPS vs 360.9/2.231 before; M=512
+  111.9/2.399 vs 143.9/1.865; all element-exact). 28 layers: `npu_ms`
+  1991 → ≈1420 ms (−28.7%), wall 3.16 → 2.49–2.61 s, md5 28/28 identical
+  (layer27 be1edcc7), engine n=3 e2e 3.32 → 2.78 s, n=32 decode ≈0.735 s,
+  selftest 58 items green. Old `_8c` artifacts kept for rollback via
+  SX_XCLBIN/SX_INSTS. Best 3.228 TFLOPS is still only 9.7% of the 33.3 TFLOPS
+  design peak; the ≥4 TFLOPS target was not reached (32 cores + current
+  dataflow; further gains need a different kernel, not another tile flag).
 - NPU ceiling measured (2026-10-30, docs only, no kernel change): the device
   is 6×8 = 48 AIE2P cores but the whole_array design hardcodes 4 rows, so it
   instantiates 32 cores (2/3 of the array); per core 512 int8 MAC/cycle,

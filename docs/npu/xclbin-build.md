@@ -8,13 +8,17 @@
 ## 1. 产物清单（本轮提交）
 
 所有 xclbin 都是 `whole_array.py` 生成的 INT8×INT8→INT32 GEMM：
-`C[M,N] = A[M,K] @ B[K,N]`，tile 参数 `m=k=n=32`，设备 `npu2`（AIE2P，8 列可用）。
+`C[M,N] = A[M,K] @ B[K,N]`，设备 `npu2`（AIE2P；**4 行 × 8 列 = 32 个 compute
+core**；`xrt-smi` 的 `6x8` topology 含 2 行非 compute）。历史件与诊断件用
+tile `m=k=n=32`；当前最终件 `wa1536_K512_N512_t64_4r` 用 **`m=k=n=64`**
+（`build_kernels.sh` 里按 target 的 `TILE` 映射选择，不再固定 32）。
 
 | 名称 | 形状 M×K×N | 列数 | 用途 | xclbin md5 | insts md5 | 大小 |
 |:--|:--|--:|:--|:--|:--|:--|
 | `wa512_4c_i8` | 512×512×512 | 4 | 冻结基线（Step 1 量账、A/B/C 的对照） | `6fd161ea9df95a098c2fc5fda12ac1d5` | `1492e40eba3acadbfe921ce4c5bdbeca` | 58617 / 7632 |
 | `wa512_K512_N512_8c` | 512×512×512 | 8 | B 方向：4c→8c | `92f1996d601363cc34e1eddb465cb31a` | `9adf91ddaa571f1d74bd586416762fa1` | 108143 / 13328 |
-| `wa1536_K512_N512_8c` | 1536×512×512 | 8 | **最终件**：A（3 limb 叠成 M=1536）+ B（8 列） | `7d3f0d41d23843b971d85095cb98fa9f` | `d48f55f93f3b931d3bf318d57e837a68` | 108143 / 38032 |
+| `wa1536_K512_N512_8c` | 1536×512×512 | 8 | 旧最终件（tile 32×32×32），保留作回退 | `7d3f0d41d23843b971d85095cb98fa9f` | `d48f55f93f3b931d3bf318d57e837a68` | 108143 / 38032 |
+| `wa1536_K512_N512_t64_4r` | 1536×512×512 | 8 | **当前最终件**：tile m=k=n=64，4 行 8 列（32 compute core）；npu_ms −29%，md5 28/28 | `8ee4d5e48f5dcf1b76867b885ddda035` | `e80f54b5bdda4d0ae542db74398d007e` | 109167 / 19504 |
 
 产物在 `bench/npu/xclbin/artifacts/`，校验和在其 `SHA256SUMS`。
 生成器输出（`aiecc` 的输入 IR，只读快照）在 `bench/npu/xclbin/design/*.aie.mlir`。
@@ -26,7 +30,8 @@
 | `wa512_K2048_N512_4c` | 512×2048×512 | 4 | K 折叠（4 张 kt 一次投）斜率点 |
 | `wa512_K512_N1024_4c` | 512×512×1024 | 4 | N 合并（2 张 nt 一次投）反例 |
 | `wa1536_K512_N512_4c` | 1536×512×512 | 4 | A 单独（4c） |
-| `wa1536_K512_N512_8c` | 1536×512×512 | 8 | 最终件的 8c 版本 |
+| `wa1536_K512_N512_8c` | 1536×512×512 | 8 | 旧最终件的 8c 版本 |
+| `wa1536_K512_N512_t64_4r` | 1536×512×512 | 8 | 当前最终件（tile 64×64×64） |
 
 ## 2. 工具链
 
@@ -66,18 +71,39 @@ python3 whole_array.py \
   --xclbin-path=<out>.xclbin --insts-path=<out>.bin
 ```
 
-三个提交件的具体参数：
+四个产物的具体参数（tile 参数见 `build_kernels.sh` 的 `TILE` 映射）：
 
-| 产物 | `-M -K -N` | `--n-aie-cols` |
-|:--|:--|--:|
-| `wa512_4c_i8` | `-M 512 -K 512 -N 512` | 4 |
-| `wa512_K512_N512_8c` | `-M 512 -K 512 -N 512` | 8 |
-| `wa1536_K512_N512_8c` | `-M 1536 -K 512 -N 512` | 8 |
+| 产物 | `-M -K -N` | `-m -k -n` | `--n-aie-cols` |
+|:--|:--|:--|--:|
+| `wa512_4c_i8` | `-M 512 -K 512 -N 512` | `32 32 32` | 4 |
+| `wa512_K512_N512_8c` | `-M 512 -K 512 -N 512` | `32 32 32` | 8 |
+| `wa1536_K512_N512_8c` | `-M 1536 -K 512 -N 512` | `32 32 32` | 8 |
+| `wa1536_K512_N512_t64_4r` | `-M 1536 -K 512 -N 512` | `64 64 64` | 8 |
 
 `bench/npu/xclbin/build_kernels.sh` 是上述命令的封装（`--all` 构建全部、`--verify`
 校验 md5 判据、`--clean` 让 `NPU_CACHE_HOME` 指向临时目录强制完整构建）。
 JIT 缓存命中时一次构建 <1 s；`--clean` 完整构建约 1–2 min。缓存位置 `~/.npu/cache/`
 （`objects/` 是 kernel 目标文件缓存，`builds/` 是 per-design 成品缓存）。
+
+tile64 最终件的可重建判据（同一配方重建后 `--verify` 应输出 `VERIFY-OK`）：
+
+```bash
+./bench/npu/xclbin/build_kernels.sh --outdir /tmp/repro --verify \
+    wa1536_K512_N512_t64_4r
+# insts md5  e80f54b5bdda4d0ae542db74398d007e  (19504 B)
+# pdi   md5  3653649064db4ad02d14863a9a4c57b6
+# aie.mlir sha256 0bd54b4bf71f1b1a782c4ee653c3cf7a955c65e3c170aff567ba932c7f285b3d
+# CDO（per-target 覆盖）：elfs 07743bd19648702fa12f120c2687c1f2,
+#   enable 0c7d9af064fe93aff22885d033a10711, init 44af2d907c098f3aa2087dfb87d44c7c
+```
+
+旧最终件 `wa1536_K512_N512_8c` 仍保留在 artifacts 中，回退方式：
+
+```bash
+SX_XCLBIN=bench/npu/xclbin/artifacts/wa1536_K512_N512_8c.xclbin \
+SX_INSTS=bench/npu/xclbin/artifacts/wa1536_K512_N512_8c.bin \
+  python3 tools/sx-engine.py     # 或 sx-npu-all 的两个位置参数
+```
 
 ## 5. 可重建性判据
 
