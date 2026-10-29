@@ -173,6 +173,15 @@ Done:
   n=1/3/32 (fresh engine) **0.061 / 0.116 / 0.733 s**, fit
   `0.0453 + 0.02151 n` (was `0.636 + 0.0224 n`); short-prompt n=3 e2e **3.361 s**
   mean, 512-token prompt e2e 3.470 s (proc 4.073), selftest 52/52 in both modes.
+- selftest HF reference is now a pinned golden snapshot (`0280547`):
+  `bench/golden/first-token.json` stores the layer27 hidden sha256 (89eef936…,
+  only the hash), the HF first/top5 values from the one-time torch-XPU run and
+  the current `sx-first-token` values. Default `tools/sx-engine-selftest.py` is
+  offline: hidden sha mismatch fails ("golden 不适用（hidden 已变）"), top5/top3
+  set + argmax vs golden HF, sx logits vs golden sx <=1e-3. `SX_LIVE_REF=1`
+  keeps the live host-as checks (live 58/58, offline 54/54 + 4 explicit
+  skips, unreachable host-as 53/53 + 5 explicit skips — item count is
+  never reduced).
 - HIP attention was measured, then made exact-tiled (2026-10-30, `02e14b6`):
   the old 459 ms was K/V re-read traffic, not launch or compute (1 launch/layer
   already, causal already implemented; kernel 10.70 ms/layer at 201 GB/s =
