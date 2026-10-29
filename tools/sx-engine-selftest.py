@@ -32,8 +32,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 ENGINE = os.path.join(HERE, "sx-engine.py")
 MODEL = os.environ.get("SX_MODEL", "/home/user/models/Qwen3-1.7B-gptq-xpu.sx")
-XCLBIN = os.environ.get("SX_XCLBIN", "/tmp/wa512_4c_i8.xclbin")
-INSTS = os.environ.get("SX_INSTS", "/tmp/wa512_4c_i8.bin")
+XCLBIN = os.environ.get("SX_XCLBIN", os.path.join(
+    REPO, "bench/npu/xclbin/artifacts/wa1536_K512_N512_8c.xclbin"))
+INSTS = os.environ.get("SX_INSTS", os.path.join(
+    REPO, "bench/npu/xclbin/artifacts/wa1536_K512_N512_8c.bin"))
 CACHE = os.environ.get("SX_PACK_CACHE", "/tmp/sx_pack_old")
 A_HOST = os.environ.get("SX_A_HOST", "user@10.0.0.40")
 A_HF_DIR = os.environ.get("SX_A_HF_DIR", "/home/user/models/Qwen3-1.7B")

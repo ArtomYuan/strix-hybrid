@@ -52,6 +52,19 @@ sx-npu-all: tools/sx-npu-all.cpp tools/sx-vec.h src/backends/npu_xrt.cpp $(SX_SR
 	$(CXX) -std=c++17 -O3 -march=native -Wall -Wextra -Iinclude -isystem /opt/xilinx/xrt/include \
 		-o $@ tools/sx-npu-all.cpp src/backends/npu_xrt.cpp $(SX_SRC) tools/attention_hip.o \
 		-L/opt/xilinx/xrt/lib -lxrt_coreutil -luuid -L/opt/rocm/lib -lamdhip64
+# Measurement tools (host-b only: they link XRT).
+callbench: bench/npu/callbench.cpp src/backends/npu_xrt.cpp include/sx/npu_backend.h
+	$(CXX) -std=c++17 -O3 -march=native -Wall -Wextra -Iinclude \
+		-isystem /opt/xilinx/xrt/include \
+		-o $@ bench/npu/callbench.cpp src/backends/npu_xrt.cpp \
+		-L/opt/xilinx/xrt/lib -lxrt_coreutil -luuid
+
+call-overhead: bench/npu/call_overhead.cpp src/backends/npu_xrt.cpp include/sx/npu_backend.h
+	$(CXX) -std=c++17 -O3 -march=native -Wall -Wextra -Iinclude \
+		-isystem /opt/xilinx/xrt/include \
+		-o $@ bench/npu/call_overhead.cpp src/backends/npu_xrt.cpp \
+		-L/opt/xilinx/xrt/lib -lxrt_coreutil -luuid
+
 sx-npu-layer-runner: tools/sx-npu-layer-runner.cpp src/backends/npu_xrt.cpp $(SX_SRC) include/sx/npu_backend.h include/sx/format.h
 	$(CXX) -std=c++17 -O3 -march=native -Wall -Wextra -Iinclude \
 		-isystem /opt/xilinx/xrt/include \
@@ -97,6 +110,6 @@ test: sx-info
 	./sx-info /tmp/test.sx
 
 clean:
-	rm -f sx-info sx-views sx-first-token sx-embed sx-npu-smoke sx-npu-layer0 sx-npu-layer1 sx-npu-layer2 sx-npu-layer3 sx-npu-layer4 sx-npu-layer-runner sx-anchor-cpu sx-npu-prefill sx-npu-mlp sx-npu-all
+	rm -f sx-info sx-views sx-first-token sx-embed sx-npu-smoke sx-npu-layer0 sx-npu-layer1 sx-npu-layer2 sx-npu-layer3 sx-npu-layer4 sx-npu-layer-runner sx-anchor-cpu sx-npu-prefill sx-npu-mlp sx-npu-all callbench call-overhead
 
 .PHONY: all test clean

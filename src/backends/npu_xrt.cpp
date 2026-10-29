@@ -107,7 +107,10 @@ bool NpuXrtBackend::start(int slot, int M, int N, int K,
     if (a_size != sl.a_size || b_size != sl.b_size) { if (error) *error = "BO size mismatch"; return false; }
     std::memcpy(sl.a->map(), a, a_size);
     std::memcpy(sl.b->map(), b, b_size);
-    std::memset(sl.c->map(), 0, c_size);
+    // C is device-written: the whole-array design zeroes every output tile with
+    // its on-device zero kernel before accumulating, so the host-side memset is
+    // redundant (12.5 us per 1 MiB on host-b) and is not needed. The C->device
+    // sync below must stay: it is what pins/faults the host pages for the DMA.
     sl.a->sync(XCL_BO_SYNC_BO_TO_DEVICE);
     sl.b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
     sl.c->sync(XCL_BO_SYNC_BO_TO_DEVICE);

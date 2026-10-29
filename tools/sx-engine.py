@@ -51,8 +51,13 @@ from collections import deque
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.environ.get("SX_REPO") or os.path.dirname(HERE)
 MODEL = os.environ.get("SX_MODEL", "/home/user/models/Qwen3-1.7B-gptq-xpu.sx")
-XCLBIN = os.environ.get("SX_XCLBIN", "/tmp/wa512_4c_i8.xclbin")
-INSTS = os.environ.get("SX_INSTS", "/tmp/wa512_4c_i8.bin")
+# The shipped NPU prefill kernel: limb-stacked M=1536, 8 columns (A+B). The
+# binaries live next to the recipe in bench/npu/xclbin/ so a fresh checkout runs
+# without /tmp state; SX_XCLBIN/SX_INSTS still override them.
+XCLBIN = os.environ.get("SX_XCLBIN", os.path.join(
+    REPO, "bench/npu/xclbin/artifacts/wa1536_K512_N512_8c.xclbin"))
+INSTS = os.environ.get("SX_INSTS", os.path.join(
+    REPO, "bench/npu/xclbin/artifacts/wa1536_K512_N512_8c.bin"))
 CACHE = os.environ.get("SX_PACK_CACHE", "/tmp/sx_pack_old")
 GGUF = os.environ.get("SX_GGUF", "/home/user/models/Qwen3-1.7B-f16.gguf")
 DECODE_BIN = os.environ.get("SX_DECODE_BIN", "/tmp/state-decode")

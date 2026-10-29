@@ -1,9 +1,12 @@
 #!/bin/bash
+# NPU prefill pipeline. Defaults to the shipped M=1536/8c kernel; pass
+# SX_XCLBIN/SX_INSTS for the frozen 4c baseline
+# (bench/npu/xclbin/artifacts/wa512_4c_i8.*) or any other kernel.
 set -e
 cd "$HOME/source/strix-hybrid"
 M="$HOME/models/Qwen3-1.7B-gptq-xpu.sx"
-X=/tmp/wa512_4c_i8.xclbin
-I=/tmp/wa512_4c_i8.bin
+X=${SX_XCLBIN:-$HOME/source/strix-hybrid/bench/npu/xclbin/artifacts/wa1536_K512_N512_8c.xclbin}
+I=${SX_INSTS:-$HOME/source/strix-hybrid/bench/npu/xclbin/artifacts/wa1536_K512_N512_8c.bin}
 IN=/tmp/hf_golden/layer0_in.bin
 KV=/tmp/kv_pipeline_4c
 export LD_LIBRARY_PATH=/opt/xilinx/xrt/lib:/opt/rocm/lib
