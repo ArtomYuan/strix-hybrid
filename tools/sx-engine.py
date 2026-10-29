@@ -21,7 +21,8 @@ Everything runs on `host-b` (the Strix Halo host) from the same .sx file:
   npu          ./sx-npu-all                         (28-layer NPU prefill)
   state_build  tools/skv-to-state.py                (SKV1 -> llama state blob)
   first_token  ./sx-first-token                     (RMSNorm + int8 lm_head GEMV)
-  decode       ./state-decode                       (GPU greedy decode)
+  decode       ./state-decode (or the resident ./state-decode-server)
+                                                     GPU greedy decode
 
 There is no ssh, no scp and no second machine in the request path; the
 per-request scratch is local to `host-b`.
@@ -38,6 +39,7 @@ import math
 import os
 import queue
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -61,6 +63,11 @@ INSTS = os.environ.get("SX_INSTS", os.path.join(
 CACHE = os.environ.get("SX_PACK_CACHE", "/tmp/sx_pack_old")
 GGUF = os.environ.get("SX_GGUF", "/home/user/models/Qwen3-1.7B-f16.gguf")
 DECODE_BIN = os.environ.get("SX_DECODE_BIN", "/tmp/state-decode")
+# decode execution: "server" = one resident state-decode-server per engine
+# (model mmapped once, context created once); "proc" = legacy one process per
+# request (`/tmp/state-decode`). Both paths must emit identical tokens.
+DECODE_MODE = os.environ.get("SX_DECODE_MODE", "server")
+DECODE_SERVER_BIN = os.environ.get("SX_DECODE_SERVER_BIN", "/tmp/state-decode-server")
 MAX_QUEUE = int(os.environ.get("SX_MAX_QUEUE", "8"))
 LOCK_PATH = os.environ.get("SX_LOCK", "/tmp/sx-engine.lock")
 
@@ -94,6 +101,7 @@ T_NPU = _t("NPU", 900)
 T_STATE = _t("STATE", 300)
 T_FIRST = _t("FIRST", 120)
 T_DECODE = _t("DECODE", 1800)
+T_DECODE_START = _t("DECODE_START", 180)
 TMP_TTL = float(os.environ.get("SX_TMP_TTL") or 1800)
 WINDOW_S = float(os.environ.get("SX_WINDOW_S") or 60)
 PROGRESS = os.environ.get("SX_PROGRESS", "0") == "1"
@@ -288,6 +296,14 @@ class Metrics:
                 "cleanup": dict(self.clean,
                                 tmp_left_local=len(glob.glob("/tmp/engine_*")),
                                 tmp_left_layer=len(glob.glob(LAYER_GLOB))),
+                "decode_path": {
+                    "mode": DECODE_MODE,
+                    "server_pid": (_DECODE_SERVER.p.pid
+                                   if (_DECODE_SERVER is not None and _DECODE_SERVER.alive())
+                                   else None),
+                    "server_requests": (_DECODE_SERVER.requests
+                                        if _DECODE_SERVER is not None else 0),
+                },
             }
 
 
@@ -316,6 +332,7 @@ class Req:
         self.stages = {}
         self.paths = set()          # local files/dirs this engine created
         self.first_top = None
+        self.npu_ran = False
 
     def check(self, stage):
         if self.cancel:
@@ -407,11 +424,13 @@ def _rm_layer_outputs():
 
 
 def cleanup_req(req):
+    # Per-request files only. /tmp/layer*_out.bin are fixed names shared by the
+    # single prefill worker, so they are removed by that worker (prefill end or
+    # error), never by a queued request that never ran the NPU.
     if req.paths:
         for p in sorted(req.paths):
             _rm_local(p)
         req.paths.clear()
-    _rm_layer_outputs()
 
 
 def sweep(ttl_s=None, why="startup"):
@@ -504,6 +523,129 @@ def _progress(req, stage):
               "t_s": round(time.monotonic() - req.t_submit, 3)})
 
 
+# ---------------------------------------------------------- decode server
+class DecodeServer:
+    """Resident state-decode process (model loaded once, context built once).
+
+    Protocol: JSON lines on stdin/stdout; see strix.cpp
+    tools/state-decode-server.cpp. The engine spawns exactly one of these and
+    supervises it: if it dies, the in-flight request gets a terminal error and
+    the next request starts a fresh server.
+    """
+    def __init__(self, bin_path, gguf):
+        self.bin = bin_path
+        self.gguf = gguf
+        self.p = None
+        self.buf = b""
+        self.requests = 0
+
+    def alive(self):
+        return self.p is not None and self.p.poll() is None
+
+    def start(self):
+        env = _env_with(libs=ROCM_LIB)
+        self.p = subprocess.Popen([self.bin, self.gguf],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  bufsize=0, env=env)
+        self.buf = b""
+        self.requests = 0
+        resp = self.request({"op": "ping"}, T_DECODE_START)
+        if resp.get("status") != "ok":
+            raise StageError("decode", f"decode server ping failed: {resp}")
+        note(f"[decode] server up pid={self.p.pid}")
+
+    def request(self, obj, timeout_s):
+        if not self.alive():
+            raise StageError("decode", "decode server is not running")
+        try:
+            self.p.stdin.write((json.dumps(obj, separators=(",", ":")) + "\n").encode())
+            self.p.stdin.flush()
+        except (BrokenPipeError, OSError) as e:
+            raise StageError("decode", f"decode server write failed: {e}")
+        deadline = time.monotonic() + timeout_s
+        while b"\n" not in self.buf:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise StageError("decode", f"decode server timeout after {timeout_s:.0f}s")
+            try:
+                ready, _, _ = select.select([self.p.stdout], [], [], left)
+            except (OSError, ValueError) as e:
+                raise StageError("decode", f"decode server wait failed: {e}")
+            if not ready:
+                raise StageError("decode", f"decode server timeout after {timeout_s:.0f}s")
+            chunk = os.read(self.p.stdout.fileno(), 65536)
+            if not chunk:
+                raise StageError("decode",
+                                 f"decode server died mid-request (exit {self.p.poll()})")
+            self.buf += chunk
+        raw, self.buf = self.buf.split(b"\n", 1)
+        try:
+            resp = json.loads(raw.decode())
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise StageError("decode", f"decode server bad response: {e}")
+        self.requests += 1
+        return resp
+
+    def stop(self):
+        p = self.p
+        self.p = None
+        self.buf = b""
+        if p is None:
+            return
+        try:
+            if p.poll() is None:
+                p.stdin.write(b'{"op":"shutdown"}\n')
+                p.stdin.flush()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=5)
+        except (BrokenPipeError, OSError, subprocess.TimeoutExpired):
+            try:
+                p.kill()
+            except OSError:
+                pass
+        finally:
+            for f in (p.stdin, p.stdout):
+                try:
+                    f.close()
+                except (OSError, ValueError):
+                    pass
+        note(f"[decode] server stopped (requests={self.requests})")
+
+
+_DECODE_SERVER = None
+
+
+def _reap_decode_server():
+    global _DECODE_SERVER
+    srv = _DECODE_SERVER
+    if srv is not None and not srv.alive():
+        rc = srv.p.poll() if srv.p is not None else None
+        srv.stop()
+        _DECODE_SERVER = None
+        note(f"[decode] server dead (exit {rc}); will restart on next request")
+
+
+def _decode_server():
+    global _DECODE_SERVER
+    _reap_decode_server()
+    if _DECODE_SERVER is not None:
+        return _DECODE_SERVER
+    srv = DecodeServer(DECODE_SERVER_BIN, GGUF)
+    srv.start()
+    _DECODE_SERVER = srv
+    return srv
+
+
+def _stop_decode_server():
+    global _DECODE_SERVER
+    if _DECODE_SERVER is not None:
+        _DECODE_SERVER.stop()
+        _DECODE_SERVER = None
+
+
 # --------------------------------------------------------------- workers
 def prefill_worker():
     while True:
@@ -560,6 +702,7 @@ def prefill_worker():
             _progress(req, "npu_start")
             _, dt = run([NPU_BIN, MODEL, XCLBIN, INSTS, "0", hidden_local],
                         "npu", T_NPU, env=npu_env)
+            req.npu_ran = True
             M.stage("npu", dt)
             req.stages["npu_s"] = round(dt, 3)
             _progress(req, "npu_done")
@@ -610,6 +753,8 @@ def prefill_worker():
             note(f"[prefill] unexpected {req.rid}: {e!r}")
             fail(req, "prefill", e)
         finally:
+            if req.npu_ran:
+                _rm_layer_outputs()
             M.busy_add("prefill", time.monotonic() - t_busy)
             prefill_q.task_done()
 
@@ -629,14 +774,27 @@ def decode_worker():
             req.take("decode")
             state_local = f"/tmp/engine_{req.tag}_state.bin"
             req.check("decode")
-            dec_env = _env_with(libs=ROCM_LIB)
-            out, dt = run([DECODE_BIN, GGUF, state_local, str(req.first),
-                           str(req.n), str(int(min(req.pos0, SEQ)))],
-                          "decode", T_DECODE, env=dec_env)
-            M.stage("decode", dt)
-            toks = [int(x.split()[1]) for x in out.strip().splitlines()
-                    if x.strip() and x.split()[0].isdigit()
-                    and len(x.split()) == 2]
+            if DECODE_MODE == "server":
+                srv = _decode_server()
+                t_srv = time.monotonic()
+                resp = srv.request({"op": "decode", "id": req.rid,
+                                    "state": state_local, "first": int(req.first),
+                                    "n": int(req.n),
+                                    "pos0": int(min(req.pos0, SEQ))}, T_DECODE)
+                dt = time.monotonic() - t_srv
+                M.stage("decode", dt)
+                if resp.get("status") != "ok":
+                    raise StageError("decode", resp.get("error") or "decode server error")
+                toks = [int(x) for x in resp.get("tokens", [])]
+            else:
+                dec_env = _env_with(libs=ROCM_LIB)
+                out, dt = run([DECODE_BIN, GGUF, state_local, str(req.first),
+                               str(req.n), str(int(min(req.pos0, SEQ)))],
+                              "decode", T_DECODE, env=dec_env)
+                M.stage("decode", dt)
+                toks = [int(x.split()[1]) for x in out.strip().splitlines()
+                        if x.strip() and x.split()[0].isdigit()
+                        and len(x.split()) == 2]
             decode_s = time.monotonic() - req.t_decode_start
             now_mono = time.monotonic()
             e2e = now_mono - req.t_submit
@@ -678,10 +836,14 @@ def decode_worker():
             done = True
         except StageError as e:
             note(f"[decode] error {req.rid} {e.stage}: {e.detail}")
+            if DECODE_MODE == "server":
+                _reap_decode_server()
             fail(req, e.stage, e)
             done = True
         except Exception as e:                                   # noqa: BLE001
             note(f"[decode] unexpected {req.rid}: {e!r}")
+            if DECODE_MODE == "server":
+                _reap_decode_server()
             fail(req, "decode", e)
             done = True
         finally:
@@ -818,6 +980,15 @@ def main():
         return 2
 
     sweep(TMP_TTL, "startup")
+    # Resident decode server: started once, before the request loop, so the
+    # model load is not charged to the first request's decode stage.
+    if DECODE_MODE == "server":
+        try:
+            _decode_server()
+        except Exception as e:                                       # noqa: BLE001
+            emit({"id": None, "status": "error", "stage": "startup",
+                  "error": f"decode server start failed: {getattr(e, 'detail', e)}"})
+            return 2
     tp = threading.Thread(target=prefill_worker, name="prefill", daemon=True)
     td = threading.Thread(target=decode_worker, name="decode", daemon=True)
     tp.start()
@@ -890,6 +1061,7 @@ def main():
         note("[engine] exit with workers still busy; startup sweep will collect")
     else:
         sweep(None, "shutdown")
+    _stop_decode_server()
     emit({"op": "shutdown", "status": "ok", "uptime_s": round(time.monotonic() - M.t0, 2),
           "requests": dict(M.counts)})
     return 0

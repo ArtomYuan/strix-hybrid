@@ -316,8 +316,14 @@ def phase_one(args):
     eng = Engine()
 
     eng.send({"op": "ping"})
-    time.sleep(0.4)
-    ping = [e for e in eng.events if e.get("op") == "ping"]
+    ping = []
+    with eng.cv:
+        end = time.time() + 60
+        while time.time() < end:
+            ping = [e for e in eng.events if e.get("op") == "ping"]
+            if ping:
+                break
+            eng.cv.wait(0.2)
     check("ping", bool(ping) and ping[-1].get("status") == "ok",
           ping[-1] if ping else None)
 
