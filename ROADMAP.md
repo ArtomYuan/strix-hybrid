@@ -182,6 +182,19 @@ Done:
   keeps the live host-as checks (live 58/58, offline 54/54 + 4 explicit
   skips, unreachable host-as 53/53 + 5 explicit skips — item count is
   never reduced).
+- The engine is wrapped as a long-running HTTP service (`928247c`):
+  `tools/sx-server.py` (stdlib) drives one `sx-engine.py` subprocess over JSON
+  lines and exposes `POST /v1/completions`, `POST /v1/chat/completions`,
+  `GET /healthz`, `GET /metrics`. Responses are OpenAI-shaped plus the
+  non-standard `sx{tokens,first_token,prefill_s,decode_s}` field; temperature is
+  greedy-only (400 "greedy only"); `max_tokens` is the engine's post-first `n`.
+  Admission is capped by `SX_MAX_QUEUE` (503 "queue full"), client disconnect
+  cancels the engine request, `--timeout` returns 504. Default
+  `127.0.0.1:8088`; server + engine flocks reject a second instance;
+  `tools/sx-serverctl.sh start|stop|status|logs` manages it with nohup/pid file
+  (no systemctl); `contrib/systemd/sx-server.service` is a delivered template
+  only. Limits unchanged and documented: greedy, single sequence, 512-token
+  context.
 - HIP attention was measured, then made exact-tiled (2026-10-30, `02e14b6`):
   the old 459 ms was K/V re-read traffic, not launch or compute (1 launch/layer
   already, causal already implemented; kernel 10.70 ms/layer at 201 GB/s =
