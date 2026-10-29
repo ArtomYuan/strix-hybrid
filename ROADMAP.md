@@ -119,11 +119,19 @@ Done:
   15.9 s serial, overlap saves ~0.6 s/req (bounded by one 0.9 s decode);
 - scheduler telemetry, cooperative cancel, per-request cleanup, flock, SIGTERM
   drain;
-- short prompt: first=444, tokens `64721 11 323`, e2e **6.29–6.86 s** (median
-  6.59; was 7.04–7.24 s before the host-loop vectorisation, 7.07–7.49 s before
-  the pack fix, 7.96 s before the scratch fix, 21.40 s before the CRC fix, and
-  33.7 s before the Arc scaffold removal); 16/16 greedy tokens match the GPU
-  prefill reference;
+- short prompt: first=444, tokens `64721 11 323`, e2e **4.20–4.24 s** (medians;
+  was 6.29–6.86 s before the decode load-path fix, 7.04–7.24 s before the
+  host-loop vectorisation, 7.07–7.49 s before the pack fix, 7.96 s before the
+  scratch fix, 21.40 s before the CRC fix, and 33.7 s before the Arc scaffold
+  removal); 16/16 greedy tokens match the GPU prefill reference;
+- the decode fixed segment is measured and reduced: 0.79 s fan-out was
+  exec+dynamic link 90 ms + backend init 29–35 ms + GGUF load 513–520 ms +
+  ctx/KV 42 ms + state 2.4 ms + first decode 48 ms + teardown 53 ms +
+  exit/spawn 45–51 ms. Load-path fix (strix.cpp `040b9d2`: `load_mode=MMAP` +
+  state zero-copy mmap, logits bit-identical) gives n=1/3/32 decode means
+  0.6517 / 0.7113 / 1.3543 s, e2e 4.244 / 4.205 / 4.886 s, fit
+  `0.6363 + 0.02245 n` (was `0.7669 + 0.02272 n`); the GGUF load remains the
+  largest item and is per-request mandatory;
 - `.sx` CRC is table-driven (slice-by-8, same zlib polynomial) with a
   verification stamp keyed on path+size+mtime+inode+head-256 B: a full 2.045 GB
   pass is 0.58-0.75 s (was 13.1-13.4 s) and a repeat validation is 0.02 ms;
@@ -161,8 +169,10 @@ Blocked:
 
 - multi-sequence decode: `llama_state_seq_set_data` requires `n_stream` to match `n_seq_max`; SKV1 is single-stream. A two-stream state would duplicate cells and K/V.
 
-Next: engine measurements for a full 512-token prompt (the stage accounting is
-now closed: npu = layers + startup); then revisit multi-sequence decode.
+Next: a decision on the proposed resident decode worker (the only way to remove
+the remaining ~0.6 s/request fixed tax: exec+link + GGUF load + teardown);
+engine measurements for a full 512-token prompt (the stage accounting is now
+closed: npu = layers + startup); then revisit multi-sequence decode.
 
 ## P3 — full Qwen3-1.7B prefill/decode split
 
