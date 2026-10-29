@@ -195,6 +195,18 @@ Done:
   (no systemctl); `contrib/systemd/sx-server.service` is a delivered template
   only. Limits unchanged and documented: greedy, single sequence, 512-token
   context.
+- NPU ceiling measured (2026-10-30, docs only, no kernel change): the device
+  is 6×8 = 48 AIE2P cores but the whole_array design hardcodes 4 rows, so it
+  instantiates 32 cores (2/3 of the array); per core 512 int8 MAC/cycle,
+  implied clock ≈1.0 GHz, design peak ≈33.3 TFLOPS (full chip 50). Measured
+  1.85–2.29 TFLOPS = 6.2–6.9% of the design peak; shape scan (M/K/N) is
+  linear-in-work plus ~37–42 µs fixed and saturates near 2.3–2.4 TFLOPS; 4c→8c
+  only 1.37× for 2× cores (data-movement bound). The same mlir-aie generator
+  with tile 32×64×128 on 2048×2048×6144 reaches 6.95 TFLOPS (3.04× our best),
+  so 2.06 is a shape/implementation ceiling, not architecture; closing the
+  remaining gap needs a new GEMM kernel (6 rows, larger tiles, deeper
+  pipeline), expected landing 14–25 TFLOPS per P0c — a separate authorized
+  effort, not a flag change.
 - Service hardening (2026-10-30, strix.cpp `ac09236` + strix-hybrid
   `8212d3d`): one token-accounting convention (completion == engine post-first
   tokens; `text == decode(sx.tokens)`, `usage.completion_tokens ==
