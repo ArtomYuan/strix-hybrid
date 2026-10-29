@@ -164,15 +164,24 @@ Done:
   1984–2001 ms `npu_ms`** with 28/28 md5, e2e n=3 **4.62 s**, n=32 decode
   **1.52 s**, selftest 52/52. The engine/selftest default to the committed
   artifacts under `bench/npu/xclbin/`.
+- HIP attention was measured, then made exact-tiled (2026-10-30, `02e14b6`):
+  the old 459 ms was K/V re-read traffic, not launch or compute (1 launch/layer
+  already, causal already implemented; kernel 10.70 ms/layer at 201 GB/s =
+  94.7% of the measured 212.8 GB/s D2D ceiling, 100.5 GFLOPS). The tiled kernel
+  (kv head x 4 tokens x 2 q heads per 1024-thread block, identical per-unit
+  arithmetic) is bit-exact (28/28 layer md5), `attn_ms` 444.5 -> 186.9 ms,
+  28-layer wall **3.09 s**, engine n=3 e2e mean **4.04 s**, n=32 4.63 s,
+  decode unchanged; selftest 52/52.
 
 Blocked:
 
 - multi-sequence decode: `llama_state_seq_set_data` requires `n_stream` to match `n_seq_max`; SKV1 is single-stream. A two-stream state would duplicate cells and K/V.
 
-Next: a decision on the proposed resident decode worker (the only way to remove
-the remaining ~0.6 s/request fixed tax: exec+link + GGUF load + teardown);
-engine measurements for a full 512-token prompt (the stage accounting is now
-closed: npu = layers + startup); then revisit multi-sequence decode.
+Next: attention's remaining exact item -- the 1.79 ms/layer pageable H2D
+(pinned/mapped staging, measured but not changed yet); a decision on the
+proposed resident decode worker (the only way to remove the remaining ~0.6
+s/request fixed tax); engine measurements for a full 512-token prompt; then
+revisit multi-sequence decode.
 
 ## P3 — full Qwen3-1.7B prefill/decode split
 
