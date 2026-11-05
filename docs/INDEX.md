@@ -64,6 +64,11 @@
 | [`devlog/2026-10-30-selftest-golden.md`](devlog/2026-10-30-selftest-golden.md) | 离线 golden 参考：测试链不再依赖第二台机器 |
 | [`devlog/2026-10-30-delivery-chain.md`](devlog/2026-10-30-delivery-chain.md) | 交付链四步 + 读数三要素（防"看起来对"的错读数） |
 
+## 原始证据（数字从哪来）
+
+- [`bench/evidence/`](../bench/evidence/README.md) — 六轮的原始日志、md5 基线、A/B 输出、测量脚本。
+  文档里的每个数字都能在那里找到对应的原始产物；索引见该目录的 README。
+
 ## 逐轮过程（按时间，未修改）
 
 - [`devlog/README.md`](devlog/README.md) — 全部 devlog 的日期索引

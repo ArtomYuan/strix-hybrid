@@ -44,6 +44,7 @@ llama.cpp ROCm（F16, GPU）   prefill 3646 tok/s（140 ms）   decode 49.2 tok/
 | 硬件与环境的原始测量 | [`docs/bench/`](docs/bench/) |
 | NPU 工具链怎么搭 | [`docs/setup/`](docs/setup/) |
 | xclbin 怎么重建 | [`docs/npu/xclbin-build.md`](docs/npu/xclbin-build.md) |
+| 数字的原始产出 | [`bench/evidence/`](bench/evidence/README.md) |
 
 ## 如果要把它跑起来
 
