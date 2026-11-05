@@ -1,0 +1,83 @@
+# 索引 — 按主题找东西
+
+本仓库原先按时间（`docs/devlog/`）组织，那是过程记录的自然形态，但不适合查阅。
+这份索引按**问题**组织：想知道什么，去哪一篇。
+
+---
+
+## 我想知道"最后结论是什么"
+
+- [`LESSONS.md`](LESSONS.md) — 结论、口径、被证伪的假设、踩坑清单、方法论
+
+## 我想知道这台机器的硬件到底什么样
+
+| 文档 | 内容 |
+|:--|:--|
+| [`bench/p0-npu-gemm.md`](bench/p0-npu-gemm.md) | NPU INT8 GEMM 首次微基准、XRT/IRON 可用性 |
+| [`bench/p0c-single-core.md`](bench/p0c-single-core.md) | 单 core 口径下的上限 |
+| [`setup/395-b-npu.md`](setup/395-b-npu.md) | 395 上把 NPU 工具链搭起来的完整步骤 |
+| [`npu/xclbin-build.md`](npu/xclbin-build.md) | xclbin 的重建配方与"什么算重建成功"的判据 |
+| [`npu/xrt-free-runtime.md`](npu/xrt-free-runtime.md) | 不走 XRT 的直连 DRM 路线（研究分支，未落地） |
+
+## NPU 的性能到底能到多少
+
+| 文档 | 内容 |
+|:--|:--|
+| [`devlog/2026-10-29-npu-unfreeze.md`](devlog/2026-10-29-npu-unfreeze.md) | 解冻 kernel 线：固定开销占比、8 列、M 叠 limb、down 流水 |
+| [`devlog/2026-10-30-npu-ceiling.md`](devlog/2026-10-30-npu-ceiling.md) | 形状扫描 + 设计阅读：2.06 TFLOPS 是形状上限还是架构上限 |
+| [`devlog/2026-10-30-tile64-4rows.md`](devlog/2026-10-30-tile64-4rows.md) | 微 tile 换到 64³；同时更正"48 core"的误读 |
+
+## 时间都花在哪了（宿主侧）
+
+| 文档 | 内容 |
+|:--|:--|
+| [`devlog/2026-10-28-host-split-decode.md`](devlog/2026-10-28-host-split-decode.md) | `host_other` 拆成 io / residual / alloc / misc；decode 曲线 |
+| [`devlog/2026-10-28-scratch-alloc.md`](devlog/2026-10-28-scratch-alloc.md) | 每 call 分配 1–2 MiB scratch：672 ms → 0.09 ms |
+| [`devlog/2026-10-29-vector-acc-quant.md`](devlog/2026-10-29-vector-acc-quant.md) | acc/quant 向量化：如何保持位等价（`lround` 语义陷阱） |
+| [`devlog/2026-10-29-pack-mmap.md`](devlog/2026-10-29-pack-mmap.md) | 每请求重读 1.35 GiB 打包权重 → mmap |
+
+## decode 这条路
+
+| 文档 | 内容 |
+|:--|:--|
+| [`devlog/2026-10-30-decode-fixed-cost.md`](devlog/2026-10-30-decode-fixed-cost.md) | 0.79 s 固定段的六项拆分（GGUF 载入占 63%） |
+| [`devlog/2026-10-30-resident-decode.md`](devlog/2026-10-30-resident-decode.md) | 常驻 decode server：0.705 → 0.077 s（n=3） |
+| [`devlog/2026-10-30-attention-tiling.md`](devlog/2026-10-30-attention-tiling.md) | HIP attention 查询分块：459 → 185 ms |
+
+## 和现成引擎比，差距多少
+
+- [`devlog/2026-10-30-gpu-baseline.md`](devlog/2026-10-30-gpu-baseline.md) — 同机 llama.cpp：pp512 3646 tok/s、tg32 49.25 tok/s
+
+## 调度、服务、并发
+
+| 文档 | 内容 |
+|:--|:--|
+| [`devlog/2026-10-26-scheduler.md`](devlog/2026-10-26-scheduler.md) | PD 分离 worker、队列、取消、metrics 的第一版设计 |
+| [`devlog/2026-10-30-sx-server.md`](devlog/2026-10-30-sx-server.md) | HTTP 服务封装（OpenAI 兼容子集 + 生命周期） |
+| [`devlog/2026-10-30-concurrency-streaming.md`](devlog/2026-10-30-concurrency-streaming.md) | 并发可行性实测（结论：负收益）、口径统一、SSE 流式 |
+
+## 正确性：我们怎么知道结果是对的
+
+| 文档 | 内容 |
+|:--|:--|
+| [`devlog/2026-10-28-crc32-verify.md`](devlog/2026-10-28-crc32-verify.md) | 逐位 CRC32 的代价与校验戳的盲区 |
+| [`devlog/2026-10-30-selftest-golden.md`](devlog/2026-10-30-selftest-golden.md) | 离线 golden 参考：测试链不再依赖第二台机器 |
+| [`devlog/2026-10-30-delivery-chain.md`](devlog/2026-10-30-delivery-chain.md) | 交付链四步 + 读数三要素（防"看起来对"的错读数） |
+
+## 逐轮过程（按时间，未修改）
+
+- [`devlog/README.md`](devlog/README.md) — 全部 devlog 的日期索引
+- [`devlog/handoff-20261026.md`](devlog/handoff-20261026.md) — 中途交接文档（含当时的 Next 列表，保留原样）
+
+## 架构决策（ADR）
+
+[`decisions/`](decisions/README.md) — 0001 运行时路径、0002 范围与 P0 闸门、0005 `.sx` 格式、
+0006 pinned shared arena、0007 NPU 预填池、0008 XRT 版本否决记录。
+
+---
+
+## 读法建议
+
+1. 先读 `LESSONS.md` §1 与 §5，知道结论和"哪些路已经走死了"。
+2. 要动手改造这个引擎 → §6 踩坑清单 + `delivery-chain.md`，能省掉最贵的几次白跑。
+3. 要做 395 上的新决定（换引擎、加机器、上大模型）→ `gpu-baseline.md` + `npu-ceiling.md`，避免重复推演。

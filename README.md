@@ -1,99 +1,56 @@
-# strix-hybrid
+# strix-hybrid — 自写引擎记录库
 
-**A Strix Halo-native inference engine: NPU + GPU, one model format, one load.**
+**这不是一个还在开发的产品引擎。** 这里保存的是 2026-10 期间在 AMD Strix Halo（Ryzen AI MAX+ 395）
+上自写一个 NPU + GPU 异构推理引擎的全过程记录：每一轮改了什么、量到了什么、哪些路走通了、
+哪些路被数据否决了。
 
-This is not a fork of `strix.cpp`. It is a separate engine designed around the Strix Halo SoC:
+产品线的推理引擎已经交给成熟实现（llama.cpp / Strata）。本仓库的价值不在代码，在于
+**一份带数字和口径的实测记录**——它能让下一个碰 395 的人不必重走这些路。
 
-- **one `.sx` model file** containing weights, tensor metadata, tokenizer, and per-backend executable artifacts;
-- **one mmap + one load**: weights live in a pinned shared-memory arena, visible to both GPU and NPU;
-- **GPU backend** for decode and latency-critical work;
-- **NPU backend** for prefill, background work, and sidecar models;
-- **shared KV arena** for handoff between backends;
-- **PD-aware scheduler** that assigns requests by phase and SLO.
+## 只有十分钟？读这三节
 
-## Status
+1. [`docs/LESSONS.md` §1 结论摘要](docs/LESSONS.md) — 十轮优化的收益与被证伪的判断
+2. [`docs/LESSONS.md` §5 被证伪的假设](docs/LESSONS.md) — 哪些想法试过、为什么不行
+3. [`docs/LESSONS.md` §6 踩坑清单](docs/LESSONS.md) — 哪些坑会让人白跑一轮
 
-**P1 complete. P2a complete; P2b blocked.**
-
-- `.sx` v1 format and pinned dual-view loader are implemented and tested.
-- Qwen3-1.7B converted to `.sx`: 311 tensors, 2.04 GB.
-- GPU layer-0 RMSNorm + QKV runs from the `.sx` arena: `max_abs=2.1e-06`.
-- NPU layer-0 is blocked by XRT/IRON alignment: XRT 2.25 cannot run the IRON xclbin; XRT 2.21 sees no device.
-
-P0 established the constraints. It did not cancel the project.
-
-## P0 findings (constraints, not a verdict)
-
-| Finding | Number | Design consequence |
-|:--|--:|:--|
-| NPU INT8 GEMM, 2048×2048×6144 | 5.50 TFLOPS | NPU prefill is slower than GPU |
-| NPU GEMM asymptote | 7.72 TFLOPS | kernel efficiency, not missing cores |
-| GPU rocBLAS INT8, same shape | 46.18 TFLOPS | GPU remains the decode/prefill workhorse |
-| NPU single-core MAC peak | 1.106 TFLOPS/core | hardware can sustain ~35 TOPS across 32 cores |
-| NPU single-core GEMM with DMA | 0.431 TFLOPS/core | data movement is the bottleneck |
-| Ryzen AI Llama-3.2-1B prefill | 2125 tok/s | official NPU LLM works |
-| GPU Llama-3.2-1B Q4 prefill | 7327 tok/s | NPU prefill ≈ 29% of GPU |
-| Ryzen AI Llama-3.2-1B decode | 49.5 tok/s | NPU decode is not the main path |
-| BERT bge-small on NPU | 5.96 ms / 128 tok | NPU is useful for embedding-class models |
-| HIP mapped host memory + XRT `host_only` userptr | OK | one shared buffer is possible |
-
-Open issues:
-
-- XRT 2.25 rejects ELF-created `hw_context` at kernel creation;
-- IRON 1.3.4 is pinned to the XRT 2.21 pyxrt ABI;
-- NPU kernel DMA from an imported `host_only` BO is not yet verified.
-
-## Design
+## 最终状态（tag `v0.1-lab`）
 
 ```text
-.sx file
-  header / metadata / quant spec / tensor table
-  weights (INT8 per-channel, one copy)
-  GPU artifact (gfx1151)
-  NPU artifact (aie2p 6x8)
-  tokenizer
-        |
-        | mmap once
-        v
-loader
-  - pin file pages
-  - GPU view: hipHostRegister + hipHostGetDevicePointer
-  - NPU view: xrt::bo(host_only, userptr)
-  - no dequant, no repack, no conversion
-        |
-        +-------------------+
-        v                   v
-  GPU backend          NPU backend
-  HIP / ROCm           AIE / XRT
-        |                   |
-        +---------+---------+
-                  v
-runtime
-  KV arena (shared, paged, FP16)
-  graph executors (one per backend)
-  PD scheduler (NPU prefill / GPU decode)
-  fallback to GPU on NPU failure
+端到端      短 prompt n=3：2.80 s（prefill 2.69 / decode 0.11）
+            真 512-token prompt：3.51 s
+首 token    444，与 HF 参考一致
+28 层输出   md5 be1edcc7…（从第一次优化到最后一次，逐字节未变）
+服务形态    HTTP 127.0.0.1:8088，OpenAI 兼容子集 + SSE 流式
+测试        58 项 selftest（54 pass / 4 skip，离线可跑，不依赖第二台机器）
+吞吐上限    约 0.36 req/s（单 prefill 串行，这是硬件的形状）
 ```
 
-## Milestones
-
-1. `.sx` format specification and a reference loader.
-2. One Qwen3-1.7B layer: NPU prefill + GPU decode, KV handoff, numerical match.
-3. Full Qwen3-1.7B prefill/decode split.
-4. Request scheduler with NPU and GPU pools.
-5. Performance and SLO validation at concurrency 4–8.
-
-Format specification: [docs/format/sx-format.md](docs/format/sx-format.md).
-
-## Repository layout
+同机对照（同一台机器、同一个 512-token prompt）：
 
 ```text
-docs/        design, format spec, benchmarks
-bench/       microbenchmarks and backend probes
-src/         engine source (loader, runtime, backends)
-tools/       sx compiler / validator
+llama.cpp ROCm（F16, GPU）   prefill 3646 tok/s（140 ms）   decode 49.2 tok/s
+本引擎（NPU INT8 + 3 limb）  prefill  198 tok/s（2.69 s）   decode 43 tok/s
 ```
 
-## License
+**GPU 的预填比 NPU 路径快 18 倍**——这是本仓库最重要的一个结论，也是"产品交给成熟引擎"的原因。
 
-Apache-2.0. See [LICENSE](LICENSE).
+## 仓库怎么读
+
+| 想知道什么 | 去哪 |
+|:--|:--|
+| 结论与判断 | [`docs/LESSONS.md`](docs/LESSONS.md) |
+| 按主题导航 | [`docs/INDEX.md`](docs/INDEX.md) |
+| 每一轮的过程 | [`docs/devlog/`](docs/devlog/)（按日期） |
+| 硬件与环境的原始测量 | [`docs/bench/`](docs/bench/) |
+| NPU 工具链怎么搭 | [`docs/setup/`](docs/setup/) |
+| xclbin 怎么重建 | [`docs/npu/xclbin-build.md`](docs/npu/xclbin-build.md) |
+
+## 如果要把它跑起来
+
+见 [`docs/devlog/2026-10-30-delivery-chain.md`](docs/devlog/2026-10-30-delivery-chain.md)：
+提交 → 单目录同步 → `sha256sum -c` 校验 → `make -B` 重建 → `first == 444` 烟测。
+**这四步不是形式，缺任何一步都会得到"看起来对"的错读数**（本仓库记录过一次这样的误判）。
+
+## 许可证与边界
+
+本仓库记录的是自研实验代码，不含模型权重。模型、xclbin 产物需按 `docs/setup/` 自行准备。
