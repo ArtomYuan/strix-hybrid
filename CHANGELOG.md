@@ -2,6 +2,23 @@
 
 # 更新日志
 
+## [v0.3.0](https://github.com/ArtomYuan/strix-hybrid/compare/v0.2.0...v0.3.0) (2026-11-10)
+
+### 新增
+- `engine/`：GGUF/GSQ-RCO 逐张量加载（`engine/loader/`）、Placement 规划（`engine/core/placement/`）、命令行（`engine/cli/scan_gguf.py`）。
+- E0 闸门 `gate()`：张量数、offset 对齐、段不重叠不出界、文件结尾落在 alignment 余量内、`Σ 模型字节 == Σ 观测段字节`；Placement 侧 `Σ assigned == Σ tensors`。
+- 合成件单测 16 项：6 种量化类型、两组不同类型/体积的专家（688 128 B vs 1 114 112 B），断言"预算固定时小专家优先常驻"（ADR 0010 + 0012 的机制断言）。
+- `make engine-test / engine-gate / engine-plan`。
+
+### 变更
+- ROADMAP 的 E0 标记 COMPLETE，并记录真实件闸门结果与诚实缺口（LAN 上暂无 GSQ-RCO 件）。
+
+### 修复
+- 无张量的 GGUF（llama.cpp 的 `ggml-vocab-*.gguf`）不再被误判为截断：这类文件没有数据段也不补齐。
+
+### 实测
+- 单测在 py3.12 / py3.14（两台机器）全部 OK；6 个真实 GGUF 全部 GATE PASS；ROCmFPX 件（自定义类型 id 101）按要求被拒绝并报 ADR 0011。
+
 ## [v0.2.0](https://github.com/ArtomYuan/strix-hybrid/compare/engine-base-2026-11...v0.2.0) (2026-11-10)
 
 ### 新增

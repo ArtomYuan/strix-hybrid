@@ -21,13 +21,24 @@ fine-grained EP ([ADR 0012](docs/decisions/0012-two-box-ep-zero-comm-sharding.md
 ([ADR 0011](docs/decisions/0011-drop-rocmfpx.md)), any change inside Strata
 ([ADR 0013](docs/decisions/0013-not-on-strata.md)).
 
-## E0 — GSQ-RCO loading on one machine
+## E0 — GSQ-RCO loading on one machine — COMPLETE (2026-11-10)
 
 **Artifacts:** `engine/loader/` parses every GGUF tensor's quant type and size; placement decisions are
 logged as data, not baked in.
 
 **Gate:** the same checkpoint on one box produces a placement table whose predicted byte totals match
 the file exactly (per-tensor, no rounding fudge).
+
+**Gate result:** passed. Unit tests (16) OK on py3.12 and py3.14; the gate passed on 6 real files
+(66 MB → 4.06 GB: `bge-small f16`, `Qwen3-Embedding bf16`, `Qwen3-1.7B f16`, `jina-reranker bf16`,
+`mmproj bf16`, and a 0-tensor `ggml-vocab` file). Files carrying custom tensor types are refused with an
+explicit error instead of being mis-sized — measured on a ROCmFPX checkpoint (type id 101), which is the
+enforcement point of [ADR 0011](docs/decisions/0011-drop-rocmfpx.md). Evidence table: [engine/README.md](engine/README.md).
+
+**Honest gap:** no GSQ-RCO checkpoint exists on the intranet today, so non-uniform quantization is verified
+so far only with a synthetic checkpoint (16 expert units, 2 quant types, 688 128 B vs 1 114 112 B per
+expert, 0.328–0.531 B/element). Re-run the gate on a real GSQ-RCO file when one is available; no code
+change is needed for that.
 
 ## E1 — Placement Engine on one machine
 

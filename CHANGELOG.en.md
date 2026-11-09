@@ -2,6 +2,23 @@
 
 # Change Log
 
+## [v0.3.0](https://github.com/ArtomYuan/strix-hybrid/compare/v0.2.0...v0.3.0) (2026-11-10)
+
+### Added
+- `engine/`: GGUF / GSQ-RCO per-tensor loading (`engine/loader/`), the placement planner (`engine/core/placement/`) and a CLI (`engine/cli/scan_gguf.py`).
+- The E0 gate `gate()`: tensor count matches the header, offsets honour `general.alignment`, spans neither overlap nor run past the file, the file ends inside the alignment slack, and `Σ model bytes == Σ observed spans`; on the placement side `Σ assigned == Σ tensors`.
+- 16 unit tests on a synthetic checkpoint: 6 quant types, two expert groups with different types and sizes (688 128 B vs 1 114 112 B per expert), including an assertion that at a fixed budget the smaller experts are cached first (the mechanism of ADR 0010 + 0012).
+- `make engine-test / engine-gate / engine-plan`.
+
+### Changed
+- ROADMAP: E0 marked COMPLETE with the real-file gate results and the honest gap (no GSQ-RCO checkpoint on the intranet yet).
+
+### Fixed
+- Tensor-less GGUF files (llama.cpp's `ggml-vocab-*.gguf`) are no longer reported as truncated: such a file has no data section and is not padded.
+
+### Measured
+- Unit tests OK on py3.12 and py3.14 (two machines); 6 real GGUF files all GATE PASS; a ROCmFPX checkpoint (custom tensor type id 101) is refused with an ADR 0011 pointer, as designed.
+
 ## [v0.2.0](https://github.com/ArtomYuan/strix-hybrid/compare/engine-base-2026-11...v0.2.0) (2026-11-10)
 
 ### Added

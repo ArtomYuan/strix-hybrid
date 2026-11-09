@@ -124,3 +124,18 @@ clean:
 	rm -f sx-info sx-views sx-first-token sx-embed sx-npu-smoke sx-npu-layer0 sx-npu-layer1 sx-npu-layer2 sx-npu-layer3 sx-npu-layer4 sx-npu-layer-runner sx-anchor-cpu sx-npu-prefill sx-npu-mlp sx-npu-all $(ATTN_OBJ) callbench call-overhead
 
 .PHONY: all test clean
+
+
+# ---- engine/ (E0): python-only tooling, no HIP/XRT needed ----
+ENGINE_PY ?= python3
+
+engine-test:
+	$(ENGINE_PY) -m unittest discover -s engine/tests -t . -v
+
+engine-gate:
+	$(ENGINE_PY) -m engine.cli.scan_gguf $(GGUF) --gate-only
+
+engine-plan:
+	$(ENGINE_PY) -m engine.cli.scan_gguf $(GGUF) --vram $(VRAM) --ram $(RAM) --json $(OUT)
+
+.PHONY: engine-test engine-gate engine-plan
