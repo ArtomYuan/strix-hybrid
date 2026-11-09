@@ -18,11 +18,21 @@ Revisit trigger
 
 | ID | Decision | Status |
 |:--|:--|:--|
-| [0001](0001-npu-runtime-path.md) | Bootstrap with XRT hwctx + own `EXEC_CMD`; replace with direct DRM later | accepted |
+| [0001](0001-npu-runtime-path.md) | Bootstrap with XRT hwctx + own `EXEC_CMD`; replace with direct DRM later | accepted; NPU work parked by 0009 |
 | [0002](0002-scope-and-p0-gate.md) | Treat P0 as a go/no-go gate and archive the project on failure | superseded by 0004 |
 | [0003](0003-production-path-strix-cpp-plus-ryzenai.md) | Keep production on `strix.cpp` + Ryzen AI sidecar | accepted |
-| [0004](0004-restore-active-engine.md) | Restore `strix-hybrid` as the active Strix Halo engine | accepted; supersedes 0002 |
-| [0005](0005-sx-format.md) | Define a custom `.sx` container instead of GGUF/ONNX | accepted |
+| [0004](0004-restore-active-engine.md) | Restore `strix-hybrid` as the active Strix Halo engine | accepted; scope narrowed by 0009 |
+| [0005](0005-sx-format.md) | Define a custom `.sx` container instead of GGUF/ONNX | accepted; v1 loads GGUF (0010), `.sx` stays as lab artifact |
 | [0006](0006-pinned-shared-arena.md) | One load, one pinned arena, GPU/NPU views | accepted |
-| [0007](0007-npu-prefill-pool.md) | NPU is a second prefill pool, not a single-request accelerator | accepted |
+| [0007](0007-npu-prefill-pool.md) | NPU is a second prefill pool, not a single-request accelerator | accepted; parked by 0009 |
 | [0008](0008-xrt-version-rejections.md) | Reject XRT 2.25 full ELF, XRT 2.27 upstream and XRT 2.21 downgrade | accepted |
+| [0009](0009-npu-off-v1-critical-path.md) | NPU stays off the v1 critical path (GPU prefill measured 18x faster) | accepted |
+| [0010](0010-gsq-rco-as-scheduling-signal.md) | GSQ-RCO per-tensor quant type and size are scheduling inputs, not loader trivia | accepted |
+| [0011](0011-drop-rocmfpx.md) | Drop ROCmFPX; the engine reads standard GGUF | accepted |
+| [0012](0012-two-box-ep-zero-comm-sharding.md) | Two-machine EP begins as zero-communication sharding with local-first routing | accepted |
+| [0013](0013-not-on-strata.md) | Do not bolt multi-machine support onto Strata; own the scheduler, delegate kernels | accepted |
+| [0014](0014-repo-governance-experiment-split.md) | Split the experiment record into a private archive; rewrite and redact history in one pass | accepted |
+
+**Reading order for the first version of the engine:** 0009 → 0010 → 0011 → 0012 → 0013, then 0014 for why
+the history looks the way it does. 0001-0008 are lab-era records kept because their measurements and
+rejections still bind what we may re-litigate.

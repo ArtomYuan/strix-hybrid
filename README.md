@@ -1,57 +1,51 @@
-# strix-hybrid — 自写引擎记录库
+[简体中文](README.md) | [English](README.en.md)
 
-**这不是一个还在开发的产品引擎。** 这里保存的是 2026-10 期间在 AMD Strix Halo（Ryzen AI MAX+ 395）
-上自写一个 NPU + GPU 异构推理引擎的全过程记录：每一轮改了什么、量到了什么、哪些路走通了、
-哪些路被数据否决了。
+# strix-hybrid — 独立调度引擎 + 可替换计算后端
 
-产品线的推理引擎已经交给成熟实现（llama.cpp / Strata）。本仓库的价值不在代码，在于
-**一份带数字和口径的实测记录**——它能让下一个碰 395 的人不必重走这些路。
+**定位（2026-11-10 起）**：一个**独立推理引擎仓库**——自己写调度、通信与量化感知加载，
+计算后端可替换（第一版复用 ggml / llama.cpp 的算子与后端）。
+不是从零写算子，也不是在某一个既有代码树上打补丁。
 
-## 只有十分钟？读这三节
+这个库原来是 2026-10 的一份实验记录库（AMD Strix Halo / Ryzen AI MAX+ 395 上自写 NPU+GPU 异构引擎的全过程）。
+实验记录、原始日志、测量脚本已整体外移到私有归档库，本库只留引擎与决策依据：见 **[ARCHIVE.md](ARCHIVE.md)**。
 
-1. [`docs/LESSONS.md` §1 结论摘要](docs/LESSONS.md) — 十轮优化的收益与被证伪的判断
-2. [`docs/LESSONS.md` §5 被证伪的假设](docs/LESSONS.md) — 哪些想法试过、为什么不行
-3. [`docs/LESSONS.md` §6 踩坑清单](docs/LESSONS.md) — 哪些坑会让人白跑一轮
+## 三个核心模块
 
-## 最终状态（tag `v0.1-lab`）
-
-```text
-端到端      短 prompt n=3：2.80 s（prefill 2.69 / decode 0.11）
-            真 512-token prompt：3.51 s
-首 token    444，与 HF 参考一致
-28 层输出   md5 be1edcc7…（从第一次优化到最后一次，逐字节未变）
-服务形态    HTTP 127.0.0.1:8088，OpenAI 兼容子集 + SSE 流式
-测试        58 项 selftest（54 pass / 4 skip，离线可跑，不依赖第二台机器）
-吞吐上限    约 0.36 req/s（单 prefill 串行，这是硬件的形状）
-```
-
-同机对照（同一台机器、同一个 512-token prompt）：
-
-```text
-llama.cpp ROCm（F16, GPU）   prefill 3646 tok/s（140 ms）   decode 49.2 tok/s
-本引擎（NPU INT8 + 3 limb）  prefill  198 tok/s（2.69 s）   decode 43 tok/s
-```
-
-**GPU 的预填比 NPU 路径快 18 倍**——这是本仓库最重要的一个结论，也是"产品交给成熟引擎"的原因。
-
-## 仓库怎么读
-
-| 想知道什么 | 去哪 |
+| 模块 | 职责 |
 |:--|:--|
-| 结论与判断 | [`docs/LESSONS.md`](docs/LESSONS.md) |
-| 按主题导航 | [`docs/INDEX.md`](docs/INDEX.md) |
-| 每一轮的过程 | [`docs/devlog/`](docs/devlog/)（按日期） |
-| 硬件与环境的原始测量 | [`docs/bench/`](docs/bench/) |
-| NPU 工具链怎么搭 | [`docs/setup/`](docs/setup/) |
-| xclbin 怎么重建 | [`docs/npu/xclbin-build.md`](docs/npu/xclbin-build.md) |
-| 数字的原始产出 | [`bench/evidence/`](bench/evidence/README.md) |
+| **Placement Engine** | 按专家/张量的量化类型、字节体积、热度，决定驻留 VRAM / RAM / SSD |
+| **Hybrid Parallel Scheduler** | MLA/Attention 走 TP=2 跨机 AllReduce；MoE 专家走 EP，先查本地专家缓存，未命中再 All-to-All |
+| **GSQ-RCO-Aware Loader** | 逐张量解析 GGUF 量化类型，把类型与体积作为输入喂给 Placement Engine |
 
-## 如果要把它跑起来
+## 边界（都是量出来的结论，不是偏好）
 
-见 [`docs/devlog/2026-10-30-delivery-chain.md`](docs/devlog/2026-10-30-delivery-chain.md)：
-提交 → 单目录同步 → `sha256sum -c` 校验 → `make -B` 重建 → `first == 444` 烟测。
-**这四步不是形式，缺任何一步都会得到"看起来对"的错读数**（本仓库记录过一次这样的误判）。
+- **NPU 不进第一版关键路径**：同机实测 GPU 预填比 NPU 路径快 18 倍（3646 vs 198 tok/s）。见 [ADR 0009](docs/decisions/0009-npu-off-v1-critical-path.md)。
+- **GSQ-RCO 的非均匀量化是调度输入信号**，不是加载器"兼容一下"就完事的格式。见 [ADR 0010](docs/decisions/0010-gsq-rco-as-scheduling-signal.md)。
+- **抛弃 ROCmFPX**：双机场景下格式锁定与维护风险被放大；GSQ-RCO-GGUF 是标准 GGUF，天然兼容。见 [ADR 0011](docs/decisions/0011-drop-rocmfpx.md)。
+- **双机 EP 起步用零通信专家分片 + 本地优先路由**，不做全动态细粒度 EP。见 [ADR 0012](docs/decisions/0012-two-box-ep-zero-comm-sharding.md)。
+- **不给 Strata 加双机支持**：它的设计基因是单机内资源分层，跨机是非目标。见 [ADR 0013](docs/decisions/0013-not-on-strata.md)。
 
-## 许可证与边界
+关键测量数字（带口径）都收在 [ARCHIVE.md](ARCHIVE.md) 的结论表里；原始日志与逐轮过程在归档库。
 
-本仓库记录的是自研实验代码，不含模型权重。模型、xclbin 产物需按 `docs/setup/` 自行准备。
+## 库里现在有什么
+
+```text
+src/ include/         2026-10 实验留下的引擎骨架（.sx 容器加载、KV、NPU 后端接口）——将被新引擎替换或复用为后端适配层
+tools/                39 个实验期工具（引擎子进程、selftest、打包与转换脚本），面向 395（HIP gfx1151 + XRT）
+Makefile              构建上述骨架；通用 GPU 路径由 ggml 适配层提供，不在这里
+docs/decisions/       ADR 0001–0014：架构决策与依据（第一版只读 0009–0014 就够）
+docs/LESSONS.md       实验期的结论、口径与被否决的路
+ARCHIVE.md            实验记录外移的去处、锚点对照、重写与脱敏做了什么
+ROADMAP.md            引擎阶段计划（E0–E4，每阶段一个可测闸门）
+```
+
+`engine/`（placement / parallel/tp / parallel/ep / loader / backend）是**计划中的新目录，尚未创建**；
+落地顺序见 [ROADMAP.md](ROADMAP.md)。
+
+## 提交前必须做的一件事
+
+按本组规范，**凭据、内网拓扑、本地 docs/skills 不进任何 GitHub 库（含私有库）**，push 前由本地
+pre-push hook 跑 gitleaks 增量扫描（全历史扫描用 `gitleaks-check.sh -full`）。
+本库历史已做过一次全量脱敏，但**脱敏只保护历史**——新提交仍然要扫，别把内网地址写回来。
+
+更新记录见 [CHANGELOG.md](CHANGELOG.md)。许可证见 [LICENSE](LICENSE)（Apache-2.0）。
