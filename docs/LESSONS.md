@@ -1,6 +1,9 @@
+>
+> **归档说明（2026-11-10）**：本文件的结论保留原样；它引用的原始过程与日志（`docs/devlog/`、`bench/evidence/`）已移到私有归档库 [`strix-hybrid-experiments`](https://github.com/ArtomYuan/strix-hybrid-experiments)，见 [ARCHIVE.md](../ARCHIVE.md)。
+
 # LESSONS — 在 Strix Halo 上自写异构推理引擎：结论、口径与被否决的路
 
-> 这份文档是结论版。过程记录在 `docs/devlog/`（按日期，逐轮追加，未修改）。
+> 这份文档是结论版。过程记录原先在 归档库 `docs/devlog/`（按日期，逐轮追加，未修改），现已外移到私有归档库。
 > 每一条结论都带数字；每个数字都带口径。**没有口径的数字在本仓库里一律视为未验证。**
 
 ---
