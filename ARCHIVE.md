@@ -53,3 +53,15 @@ git checkout snapshot-2026-10    # 2026-10-30 结题时的原样状态（174 提
 
 旧副本（任何在 2026-11-10 之前克隆过本库的机器）**必须删除后重新 clone**，
 否则一次 `git push` 就会把未脱敏的旧历史推回公开库。
+
+## 可见性状态（2026-11-10 08:5x）：临时 private
+
+止血措施已执行：本库临时设为 **private**。原因不是内容问题，而是 GitHub 端处置——
+历史重写并 GC 之后（库存储已从 2616 KB 降到 462 KB、新克隆里已无旧对象），
+按旧 commit SHA 的读取仍对**外部人**开放（`/commits/<旧sha>`、`/contents/bench/evidence?ref=<旧sha>`、
+`raw.githubusercontent.com/…/<旧sha>/docs/REDACTION.md`、`codeload.github.com/…/tar.gz/<旧sha>` 均 200，
+最后一条等于把旧工作树整包 1 975 728 B 递出去）。翻 private 后同一批端点外部全部 404（实测），
+owner 侧按 SHA 仍 200，直到 GitHub 完成对象级清除。
+
+**设回 public 的条件**：GitHub 支持确认对象已清除（或我们实测 owner 侧那四条也返回 404）之后再设回。
+在那之前不要设回——设回即等于把那四条路重新打开。
