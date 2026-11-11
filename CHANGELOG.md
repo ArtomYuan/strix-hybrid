@@ -2,6 +2,21 @@
 
 # 更新日志
 
+## [v0.4.0](https://github.com/ArtomYuan/strix-hybrid/compare/v0.3.0...v0.4.0) (2026-11-12)
+
+### 新增
+- `engine/core/placement/cache.py`：LRU 字节预算专家缓存 + 命中/未命中/驱逐/提升计数器 + 预算扫描（E1）。
+- `engine/loader/slabs.py`：mmap 字节段读取 + 放置不变性断言（E1a：tight/loose 两套计划下 3072 个专家单元 sha256 全等）。
+- `engine/cli/run_sim.py`：同一模型不同量化之间的 A/B 预算扫描；每行报告显式携带 `trace_source`。
+- E1 测试 11 项（总计 27 项）；olMoE 真件分支（`ENGINE_GGUF_MOE` / `ENGINE_GGUF_MOE_ALT`）。
+
+### 实测
+- 真 checkpoint 非均匀性成立：olMoE q4_k_m 专家 = Q4_K×2560 + Q6_K×512（spread 1.458），q2_k = Q2_K×2048 + Q3_K×1024（spread 1.310）；两个真件 E0 闸门 PASS。
+- 固定预算下小专家命中率更高（合成 trace，口径随行标注）：zipf@0.25 GiB 57.04%→64.70%（常驻 195→345 单元）；uniform@2 GiB 48.00%→64.46%；hotset@0.25 GiB 26.27%→42.75%。2 GiB×zipf 出现工作集平台（79.87% 封顶）。
+
+### 变更
+- ROADMAP：E1 拆为 E1a（完成）/ E1b（输出逐 token 不变闸门，挂 E3 后端）；engine/README 已知缺口改写（GSQ-RCO 特定配方仍缺，现象已实测）。
+
 ## [v0.3.0](https://github.com/ArtomYuan/strix-hybrid/compare/v0.2.0...v0.3.0) (2026-11-10)
 
 ### 新增

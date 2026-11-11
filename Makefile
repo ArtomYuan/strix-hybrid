@@ -138,4 +138,7 @@ engine-gate:
 engine-plan:
 	$(ENGINE_PY) -m engine.cli.scan_gguf $(GGUF) --vram $(VRAM) --ram $(RAM) --json $(OUT)
 
-.PHONY: engine-test engine-gate engine-plan
+engine-sim:
+	$(ENGINE_PY) -m engine.cli.run_sim $(MOE_A) $(MOE_B) --trace $(TRACE) --md sim.md
+
+.PHONY: engine-test engine-gate engine-plan engine-sim

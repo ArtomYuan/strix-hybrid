@@ -9,9 +9,12 @@ ROADMAP 见根目录 [ROADMAP.md](../ROADMAP.md)。这里只有 E0 的东西：*
 engine/loader/quanttypes.py   ggml 类型表（block_size, type_size）→ 每根张量的精确字节数；非标准类型直接拒绝
 engine/loader/gguf.py         GGUF v2/v3 头 + KV + 张量信息表解析；gate() = E0 闸门
 engine/loader/gsq_rco.py      调度单元：把 bulk 3-D 专家张量按 expert 切成字节段；非均匀性报告
+engine/loader/slabs.py        mmap 字节段读取器 + 字节不变性断言（E1a）
 engine/core/placement/plan.py 成本模型：hotness/bytes 排序，VRAM → RAM → SSD，记账必须精确
+engine/core/placement/cache.py LRU 字节预算专家缓存 + 命中/未命中/驱逐/提升计数器 + 预算扫描
 engine/cli/scan_gguf.py       命令行：跑闸门、出计划、写 json/md
-engine/tests/                 合成 GGUF（故意混合 6 种量化类型 + 两组不同类型/体积的专家）+ 16 项断言
+engine/cli/run_sim.py         命令行：同一模型不同量化的 A/B 预算扫描（trace 来源显式标注）
+engine/tests/                 合成 GGUF + olMoE 真件断言，共 27 项（16 E0 + 11 E1）
 ```
 
 依赖：只用标准库。任何有 `python3` 的机器都能跑（实测 py3.12 与 py3.14）。
@@ -22,6 +25,10 @@ engine/tests/                 合成 GGUF（故意混合 6 种量化类型 + 两
 make engine-test                                  # 或 python3 -m unittest discover -s engine/tests -t .
 python3 -m engine.cli.scan_gguf 某个.gguf --vram 24 --ram 96 --json plan.json
 python3 -m engine.cli.scan_gguf 某个.gguf --gate-only     # 只要闸门结论；退出码 0=过
+python3 -m engine.cli.run_sim A.gguf B.gguf --trace zipf --budgets 0.25,0.5,1,2 --md sim.md
+#   A/B = 同一模型两种量化；trace 按单元序号生成、种子固定，两个文件吃到完全相同的访问形状
+# 真件测试：ENGINE_GGUF_MOE=…q4_k_m.gguf ENGINE_GGUF_MOE_ALT=…q2_k.gguf（olMoE 测试资产放在
+#   内网机 ~/models/gguf/olmoe-e1/，权重不进 git：allenai/OLMoE-1B-7B-0924-GGUF，Apache-2.0）
 ```
 
 退出码：0 闸门通过；1 记账/结构不精确；2 读不了（不是 GGUF、版本不支持、或含非标准张量类型）。
@@ -54,13 +61,46 @@ ROADMAP 里的定义：**同一根权重文件，计划表里预测的字节合�
 
 拒绝不是失败：ROCmFPX 系文件用自定义张量类型（实测 id **101**），加载器宁可报错也不猜尺寸——这正是 [ADR 0011](../docs/decisions/0011-drop-rocmfpx.md) 的执行点。
 
+## E1 实测（2026-11-12，内网机 + olMoE 真件）
+
+**真 checkpoint 的非均匀性是实测到的，不再只有合成证据。** allenai/OLMoE-1B-7B-0924-GGUF（16 层 × 64 专家
+× 3 投影 = 48 根 bulk 专家张量 → 切片成 **3072 个专家字节段单元**）：
+
+| 文件 | 专家类型构成 | 单元字节 min/max | spread | E0 闸门 |
+|:--|:--|--:|--:|:--:|
+| `…q4_k_m.gguf`（4.21 GB） | Q4_K ×2560 + Q6_K ×512 | 1 179 648 / 1 720 320 | 1.458 | PASS |
+| `…q2_k.gguf`（2.56 GB） | Q2_K ×2048 + Q3_K ×1024 | 688 128 / 901 120 | 1.310 | PASS |
+
+**A/B 预算扫描（同一访问形状，只差每专家字节；LRU；trace 全部为合成、已标口径）**：
+
+| trace（8000 次访问, seed=13） | 预算 | q4_k_m 命中率 | q2_k 命中率 | Δ（百分点） | 常驻单元 1.27 GB→2.39 GB 档 |
+|:--|--:|--:|--:|--:|--:|
+| zipf s=1.0 | 0.25 GiB | 57.04% | **64.70%** | +7.66 | 195 → 345 |
+| zipf s=1.0 | 0.5 GiB | 66.96% | **73.82%** | +6.86 | 401 → 698 |
+| zipf s=1.0 | 1 GiB | 75.46% | **79.67%** | +4.21 | 830 → 1406 |
+| hotset 0.2/0.9 | 0.25 GiB | 26.27% | **42.75%** | +16.48 | 207 → 344 |
+| uniform | 2 GiB | 48.00% | **64.46%** | +16.46 | 1683 → 2828 |
+
+字节口径命中率同向（zipf 0.25 GiB：62.84% → 67.75%）。2 GiB×zipf 出现平台：工作集耗尽后两者同为
+79.87%——预算收益只到工作集大小为止，这条本身就是给 E2 的输入。
+
+**E1a 数据字节不变性（真件实测）**：tight（1 MiB+1 MiB 计划）与 loose（16 GiB+64 GiB 计划）两套放置下，
+olMoE 3072 个专家单元的 mmap sha256 逐单元全等——放置决策改变谁常驻，不改变任何字节；
+48 根 bulk 张量的切片首尾相接、总量精确等于张量字节（合成件上同样断言，27 项全绿，内网机 5.0 s / Windows 0.6 s）。
+
 ## 已知缺口（诚实记录）
 
-1. **LAN 上没有 GSQ-RCO 件**（两台机器全盘 `*gsq*`/`*rco*` 检索只有系统噪音）。所以「非均匀量化」这条真实信号目前**只用合成件验证**：16 个专家单元、2 种量化类型、单专家 688 128 B vs 1 114 112 B（spread 1.619）、每元素 0.328–0.531 B。真实 GSQ-RCO 件到位后重跑闸门即可，代码不用改。
-2. 真实件里看到的类型只有 F16/BF16/F32 三种组合；IQ*/K 系（Q2_K、Q4_K、Q6_K、IQ4_XS…）由合成件覆盖。等拿到 Q4_K_M 一类的社区量化件，把文件放进 `ENGINE_GGUF_SAMPLE` 就能进闸门。
-3. Placement 的 `hotness` 现在是先验（默认 attention/KV/norm 热、专家冷），**不是实测命中率**。E1/E2 的产出就是把先验换成实测。
+1. **GSQ-RCO 配方的件仍然没有**（两台机全盘检索只有系统噪音）。但缺口已经缩小成"特定配方缺席"：
+   现象层面（同一 checkpoint 内专家字节不均）已在 olMoE 的 K 系混量上实测（spread 1.31–1.46）。
+   真 GSQ-RCO 件到位后只需重跑闸门与扫描，代码不用改。
+2. **hotness 目前全是合成 trace**（zipf/hotset/uniform，种子固定、口径写进每行报告）。
+   真路由器 trace 需要能跑前向的引擎——挂在 E1b/E3：E1 的"输出逐 token 不变"闸门同样推迟到
+   ggml 适配后端存在时验收（ROADMAP 已把 E1 拆成 E1a/E1b）。
+3. olMoE 测试资产放在内网机 `~/models/gguf/olmoe-e1/`（约 6.8 GB，Apache-2.0）；权重不进 git，
+   复现命令写在上面。
 
-## 下一步（E1）
+## 下一步（E1b → E2 → E3）
 
-`engine/core/placement/plan.py` 已经有了：字节记账精确、按 benefit/byte 排序、小专家优先常驻（`test_smaller_experts_are_cached_first` 就是 ADR 0010+0012 那条机制的断言）。
-E1 要做的是把「先验常驻数」换成「实测命中数」：加淘汰/提升计数器，固定预算下报告命中率与字节口径。
+E1 的机制部分已经量完（上表）。E1b 要的是把"合成 trace"换成"真路由 trace"、把"字节不变"升级成
+"输出 token 逐字节不变"——两者都依赖 `engine/backend/`（ggml 适配层）。所以下一步按 ROADMAP 是
+E3 的最小前向切片（单机、llama.cpp 后端、olMoE），拿到真 trace 后 E2 的闸门数字直接复用这套扫描。

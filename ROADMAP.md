@@ -40,12 +40,26 @@ so far only with a synthetic checkpoint (16 expert units, 2 quant types, 688 128
 expert, 0.328–0.531 B/element). Re-run the gate on a real GSQ-RCO file when one is available; no code
 change is needed for that.
 
-## E1 — Placement Engine on one machine
+## E1 — Placement Engine on one machine — E1a COMPLETE (2026-11-12), E1b gated on E3
 
-**Artifacts:** VRAM/RAM/SSD tiering driven by the loader signal; eviction and promotion counters exposed.
+**Artifacts:** delivered — `engine/core/placement/cache.py` (LRU byte-budget expert cache with hit/miss/
+eviction/promotion counters, budget sweep) and `engine/loader/slabs.py` (mmap slab reader + invariance
+assertion). CLI: `engine/cli/run_sim.py`.
 
-**Gate:** a fixed memory budget, measured hit rate; moving one tensor group lower does not change output
-token-for-token (byte-exact check carried over from the lab's md5 discipline).
+**Gate (as written in this roadmap) has two legs:**
+
+- **E1a — data invariance + measured budget/hit-rate on real files: COMPLETE.** On real olMoE checkpoints
+  (4.21 GB q4_k_m, 2.56 GB q2_k; E0 gate PASS on both), expert slab sha256s are identical across tight
+  and loose placement plans for all 3072 units, and the A/B sweep shows fixed-budget hit rate rising when
+  expert bytes shrink (zipf 0.25 GiB: 57.04% → 64.70%; uniform 2 GiB: 48.00% → 64.46%; hotset 0.25 GiB:
+  26.27% → 42.75%). Non-uniform expert bytes inside a single real checkpoint: q4_k_m spread 1.458,
+  q2_k 1.310. Tables: [engine/README.md](engine/README.md).
+- **E1b — "moving a tensor group lower does not change output token-for-token": NOT YET VERIFIABLE.**
+  It needs a forward path; scheduled as part of E3's gate (first ggml-backed single-box slice), at which
+  point real router traces replace the synthetic zipf/hotset/uniform traces here.
+
+Until E1b runs, every hit-rate number in this repository carries `trace_source=synthetic:*` — stated in
+each report row, never implicit.
 
 ## E2 — MoE expert cache on one machine
 

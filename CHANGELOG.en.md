@@ -2,6 +2,21 @@
 
 # Change Log
 
+## [v0.4.0](https://github.com/ArtomYuan/strix-hybrid/compare/v0.3.0...v0.4.0) (2026-11-12)
+
+### Added
+- `engine/core/placement/cache.py`: LRU byte-budget expert cache with hit/miss/eviction/promotion counters and budget sweep (E1).
+- `engine/loader/slabs.py`: mmap slab reader + placement-invariance assertion (E1a: identical sha256 for all 3072 expert units under tight and loose plans).
+- `engine/cli/run_sim.py`: A/B budget sweeps between quantisations of the same model; every report row carries `trace_source` explicitly.
+- 11 E1 tests (27 total); real olMoE branches via `ENGINE_GGUF_MOE` / `ENGINE_GGUF_MOE_ALT`.
+
+### Measured
+- Non-uniform experts inside a single real checkpoint: olMoE q4_k_m = Q4_K x2560 + Q6_K x512 (spread 1.458); q2_k = Q2_K x2048 + Q3_K x1024 (spread 1.310); E0 gate PASS on both files.
+- At fixed budget, smaller expert bytes raise hit rate (synthetic traces, methodology labelled per row): zipf@0.25 GiB 57.04% -> 64.70% (resident units 195 -> 345); uniform@2 GiB 48.00% -> 64.46%; hotset@0.25 GiB 26.27% -> 42.75%. A working-set plateau appears at 2 GiB x zipf (79.87%).
+
+### Changed
+- ROADMAP: E1 split into E1a (COMPLETE) and E1b (token-for-token output invariance, delivered with the E3 backend gate); engine/README gaps rewritten (the GSQ-RCO recipe file is still absent; the phenomenon itself is now measured on real files).
+
 ## [v0.3.0](https://github.com/ArtomYuan/strix-hybrid/compare/v0.2.0...v0.3.0) (2026-11-10)
 
 ### Added
