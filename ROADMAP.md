@@ -106,5 +106,5 @@ still bind our design are already restated in ADR 0009-0013 and in `ARCHIVE.md`.
 | E3 TP=2 | NOT STARTED | — |
 | E4 EP 本地优先 | NOT STARTED | — |
 
-**下一条安全动作**：E3-min（单机 ggml/llama.cpp 适配切片 + olMoE 前向 + 路由 trace dump）——待管理员指令开工。
+**下一条安全动作**：E3-min 开工 = `.tasks/TASK-001.md`（fork 侧 trace 捕获；消费端与协议已就绪：`engine/backend/trace.py` + `engine/cli/trace_stats.py` + ADR-0015 草案）——待管理员指令开工。
 禁止重复运行：主库历史上任何 filter-repo / force-push（除非按 AGENTS.md §3.4 重新审批并复走 ADR 0014 闸门）。

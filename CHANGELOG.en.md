@@ -5,6 +5,13 @@
 ## [Unreleased]
 
 ### Added
+- E3-min offline pieces: `engine/backend/trace.py` (JSONL routing-trace protocol v0: validation/profile/hotness sidecar, ADR-0015 Annex A), `engine/backend/adapter.py` (runner contract: command composition only, never claims execution), `engine/cli/trace_stats.py`.
+- `.tasks/TASK-001.md`: E3A real-trace capture task card (done_when/evidence/subcards 001a-c; status=blocked pending owner go).
+- 4 more tests (31 total): strict protocol validation, measured→unit-uid mapping, measured hotness flowing through plan/cache, adapter boundary discipline.
+### Changed
+- ADR-0015 (backend selection and trace extraction) drafted into the repo (status=proposed; finalized when TASK-001 starts).
+
+### Added
 - `AGENTS.md`: shared working rules for humans and agents (startup/close-out order, edit boundaries, irreversible-operation approval list, identity and attribution, security baseline, definition of done, handoff contract, gate location, meta-rules).
 - `docs/HANDOFF.template.md`: field template for handoff snapshots (instances live in the intranet docs tree, never in the public repo).
 - `tools/security/scan_identifiers.py` + `make security-scan`: hard pre-push gate (identifier and credential scan, placeholder namespace whitelisted, masked output).

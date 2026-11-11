@@ -37,15 +37,15 @@ the raw logs and the round-by-round process live in the archive repository.
 src/ include/         engine skeleton left over from the 2026-10 lab (.sx container loader, KV cache, NPU backend interface)
 tools/                39 lab-era tools (engine subprocess, selftest, pack/convert scripts), built for the 395 (HIP gfx1151 + XRT)
 Makefile              builds the skeleton above; the general GPU path comes from the ggml adapter layer, not from here
-engine/               E0 landed: GGUF/GSQ-RCO per-tensor loading + placement planner + CLI + 16 unit tests (see engine/README.md)
+engine/               E0+E1a landed: loading, placement, LRU cache metering, byte invariance + CLIs + 27 unit tests; E3-min offline pieces (backend/trace protocol + stats CLI) are in place
 docs/decisions/       ADR 0001-0014: architecture decisions and the evidence behind them (0009-0014 are the v1 readings)
 docs/LESSONS.md       lab conclusions, measurement methodology, and the routes that were disproven
 ARCHIVE.md            where the experiment record went, the anchor cross-reference table, what the rewrite and redaction did
 ROADMAP.md            engine phases E0-E4, each ending in a measurable gate
 ```
 
-`engine/loader`, `engine/core/placement`, `engine/cli` and `engine/tests` **are landed (E0, v0.3.0)**;
-`engine/parallel/{tp,ep}` and `engine/backend/ggml_adapter` do not exist yet — phases and gates are in
+`engine/loader`, `engine/core/placement` (plan+cache), `engine/cli`, `engine/tests` and `engine/backend/{trace,adapter}` (the consumer side of draft ADR-0015) **are landed**;
+`engine/parallel/{tp,ep}` do not exist yet and the real runner lives in `.tasks/TASK-001.md` (blocked on owner instruction) — phases and gates are in
 [ROADMAP.md](ROADMAP.md).
 
 ```bash

@@ -104,3 +104,16 @@ olMoE 3072 个专家单元的 mmap sha256 逐单元全等——放置决策改�
 E1 的机制部分已经量完（上表）。E1b 要的是把"合成 trace"换成"真路由 trace"、把"字节不变"升级成
 "输出 token 逐字节不变"——两者都依赖 `engine/backend/`（ggml 适配层）。所以下一步按 ROADMAP 是
 E3 的最小前向切片（单机、llama.cpp 后端、olMoE），拿到真 trace 后 E2 的闸门数字直接复用这套扫描。
+
+## E3-min 离线件（2026-11-12 铺路，TASK-001 待开工）
+
+真前向还没跑（诚实声明——runner 卡在 `.tasks/TASK-001.md`，等指令+代理窗口），但**消费端已全部就位**：
+
+- `engine/backend/trace.py`：路由 trace 协议 v0（JSONL，一 token×一层×一行；ADR-0015 附件 A）——严格校验、
+  per-layer 画像（top1 份额/90% 覆盖所需专家数/top5）、`build_hotness()` 把真 trace 变成 `load_stats` 兼容热度图；
+- `engine/backend/adapter.py`：runner 契约（llama-cli 子进程 + `MOE_TRACE` 开关约定；只组命令、不声称执行过）；
+- `engine/cli/trace_stats.py`：`trace × model → hot.json + profile.md`，`trace_source=measured:*` 从这进入所有下游报告；
+- 测试 +4 项（共 31）验证协议、映射与贯通——全部在协议级真跑，只等真数据灌入。
+
+TASK-001 完成那一刻：`scan_gguf --stats hot.json` 与 `run_sim` 的 measured 变体直接复用今天这套管道，E1b/E2 的
+"measured" 半边当场补齐——管道风险已清零，剩下的只是 fork 侧捕获（子卡 001a-c）。

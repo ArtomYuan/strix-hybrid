@@ -147,4 +147,7 @@ security-scan:
 	@if command -v gitleaks >/dev/null 2>&1; then gitleaks git . --no-banner --redact; else echo "gitleaks not installed - identifier scan is the mandatory gate"; fi
 
 
-.PHONY: engine-test engine-gate engine-plan engine-sim security-scan
+engine-trace:
+	$(ENGINE_PY) -m engine.cli.trace_stats $(TRACE) $(MODEL) --md trace_profile.md
+
+.PHONY: engine-test engine-gate engine-plan engine-sim engine-trace security-scan

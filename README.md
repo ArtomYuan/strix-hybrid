@@ -33,15 +33,15 @@
 src/ include/         2026-10 实验留下的引擎骨架（.sx 容器加载、KV、NPU 后端接口）——将被新引擎替换或复用为后端适配层
 tools/                39 个实验期工具（引擎子进程、selftest、打包与转换脚本），面向 395（HIP gfx1151 + XRT）
 Makefile              构建上述骨架；通用 GPU 路径由 ggml 适配层提供，不在这里
-engine/               E0 已落地：GGUF/GSQ-RCO 逐张量加载 + Placement 规划 + 命令行 + 16 项单测（见 engine/README.md）
+engine/               E0+E1a 已落地：加载/Placement/LRU 缓存计量/字节不变性 + 命令行 + 27 项单测；E3-min 离线件已铺（backend/trace 协议+统计器，见 engine/README.md）
 docs/decisions/       ADR 0001–0014：架构决策与依据（第一版只读 0009–0014 就够）
 docs/LESSONS.md       实验期的结论、口径与被否决的路
 ARCHIVE.md            实验记录外移的去处、锚点对照、重写与脱敏做了什么
 ROADMAP.md            引擎阶段计划（E0–E4，每阶段一个可测闸门）
 ```
 
-`engine/loader`、`engine/core/placement`、`engine/cli`、`engine/tests` **已经落地（E0，v0.3.0）**；
-`engine/parallel/{tp,ep}` 与 `engine/backend/ggml_adapter` 按计划尚未创建，顺序与闸门见 [ROADMAP.md](ROADMAP.md)。
+`engine/loader`、`engine/core/placement`（plan+cache）、`engine/cli`、`engine/tests`、`engine/backend/{trace,adapter}`（ADR-0015 草案的消费端）**已经落地**；
+`engine/parallel/{tp,ep}` 尚未创建，真 runner 在 `.tasks/TASK-001.md`（阻塞待指令），顺序与闸门见 [ROADMAP.md](ROADMAP.md)。
 
 ```bash
 make engine-test                                    # 16 项断言，纯标准库
