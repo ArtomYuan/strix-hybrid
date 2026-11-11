@@ -2,6 +2,17 @@
 
 # 更新日志
 
+## [Unreleased]
+
+### 新增
+- `AGENTS.md`：人与 Agent 共用的协作规则（启动/收尾顺序、修改边界、不可逆操作审批清单、身份与归属、安全基线、完成判定、交接契约、门禁位置、元规则）。
+- `docs/HANDOFF.template.md`：交接快照字段模板（实例只存内网 docs 树，不进公开库）。
+- `tools/security/scan_identifiers.py` + `make security-scan`：推送前硬门禁（标识与凭据扫描，占位命名空间白名单，输出脱敏）。
+
+### 变更
+- CHANGELOG 纪律正式生效：新条目只进 `[Unreleased]`，已发布段落冻结（本条即首条示范；此前 v0.2.0–v0.4.0 段落为当时直接落版，自本日起冻结）。
+- 提交身份规则：author=所有者，committer=Agent 身份，Agent 参与以 `Assisted-by:` trailer 记录（不用 Co-authored-by）。
+
 ## [v0.4.0](https://github.com/ArtomYuan/strix-hybrid/compare/v0.3.0...v0.4.0) (2026-11-12)
 
 ### 新增

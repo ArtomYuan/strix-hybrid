@@ -141,4 +141,10 @@ engine-plan:
 engine-sim:
 	$(ENGINE_PY) -m engine.cli.run_sim $(MOE_A) $(MOE_B) --trace $(TRACE) --md sim.md
 
-.PHONY: engine-test engine-gate engine-plan engine-sim
+# AGENTS.md §5.3 hard gate: identifier scan always; gitleaks layered when installed
+security-scan:
+	$(ENGINE_PY) tools/security/scan_identifiers.py --staged
+	@if command -v gitleaks >/dev/null 2>&1; then gitleaks git . --no-banner --redact; else echo "gitleaks not installed - identifier scan is the mandatory gate"; fi
+
+
+.PHONY: engine-test engine-gate engine-plan engine-sim security-scan

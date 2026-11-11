@@ -92,3 +92,19 @@ The experiment-era roadmap (P0-P5, with the constraint measurements: NPU INT8 GE
 46.18, single-core MAC 1.106, GEMM with DMA 0.431, NPU prefill 2125 vs GPU 7327 tok/s) is preserved
 verbatim in the private archive branch `snapshot-2026-10`; see [ARCHIVE.md](ARCHIVE.md). The numbers that
 still bind our design are already restated in ADR 0009-0013 and in `ARCHIVE.md`.
+
+---
+
+## Status board（2026-11-12，本板的更新规则见 AGENTS.md §1）
+
+| 阶段 | 状态 | done_when 证据 |
+|:--|:--|:--|
+| E0 加载器 | COMPLETE | 6 真件 GATE PASS + 16 断言（engine/README 实测表） |
+| E1a 缓存计量 + 字节不变性 | COMPLETE | 3072 单元双计划 sha256 全等；A/B 命中表（engine/README E1 节） |
+| E1b token 级不变 + 真路由 trace | BLOCKED-ON-E3 | 需要前向后端 |
+| E2 专家缓存 | IN PROGRESS | 机制数字已有（合成 trace 口径已标注），"measured" 半边等 E1b |
+| E3 TP=2 | NOT STARTED | — |
+| E4 EP 本地优先 | NOT STARTED | — |
+
+**下一条安全动作**：E3-min（单机 ggml/llama.cpp 适配切片 + olMoE 前向 + 路由 trace dump）——待管理员指令开工。
+禁止重复运行：主库历史上任何 filter-repo / force-push（除非按 AGENTS.md §3.4 重新审批并复走 ADR 0014 闸门）。
