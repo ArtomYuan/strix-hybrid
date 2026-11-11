@@ -54,14 +54,21 @@ git checkout snapshot-2026-10    # 2026-10-30 结题时的原样状态（174 提
 旧副本（任何在 2026-11-10 之前克隆过本库的机器）**必须删除后重新 clone**，
 否则一次 `git push` 就会把未脱敏的旧历史推回公开库。
 
-## 可见性状态（2026-11-10 08:5x）：临时 private
+## 可见性状态（2026-11-11 20:5x）：已换壳，本库公开且从未有过脏对象
 
-止血措施已执行：本库临时设为 **private**。原因不是内容问题，而是 GitHub 端处置——
-历史重写并 GC 之后（库存储已从 2616 KB 降到 462 KB、新克隆里已无旧对象），
-按旧 commit SHA 的读取仍对**外部人**开放（`/commits/<旧sha>`、`/contents/bench/evidence?ref=<旧sha>`、
-`raw.githubusercontent.com/…/<旧sha>/docs/REDACTION.md`、`codeload.github.com/…/tar.gz/<旧sha>` 均 200，
-最后一条等于把旧工作树整包 1 975 728 B 递出去）。翻 private 后同一批端点外部全部 404（实测），
-owner 侧按 SHA 仍 200，直到 GitHub 完成对象级清除。
+**本库 `strix-hybrid` 现在是 public——但它是一个全新的壳**（原名 `strix-hybrid-new`）：
+引擎内容以**完全相同的 SHA**（master `92baad7`、tags `engine-base-2026-11`/`v0.2.0`/`v0.3.0`）从旧壳整体搬运而来，
+旧壳随即改名 `strix-hybrid-removal-queue`（private）并被顶名替换。换壳后实测：
 
-**设回 public 的条件**：GitHub 支持确认对象已清除（或我们实测 owner 侧那四条也返回 404）之后再设回。
-在那之前不要设回——设回即等于把那四条路重新打开。
+- 本库全历史（111 提交）复扫：内网地址/主机名/账号/家目录/凭据 **0 命中**；
+- 按旧 head SHA（`ba68a443…`）读本库：API 422/404、raw 404、codeload 404——**旧对象在这个库里根本不存在**，无论谁读；
+- 全新匿名克隆实测：111 提交、92 文件、E0 单测 OK——功能完整。
+
+那批 GitHub 未清除的不可达旧对象，现在全部封在 `strix-hybrid-removal-queue` 这个 private 壳里，
+对外不可读。处置它只需要在浏览器 Settings → Delete this repository 删掉该壳（API token 无删除权，实测 403），
+删与不删都不再影响本库安全性——留着它唯一的作用是作为旧历史的冷拷贝（连同两处 bundle 与私有归档库一起，恢复链条完整）。
+
+历史沿革（防混淆）：2026-11-10 本库历史重写+脱敏并强推 → GitHub 未铲不可达对象，临时把旧壳转 private 止血 →
+2026-11-11 采用「换壳+顶名」方案：新壳干净公开，脏壳隔离私有。上一版「临时 private / 等 Support 清除再翻 public」
+的前置条件即由本方案作废。
+
