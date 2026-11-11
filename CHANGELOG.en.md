@@ -10,6 +10,7 @@
 - `tools/security/scan_identifiers.py` + `make security-scan`: hard pre-push gate (identifier and credential scan, placeholder namespace whitelisted, masked output).
 
 ### Changed
+- Notice: the rules mother repository moved to `ArtomYuan/agent-governance` (private); this repository's `AGENTS.md` is a derived instance, and mother changes propagate through its §9.
 - CHANGELOG discipline takes effect: new entries go only into `[Unreleased]`; published sections are frozen (this entry is the first demonstration; v0.2.0-v0.4.0 sections were written directly under the old practice and are frozen from today).
 - Commit identity rule: author = owner, committer = agent identity, agent participation recorded via an `Assisted-by:` trailer (not `Co-authored-by`).
 

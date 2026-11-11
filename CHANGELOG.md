@@ -10,6 +10,7 @@
 - `tools/security/scan_identifiers.py` + `make security-scan`：推送前硬门禁（标识与凭据扫描，占位命名空间白名单，输出脱敏）。
 
 ### 变更
+- 知会：协作规则母本已移至 `ArtomYuan/agent-governance`（private）；本库 `AGENTS.md` 为母本派生实例，母本变更经其 §9 流程传导。
 - CHANGELOG 纪律正式生效：新条目只进 `[Unreleased]`，已发布段落冻结（本条即首条示范；此前 v0.2.0–v0.4.0 段落为当时直接落版，自本日起冻结）。
 - 提交身份规则：author=所有者，committer=Agent 身份，Agent 参与以 `Assisted-by:` trailer 记录（不用 Co-authored-by）。
 
