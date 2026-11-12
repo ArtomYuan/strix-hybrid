@@ -3,6 +3,7 @@
 # Change Log
 
 ## [Unreleased]
+- Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
 - E3-min offline pieces: `engine/backend/trace.py` (JSONL routing-trace protocol v0: validation/profile/hotness sidecar, ADR-0015 Annex A), `engine/backend/adapter.py` (runner contract: command composition only, never claims execution), `engine/cli/trace_stats.py`.

@@ -72,3 +72,13 @@ git checkout snapshot-2026-10    # 2026-10-30 结题时的原样状态（174 提
 2026-11-11 采用「换壳+顶名」方案：新壳干净公开，脏壳隔离私有。上一版「临时 private / 等 Support 清除再翻 public」
 的前置条件即由本方案作废。
 
+## 可见性状态更新（2026-11-13 06:3x）：按管理员指令转为 private
+
+- 依据：AGENTS.md §3.2（可见性变更需管理员当次显式指令）；本次指令原文："把 strix hybrid 的 GitHub 库转为私人"。
+- 执行与实测：`PATCH /repos/ArtomYuan/strix-hybrid {"private":true}` → **200**；复读 `visibility=private`、forks=0、size=546 KB；
+  匿名主页 / README raw / v0.4.0 tar 全 **404**、匿名 `info/refs` **401**；owner refs 完好（master=`b78d7e6`，tags
+  `engine-base-2026-11` / `v0.2.0` / `v0.3.0` / `v0.4.0`）。
+- 对治理结论的影响：无。旧壳（`-removal-queue`）已于 11-12 删除，`residue_probe` 判据仍为 **CLOSED**（匿名与 owner 对旧 SHA
+  均不可达）；本条只记录换壳公开之后的一次可见性变化。
+- 恢复 public 的条件（沿用 §3/§5 口径）：管理员当次指令；届时先跑 `tools/security/scan_identifiers.py` 与
+  `residue_probe`，确认全历史 0 命中后再翻。
