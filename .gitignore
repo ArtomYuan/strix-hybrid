@@ -18,3 +18,13 @@ bench/evidence/
 .gitleaksignore.local
 *.sarif
 fast_import_crash_*
+
+# 个人 agent 配置不进库（含本机路径与令牌，绝不提交）—— spec 3.0.0 layout/ignore-agent-personal（旧 R036 · must）
+.claude/settings.local.json
+.claude/settings.local.*.json
+CLAUDE.local.md
+*.local.md
+.dsh/*.local.*
+.env
+.env.*
+.venv/
