@@ -12,6 +12,7 @@
 - `.tasks/TASK-001.md`：E3A 真 trace 捕获任务卡（done_when/evidence/子卡 001a-c；status=blocked 待指令）。
 - 测试新增 7 项（共 34）：协议严格校验、measured→unit uid 映射、measured hotness 贯通 plan/cache、adapter 契约不越权（项数以 `make engine-test` 的输出为准）。
 - `AGENTS.md`：人与 Agent 共用的协作规则（启动/收尾顺序、修改边界、不可逆操作审批清单、身份与归属、安全基线、完成判定、交接契约、门禁位置、元规则）。
+- 协作入口六件：`.github/CODEOWNERS`、`.github/PULL_REQUEST_TEMPLATE.md`、`.github/ISSUE_TEMPLATE/{bug,feature}.yml` + `config.yml`、`SECURITY.md`、`CONTRIBUTING.md`，对应 `R011` / `R012` / `R013` / `R020` / `R010`；`docs/INDEX.md` 治理节补两个入口。PR 模板里含 agent 参与声明与「怎么回滚」两节（`R048` / `R049`）。
 - `docs/HANDOFF.template.md`：交接快照字段模板（实例只存内网 docs 树，不进公开库）。
 - `tools/security/scan_identifiers.py` + `make security-scan`：推送前硬门禁（标识与凭据扫描，占位命名空间白名单，输出脱敏）。
 

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 安全漏洞（私密上报）
+    url: https://github.com/ArtomYuan/strix-hybrid/security/advisories/new
+    about: 不要开公开 issue —— 那等于提前公布利用说明。走私密通道，见 SECURITY.md。
+  - name: 先读协作边界
+    url: https://github.com/ArtomYuan/strix-hybrid/blob/master/AGENTS.md
+    about: 修改边界、不可逆操作审批、身份与归属、安全基线都在 AGENTS.md。
