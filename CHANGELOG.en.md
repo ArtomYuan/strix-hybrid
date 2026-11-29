@@ -3,21 +3,21 @@
 # Change Log
 
 ## [Unreleased]
+- Visibility: restored to **public** by owner instruction on 2026-11-29; before the change an identifier scan (106 working-tree files plus full history: 312 blobs / 117 commits / commit messages, 0 hits) and a stale-object probe (`ba68a44`, `320e462`, `1f4c81b` all 422) were run. A `protect-master` ruleset went live the same day: pull request required, 0 approvals, squash only, no force-push, no branch deletion, linear history, empty `bypass_actors` — **direct pushes to `master` are closed**.
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- `docs/adoption.md`: adoption record for `agent-ready-repo-spec` **3.0.0** — target level L2, a landing point for every decision, non-adopted items with reasons, scheduled gaps, a platform-settings table (including "who can change"), and a review date. Covers `adoption/record` (formerly `R063`) and puts written reasons on the record for deviating from R005/R043/R061.
 - E3-min offline pieces: `engine/backend/trace.py` (JSONL routing-trace protocol v0: validation/profile/hotness sidecar, ADR-0015 Annex A), `engine/backend/adapter.py` (runner contract: command composition only, never claims execution), `engine/cli/trace_stats.py`.
 - `.tasks/TASK-001.md`: E3A real-trace capture task card (done_when/evidence/subcards 001a-c; status=blocked pending owner go).
 - 4 more tests (31 total): strict protocol validation, measured→unit-uid mapping, measured hotness flowing through plan/cache, adapter boundary discipline.
-### Changed
-- ADR-0015 (backend selection and trace extraction) drafted into the repo (status=proposed; finalized when TASK-001 starts).
-
-### Added
 - `AGENTS.md`: shared working rules for humans and agents (startup/close-out order, edit boundaries, irreversible-operation approval list, identity and attribution, security baseline, definition of done, handoff contract, gate location, meta-rules).
 - `docs/HANDOFF.template.md`: field template for handoff snapshots (instances live in the intranet docs tree, never in the public repo).
 - `tools/security/scan_identifiers.py` + `make security-scan`: hard pre-push gate (identifier and credential scan, placeholder namespace whitelisted, masked output).
 
 ### Changed
+- ADR-0015 (backend selection and trace extraction) drafted into the repo (status=proposed; finalized when TASK-001 starts).
+- `.gitignore`: 9 personal agent-configuration patterns appended (`.claude/settings.local*.json`, `CLAUDE.local.md`, `*.local.md`, `.dsh/*.local.*`, `.env`, `.env.*`, `.venv/`), per `layout/ignore-agent-personal` (formerly `R036`, must) — see PR #1.
 - Notice: the rules mother repository moved to `ArtomYuan/agent-governance` (private); this repository's `AGENTS.md` is a derived instance, and mother changes propagate through its §9.
 - CHANGELOG discipline takes effect: new entries go only into `[Unreleased]`; published sections are frozen (this entry is the first demonstration; v0.2.0-v0.4.0 sections were written directly under the old practice and are frozen from today).
 - Commit identity rule: author = owner, committer = agent identity, agent participation recorded via an `Assisted-by:` trailer (not `Co-authored-by`).

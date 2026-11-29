@@ -3,21 +3,21 @@
 # 更新日志
 
 ## [Unreleased]
+- 可见性：按管理员指令于 2026-11-29 恢复 **public**；变更前跑过标识扫描（工作树 106 文件 + 全历史 312 blob / 117 提交 / 提交信息，均 0 命中）与旧对象残留探测（`ba68a44`、`320e462`、`1f4c81b` 全部 422）。同日启用 ruleset `protect-master`：必须 PR、批准数 0、只允许 squash、禁强推、禁删分支、线性历史，`bypass_actors` 为空——**`master` 直推自此关闭**。
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- `docs/adoption.md`：`agent-ready-repo-spec` **3.0.0** 采用记录——目标档位 L2、每项决定的落点、未采用项与理由、已排期缺口、平台设置表（含"谁能改"）、复审日期。对应 `adoption/record`（旧 `R063`）；同时为 R005/R043/R061 的偏离留下书面理由。
 - E3-min 离线件：`engine/backend/trace.py`（JSONL 路由 trace 协议 v0：校验/画像/hotness 侧车，ADR-0015 附件 A）、`engine/backend/adapter.py`（runner 契约，只组命令不谎称执行）、`engine/cli/trace_stats.py`。
 - `.tasks/TASK-001.md`：E3A 真 trace 捕获任务卡（done_when/evidence/子卡 001a-c；status=blocked 待指令）。
 - 测试 +4 项（共 31）：协议严格校验、measured→unit uid 映射、measured hotness 贯通 plan/cache、adapter 契约不越权。
-### 变更
-- ADR-0015（后端选型与 trace 提取）草案入库（status=proposed，随 TASK-001 开工定稿）。
-
-### 新增
 - `AGENTS.md`：人与 Agent 共用的协作规则（启动/收尾顺序、修改边界、不可逆操作审批清单、身份与归属、安全基线、完成判定、交接契约、门禁位置、元规则）。
 - `docs/HANDOFF.template.md`：交接快照字段模板（实例只存内网 docs 树，不进公开库）。
 - `tools/security/scan_identifiers.py` + `make security-scan`：推送前硬门禁（标识与凭据扫描，占位命名空间白名单，输出脱敏）。
 
 ### 变更
+- ADR-0015（后端选型与 trace 提取）草案入库（status=proposed，随 TASK-001 开工定稿）。
+- `.gitignore` 追加 9 条个人 agent 配置模式（`.claude/settings.local*.json`、`CLAUDE.local.md`、`*.local.md`、`.dsh/*.local.*`、`.env`、`.env.*`、`.venv/`），对应 `layout/ignore-agent-personal`（旧 `R036`，must）—— 见 PR #1。
 - 知会：协作规则母本已移至 `ArtomYuan/agent-governance`（private）；本库 `AGENTS.md` 为母本派生实例，母本变更经其 §9 流程传导。
 - CHANGELOG 纪律正式生效：新条目只进 `[Unreleased]`，已发布段落冻结（本条即首条示范；此前 v0.2.0–v0.4.0 段落为当时直接落版，自本日起冻结）。
 - 提交身份规则：author=所有者，committer=Agent 身份，Agent 参与以 `Assisted-by:` trailer 记录（不用 Co-authored-by）。
