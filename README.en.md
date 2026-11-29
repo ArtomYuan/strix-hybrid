@@ -37,8 +37,8 @@ the raw logs and the round-by-round process live in the archive repository.
 src/ include/         engine skeleton left over from the 2026-10 lab (.sx container loader, KV cache, NPU backend interface)
 tools/                39 lab-era tools (engine subprocess, selftest, pack/convert scripts), built for the 395 (HIP gfx1151 + XRT)
 Makefile              builds the skeleton above; the general GPU path comes from the ggml adapter layer, not from here
-engine/               E0+E1a landed: loading, placement, LRU cache metering, byte invariance + CLIs + 27 unit tests; E3-min offline pieces (backend/trace protocol + stats CLI) are in place
-docs/decisions/       ADR 0001-0014: architecture decisions and the evidence behind them (0009-0014 are the v1 readings)
+engine/               E0+E1a landed: loading, placement, LRU cache metering, byte invariance + CLIs + unit tests (read the count from `make engine-test`); E3-min offline pieces (backend/trace protocol + stats CLI) are in place
+docs/decisions/       ADRs: architecture decisions and the evidence behind them (index in docs/decisions/README.md; 0009-0014 are the v1 readings)
 docs/LESSONS.md       lab conclusions, measurement methodology, and the routes that were disproven
 ARCHIVE.md            where the experiment record went, the anchor cross-reference table, what the rewrite and redaction did
 ROADMAP.md            engine phases E0-E4, each ending in a measurable gate
@@ -49,7 +49,7 @@ ROADMAP.md            engine phases E0-E4, each ending in a measurable gate
 [ROADMAP.md](ROADMAP.md).
 
 ```bash
-make engine-test                             # 16 assertions, standard library only
+make engine-test                             # standard library only; read the pass count from the output
 python3 -m engine.cli.scan_gguf model.gguf --vram 24 --ram 96 --json plan.json
 ```
 

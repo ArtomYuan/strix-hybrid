@@ -16,6 +16,7 @@
 - `tools/security/scan_identifiers.py` + `make security-scan`: hard pre-push gate (identifier and credential scan, placeholder namespace whitelisted, masked output).
 
 ### Changed
+- `README.md` / `README.en.md`: three volatile counts now point at a **single source of truth** — the test count at `make engine-test` output, the ADR range at the `docs/decisions/README.md` index. Per `release/no-stale-numbers` (formerly `R066`): such counts stop being true after the next PR, so hard-coding them in outward-facing docs rots.
 - ADR-0015 (backend selection and trace extraction) drafted into the repo (status=proposed; finalized when TASK-001 starts).
 - `.gitignore`: 9 personal agent-configuration patterns appended (`.claude/settings.local*.json`, `CLAUDE.local.md`, `*.local.md`, `.dsh/*.local.*`, `.env`, `.env.*`, `.venv/`), per `layout/ignore-agent-personal` (formerly `R036`, must) — see PR #1.
 - Notice: the rules mother repository moved to `ArtomYuan/agent-governance` (private); this repository's `AGENTS.md` is a derived instance, and mother changes propagate through its §9.
