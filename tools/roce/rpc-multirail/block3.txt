@@ -1,5 +1,11 @@
 #ifdef GGML_RPC_RDMA
 
+// A failed memory registration is the quietest way for the second rail to vanish, so the
+// transport prints both the rlimit and the footprint it needed (see rdma_conn_setup below).
+#include <sys/resource.h>
+#include <cerrno>
+#include <cstdio>
+
 // Build a RoCE GID-shaped 16-byte target from a TCP socket's local address.
 // Used to match the socket's local IP against the kernel's GID table so that
 // a single memcmp handles IPv4, IPv4-mapped IPv6, and native IPv6 uniformly:
@@ -42,6 +48,53 @@ bool socket_t::impl::tcp_peer_closed() {
 #endif
 }
 
+// Locked memory left for one more rail, or RLIM_INFINITY. Registered memory is accounted
+// against RLIMIT_MEMLOCK, and a failed registration is the least obvious way for a second
+// rail to disappear, so both the limit and the footprint are worth printing.
+static rlim_t rdma_memlock_soft() {
+    struct rlimit rl = {};
+    if (getrlimit(RLIMIT_MEMLOCK, &rl) != 0) return 0;
+    return rl.rlim_cur;
+}
+
+// Control-plane exchange over the TCP socket. A SEND that reaches a peer whose QP has not reached
+// RTS yet is silently dropped by that HCA and only recovered by the requester's retransmission
+// timer (timeout=14 -> 67 ms, doubling per retry): measured 250-450 ms per connection on BOTH
+// sides when the second-rail descriptor went over rail 0 (e3/state/r6-srv-strace-slow.txt,
+// r6-strace.txt). The control socket is open and idle at that point on both sides, so this is
+// where a handshake belongs.
+static bool ctl_send(sockfd_t fd, const void * data, size_t size) {
+    const char * p = (const char *) data;
+    size_t done = 0;
+    while (done < size) {
+        const ssize_t n = send(fd, p + done, size - done, 0);
+        if (n <= 0) {
+            LOG_ERROR("control send failed after %zu/%zu B (errno=%d)\n", done, size, errno);
+            return false;
+        }
+        done += (size_t) n;
+    }
+    return true;
+}
+
+static bool ctl_recv(sockfd_t fd, void * data, size_t size) {
+    char * p = (char *) data;
+    size_t done = 0;
+    while (done < size) {
+        const ssize_t n = recv(fd, p + done, size - done, 0);
+        if (n < 0) {
+            LOG_ERROR("control recv failed after %zu/%zu B (errno=%d)\n", done, size, errno);
+            return false;
+        }
+        if (n == 0) {
+            LOG_ERROR("control recv: peer closed after %zu/%zu B\n", done, size);
+            return false;
+        }
+        done += (size_t) n;
+    }
+    return true;
+}
+
 // Allocate the per-rail resources. ctx/pd/ch are passed in so the second rail can borrow the
 // first one's device objects instead of opening the HCA twice.
 bool socket_t::impl::rdma_conn_setup(rdma_conn * c, struct ibv_context * ctx, struct ibv_pd * pd,
@@ -58,7 +111,11 @@ bool socket_t::impl::rdma_conn_setup(rdma_conn * c, struct ibv_context * ctx, st
     // both CQs share one completion channel, so an idle link can sleep on a single fd
     c->scq = ibv_create_cq(ctx, 16, nullptr, ch, 0);
     c->rcq = ibv_create_cq(ctx, RDMA_RX_DEPTH + 4, nullptr, ch, 0);
-    if (!c->scq || !c->rcq) return false;
+    if (!c->scq || !c->rcq) {
+        LOG_ERROR("RDMA rail %d: create_cq failed (scq=%p rcq=%p) errno=%d\n",
+                  rail, (void *) c->scq, (void *) c->rcq, errno);
+        return false;
+    }
 
     ibv_qp_init_attr qia = {};
     qia.send_cq = c->scq;
@@ -71,17 +128,45 @@ bool socket_t::impl::rdma_conn_setup(rdma_conn * c, struct ibv_context * ctx, st
     qia.cap.max_inline_data = 256;
 
     c->qp = ibv_create_qp(pd, &qia);
-    if (!c->qp) return false;
+    if (!c->qp) {
+        LOG_ERROR("RDMA rail %d: create_qp failed errno=%d (port=%d gid=%d)\n",
+                  rail, errno, port, gid_idx);
+        return false;
+    }
     c->max_inline = qia.cap.max_inline_data;
 
     c->tx_buf = aligned_alloc(4096, RDMA_SLOT);
     c->rx_buf = aligned_alloc(4096, static_cast<size_t>(RDMA_RX_DEPTH) * RDMA_SLOT);
-    if (!c->tx_buf || !c->rx_buf) return false;
+    if (!c->tx_buf || !c->rx_buf) {
+        LOG_ERROR("RDMA rail %d: buffer allocation failed (tx=%p rx=%p)\n",
+                  rail, c->tx_buf, c->rx_buf);
+        return false;
+    }
 
-    c->tx_mr = ibv_reg_mr(pd, c->tx_buf, RDMA_SLOT, IBV_ACCESS_LOCAL_WRITE);
-    c->rx_mr = ibv_reg_mr(pd, c->rx_buf, static_cast<size_t>(RDMA_RX_DEPTH) * RDMA_SLOT,
+    const size_t tx_bytes = RDMA_SLOT;
+    const size_t rx_bytes = static_cast<size_t>(RDMA_RX_DEPTH) * RDMA_SLOT;
+    errno = 0;
+    c->tx_mr = ibv_reg_mr(pd, c->tx_buf, tx_bytes, IBV_ACCESS_LOCAL_WRITE);
+    const int tx_errno = errno;
+    errno = 0;
+    c->rx_mr = ibv_reg_mr(pd, c->rx_buf, rx_bytes,
                           IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
-    if (!c->tx_mr || !c->rx_mr) return false;
+    const int rx_errno = errno;
+    if (!c->tx_mr || !c->rx_mr) {
+        const rlim_t lim = rdma_memlock_soft();
+        char limbuf[32];
+        if (lim == RLIM_INFINITY) {
+            std::snprintf(limbuf, sizeof(limbuf), "unlimited");
+        } else {
+            std::snprintf(limbuf, sizeof(limbuf), "%llu", (unsigned long long) lim);
+        }
+        LOG_ERROR("RDMA rail %d: reg_mr failed (tx=%zu B errno=%d, rx=%zu B errno=%d, "
+                  "this rail needs %zu B; RLIMIT_MEMLOCK soft=%s) -- raise the limit or lower "
+                  "RDMA_RX_DEPTH, otherwise this rail silently disappears\n",
+                  rail, tx_bytes, c->tx_mr ? 0 : tx_errno, rx_bytes, c->rx_mr ? 0 : rx_errno,
+                  tx_bytes + rx_bytes, limbuf);
+        return false;
+    }
     return true;
 }
 
@@ -216,6 +301,17 @@ bool socket_t::impl::rdma_probe_rail2() {
     if (ibv_query_device(rdma->ctx, &da) != 0) return false;
     if (da.phys_port_cnt < 2) return false;
 
+    {
+        const rlim_t lim = rdma_memlock_soft();
+        char limbuf[32];
+        if (lim == RLIM_INFINITY) std::snprintf(limbuf, sizeof(limbuf), "unlimited");
+        else std::snprintf(limbuf, sizeof(limbuf), "%llu", (unsigned long long) lim);
+        LOG_DBG("[%s] ports=%u memlock soft=%s, per rail needs %zu B, two rails %zu B\n",
+                __func__, da.phys_port_cnt, limbuf,
+                (size_t) RDMA_SLOT + (size_t) RDMA_RX_DEPTH * RDMA_SLOT,
+                2 * ((size_t) RDMA_SLOT + (size_t) RDMA_RX_DEPTH * RDMA_SLOT));
+    }
+
     uint32_t primary_ip = 0;
     {
         ibv_gid g = {};
@@ -241,6 +337,7 @@ bool socket_t::impl::rdma_probe_rail2() {
             c->owns_pd  = false;
             c->owns_ch  = false;
             if (!rdma_conn_setup(c.get(), rdma->ctx, rdma->pd, rdma->ch, p, i, pa.active_mtu, 1)) {
+                LOG_WARN("second rail setup failed on port %d gid %d, staying on rail 0\n", p, i);
                 continue;
             }
             ibv_gid lg = {};
@@ -259,7 +356,8 @@ bool socket_t::impl::rdma_probe_rail2() {
             return true;
         }
     }
-    LOG_DBG("[%s] no second rail found on this device\n", __func__);
+    LOG_INFO("second rail unavailable: no other ACTIVE port of this HCA exposes a distinct "
+             "RoCE v2 IPv4 GID (primary port=%d)\n", rdma->port);
     return false;
 }
 
@@ -397,8 +495,8 @@ bool socket_t::impl::rdma_poll(rdma_conn * c, struct ibv_cq * cq, struct ibv_wc 
     }
 }
 
-// Receive from whichever rail has a completion. Chunks are emitted one at a time and consumed
-// strictly in order, so "any rail" is always exactly one rail: no reorder buffer is needed.
+// Receive from whichever rail has a completion. As of the seq-ordering fix this only picks the
+// next frame to hand to rx_next_frame(); the ordered stream itself is assembled there.
 bool socket_t::impl::rdma_poll_any(rdma_conn ** out, struct ibv_wc * wc) {
     rdma_conn * rails[2] = { rdma.get(), rdma2 ? rdma2.get() : nullptr };
     const int nrails = rails[1] && use_rail2 ? 2 : 1;
@@ -612,28 +710,74 @@ bool socket_t::impl::framed_send(const void * data, size_t size) {
     return true;
 }
 
+// Take the next frame in seq order, parking anything that arrives early.
+//
+// One rail is a single FIFO and needs no reordering. Two rails are two completion queues that
+// rdma_poll_any() scans in a fixed order (rail 0 first), while the sender alternates writes
+// between them and only waits for the send completion -- i.e. for the peer's HCA to take the
+// message into a posted slot, not for the peer to consume it. Any hiccup on the receiving side
+// therefore leaves the rail 0 queue ahead of the rail 1 queue and the payloads interleave:
+// measured with GGML_RPC_STRIPE=1, a 80.60 MiB SET_TENSOR desyncs and a GET_DEVICE_MEMORY
+// response size comes back as 128693673984 instead of 16 (e3/state/r6-3rounds-stripe.txt).
+//
+// A frame that is early is parked (its slot stays un-reposted, which is what holds the sender
+// back) and the expected one is polled for next. The sender never has more than RDMA_RX_DEPTH
+// messages outstanding, so the expected frame is always already on the wire.
+bool socket_t::impl::rx_next_frame() {
+    for (;;) {
+        for (int i = 0; i < rx_parked_n; i++) {
+            if (rx_parked[i].seq != rx_seq_next) continue;
+            rdma_conn * c    = rx_parked[i].c;
+            const int   slot = rx_parked[i].slot;
+            const size_t len = rx_parked[i].len;
+            rx_parked[i] = rx_parked[--rx_parked_n];
+            c->rx_cur = slot;
+            c->rx_off = RDMA_HDR;
+            c->rx_len = RDMA_HDR + len;
+            rx_active = c;
+            return true;
+        }
+
+        rdma_conn * c = nullptr;
+        struct ibv_wc wc;
+        if (!rdma_poll_any(&c, &wc)) return false;
+
+        const int slot = (int) wc.wr_id;
+        rdma_frame h = {};
+        memcpy(&h, c->rx_slot(slot), RDMA_HDR);
+        if (h.magic != RDMA_FRAME_MAGIC || h.len > RDMA_CHUNK || RDMA_HDR + h.len > wc.byte_len) {
+            LOG_ERROR("RDMA frame desync on rail %d: magic=0x%x len=%u byte_len=%u seq=%u "
+                      "(expected seq %u, %d parked)\n",
+                      c->rail, h.magic, h.len, wc.byte_len, h.seq, rx_seq_next, rx_parked_n);
+            return false;
+        }
+        if (h.seq == rx_seq_next) {
+            c->rx_cur = slot;
+            c->rx_off = RDMA_HDR;
+            c->rx_len = RDMA_HDR + h.len;
+            rx_active = c;
+            return true;
+        }
+        if (h.seq < rx_seq_next || rx_parked_n >= RDMA_RX_DEPTH - 1) {
+            LOG_ERROR("RDMA frame out of sequence on rail %d: seq=%u, expected %u, %d parked "
+                      "(giving up, the stream cannot be resynchronised)\n",
+                      c->rail, h.seq, rx_seq_next, rx_parked_n);
+            return false;
+        }
+        rx_parked[rx_parked_n].c    = c;
+        rx_parked[rx_parked_n].slot = slot;
+        rx_parked[rx_parked_n].len  = h.len;
+        rx_parked[rx_parked_n].seq  = h.seq;
+        rx_parked_n++;
+    }
+}
+
 bool socket_t::impl::framed_recv(void * data, size_t size) {
     uint8_t * dst = (uint8_t *) data;
     size_t rem = size;
     while (rem > 0) {
         if (rx_active == nullptr) {
-            rdma_conn * c = nullptr;
-            struct ibv_wc wc;
-            if (!rdma_poll_any(&c, &wc)) return false;
-
-            const int slot = (int) wc.wr_id;
-            rdma_frame h = {};
-            memcpy(&h, c->rx_slot(slot), RDMA_HDR);
-            if (h.magic != RDMA_FRAME_MAGIC || h.len > RDMA_CHUNK ||
-                RDMA_HDR + h.len > wc.byte_len) {
-                LOG_ERROR("RDMA frame desync on rail %d: magic=0x%x len=%u byte_len=%u\n",
-                          c->rail, h.magic, h.len, wc.byte_len);
-                return false;
-            }
-            c->rx_cur  = slot;
-            c->rx_off  = RDMA_HDR;
-            c->rx_len  = RDMA_HDR + h.len;
-            rx_active  = c;
+            if (!rx_next_frame()) return false;
         }
 
         size_t got = std::min(rem, rx_active->rx_len - rx_active->rx_off);
@@ -644,6 +788,7 @@ bool socket_t::impl::framed_recv(void * data, size_t size) {
             if (!rx_active->post_rx(rx_active->rx_cur)) return false;
             rx_active->rx_cur = -1;
             rx_active = nullptr;
+            rx_seq_next++;
         }
 
         dst += got;

@@ -98,3 +98,50 @@ An earlier single-run comparison that showed a 3x difference was noise: identica
 varied 3.4x run to run, so single runs are not usable for this comparison.
 
 Evidence: `e3/artifacts/rpc-multirail.md`; patch and applier in `tools/roce/rpc-multirail/`.
+
+## Addendum 2 — the second rail was never up, and the control plane was slow (2026-11-30, round 6)
+
+Re-running the *round-5 final build* (`RDMA_RX_DEPTH = 24`) against both rails turned up two defects
+in the wiring, one of them invalidating what the addendum above claimed.
+
+**1. The server side never had a second rail.** A's `RLIMIT_MEMLOCK` is 8 MiB (`ulimit -Hl` is the
+same, so it cannot be raised without root); B's is unlimited. At 24 recv slots a rail registers
+262,160 B tx + 6,291,840 B rx = 6,554,000 B, so the *second* registration of the process needs
+13,108,000 B and `ibv_reg_mr` fails with ENOMEM. `rdma_conn_setup()` only returned `false` and
+`rdma_probe_rail2()`'s `continue` swallowed it, leaving the misleading "no second rail found on this
+device" — measured 13/13 connections on the server, while the client reported 13/13 second rails.
+The claim "both rails active on 9/9 connections on both machines" was true only for the client.
+
+**Decided:** 8 recv slots per rail (2,359,440 B, 4,718,880 B for two rails — 56% of the limit).
+The wire protocol never has more than one message in flight because `framed_send` waits for each
+send completion, so a deeper ring bought nothing. Every resource-failure path now logs its errno and
+the process' `RLIMIT_MEMLOCK`, and `probe_rail2()` logs its footprint before deciding.
+
+**2. The control-plane descriptor raced the peer's QP.** The 24-byte rail-2 descriptor went over
+rail 0 RDMA, immediately after local activation. A SEND that reaches a peer whose QP is not yet in
+RTS is dropped and only recovered by the requester's retransmission timer (`timeout = 14` → 67 ms,
+doubling): 250–450 ms per connection on both sides, 13 connections, wall clock 2.3 s → 7.4–10.0 s.
+
+**Decided:** exchange the descriptor over the TCP control socket. Both peers reach that point only
+after the HELLO exchange with nothing else queued, and only when both advertised `RDMA_CAP_RAIL2`,
+so this changes nothing for an unpatched peer. Measured after: ~20 ms per connection, wall clock
+2.28–2.67 s, 13/13 connections `RDMA(2 rails)` on both ends, zero error lines.
+
+**3. Arrival order is not send order.** Two rails are two completion queues and
+`rdma_poll_any()` scans them in a fixed order, while the sender only waits for the send completion
+(the peer's HCA taking the message, not the peer consuming it). The receiver now reassembles by the
+frame `seq` and parks early frames, holding their slots back as back-pressure. A receiver that
+consumed in arrival order silently interleaved payloads: a striped `GET_DEVICE_MEMORY` response size
+came back as 128693673984 instead of 16.
+
+**Still broken: striping.** With `GGML_RPC_STRIPE=1`, a 80.60 MiB `SET_TENSOR` desyncs in 3/3 runs.
+The failure is now explicit (`RDMA frame out of sequence on rail 0: seq=28, expected 13, 7 parked`
+on the receiver, `RDMA send failed on rail 1` on the sender) instead of silent corruption, and it
+points at rail 1 going quiet mid-transfer while the sender's completion said the frame landed. The
+transport never calls `ibv_get_async_event`, so a fatal QP/CQ event on a rail is currently
+invisible — that is the next thing to fix. Striping remains opt-in and must not be described as
+working; the default (two rails up, payload on the arrival rail) is what is verified.
+
+Evidence: `e3/artifacts/rpc-multirail.md` §9; `e3/state/r6-mr2-a.txt` (ENOMEM), `r6-mr2-b.txt`,
+`r6-a-srv-dual.txt`, `r6-3rounds-dual-fixed.txt`, `r6-strace.txt`, `r6-srv-strace-slow.txt`,
+`r6-3rounds-stripe.txt`, `r6-3rounds-stripe2.txt`.

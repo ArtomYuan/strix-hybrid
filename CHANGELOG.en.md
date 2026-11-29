@@ -35,7 +35,26 @@
 - `docs/HANDOFF.template.md`: field template for handoff snapshots (instances live in the intranet docs tree, never in the public repo).
 - `tools/security/scan_identifiers.py` + `make security-scan`: hard pre-push gate (identifier and credential scan, placeholder namespace whitelisted, masked output).
 
+### Fixed
+- `tools/roce/rpc-multirail/`: **the second rail had never come up on the server side** — one rail registers
+  6.55 MB, two need 13.1 MB, which exceeds the default 8 MiB `RLIMIT_MEMLOCK`, so the second `ibv_reg_mr`
+  returned ENOMEM and `continue` swallowed the failure (leaving "no second rail found", which reads like the
+  hardware has no second port). Recv slots drop from 24 to 8 (4.72 MB for both rails), and every resource
+  failure now logs its errno and the process limit. Measured: 13/13 connections report `RDMA(2 rails)` on both
+  ends afterwards.
+- `tools/roce/rpc-multirail/`: the 24-byte rail-2 descriptor now travels over the TCP control socket instead of
+  the freshly activated rail 0. Under RC a message that arrives before the peer's QP reaches RTS is dropped and
+  only recovered by the ack-timeout retransmission (67 ms, doubling), costing 250–450 ms per connection.
+  Measured: wall clock 7.4–10.0 s → 2.28–2.67 s, per-connection setup ~540 ms → ~20 ms.
+- `tools/roce/rpc-multirail/`: the receiver reassembles by frame `seq` and holds early frames' slots as
+  back-pressure. Two rails are two completion queues scanned in a fixed order, so arrival order is not send
+  order; consuming in arrival order interleaves payloads (measured: an 8-byte response size read as
+  128693673984).
+
 ### Changed
+- ADR-0018 gains a second addendum (2026-11-30, round 6): the memlock root cause, the TCP control plane, the
+  `seq` reassembly, and a correction to the previous addendum's "both rails active on 9/9 connections on both
+  machines" — that held for the client only. Striping is still marked unusable.
 - ADR-0018 gains an "RPC wiring" addendum (2026-11-30): the `ib_port = 1` gap, the negotiated second rail that
   does not change the wire format, and "over three repeats RDMA wins only on `avg_sync`, 0.49 to 0.43 ms, with
   throughput equal to TCP" — a 3x difference seen in a single run earlier was retracted.

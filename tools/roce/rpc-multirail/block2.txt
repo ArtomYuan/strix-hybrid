@@ -15,6 +15,7 @@
     bool framed_send(const void * data, size_t size);
     bool framed_recv(void * data, size_t size);
     bool framed_emit(rdma_conn * c, const uint8_t * src, size_t len, uint32_t seq);
+    bool rx_next_frame();
     rdma_conn * rail_for_chunk();
     bool tcp_peer_closed();
     bool rdma_poll(rdma_conn * c, struct ibv_cq * cq, struct ibv_wc * wc);
@@ -29,5 +30,17 @@
     bool     framed    = false;   // both sides speak the header+payload framing
     bool     use_rail2 = false;   // rail 1 activated and usable
     uint32_t send_seq  = 0;       // chunk counter, also drives the rail alternation
+
+    // Two rails are two completion queues polled in a fixed order, so a frame can be polled out of
+    // sequence; frames are parked here until their seq comes up (see rx_next_frame()).
+    struct rx_frame_ref {
+        rdma_conn * c    = nullptr;
+        int         slot = -1;
+        size_t      len  = 0;   // payload bytes, header excluded
+        uint32_t    seq  = 0;
+    };
+    rx_frame_ref rx_parked[RDMA_RX_DEPTH];
+    int          rx_parked_n = 0;
+    uint32_t     rx_seq_next = 0;  // seq this socket expects next
 #  endif
 #endif // GGML_RPC_RDMA

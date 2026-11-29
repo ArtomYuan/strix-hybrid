@@ -10,7 +10,14 @@ using rdma_gid_t = std::array<uint8_t, RDMA_GID_SIZE>;
 static constexpr size_t RDMA_HDR        = 16;
 static constexpr size_t RDMA_CHUNK      = 256 * 1024;   // payload bytes per send
 static constexpr size_t RDMA_SLOT       = RDMA_CHUNK + RDMA_HDR;
-static constexpr int    RDMA_RX_DEPTH   = 24;            // pre-posted recv slots per rail (6.3 MiB)
+// Pre-posted recv slots per rail. The wire protocol never has more than one message in flight
+// (framed_send waits for each send completion before posting the next), so a deep ring buys
+// nothing -- but it costs locked memory, and that budget is the difference between one rail and
+// two: at depth 24 a single socket registers 262160 B + 24*262160 B per rail, i.e. 13.1 MB for
+// two rails, and a host with the default RLIMIT_MEMLOCK of 8 MiB fails the second rail's
+// registration with ENOMEM. Measured on 395-A: depth 8 -> both rails fit (4.7 MB), depth 24 ->
+// "no second rail found on this device" on every connection (r6-mr2-a.txt).
+static constexpr int    RDMA_RX_DEPTH   = 8;             // pre-posted recv slots per rail (2.1 MiB)
 static constexpr uint32_t RDMA_FRAME_MAGIC = 0x524d4131u; // "RMA1"
 // keep polling the CQ for this long after the last activity, then sleep until the next completion
 static constexpr auto   RDMA_SPIN_TIME  = std::chrono::milliseconds(100);

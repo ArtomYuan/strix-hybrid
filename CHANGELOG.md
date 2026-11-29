@@ -28,7 +28,21 @@
 - `docs/HANDOFF.template.md`：交接快照字段模板（实例只存内网 docs 树，不进公开库）。
 - `tools/security/scan_identifiers.py` + `make security-scan`：推送前硬门禁（标识与凭据扫描，占位命名空间白名单，输出脱敏）。
 
+### 修复
+- `tools/roce/rpc-multirail/`：**第二条 rail 在 server 侧从来没起来过**——一条 rail 注册 6.55 MB，两条 13.1 MB
+  超过默认 8 MiB `RLIMIT_MEMLOCK`，第二次 `ibv_reg_mr` 回 ENOMEM 且失败被 `continue` 吞掉（只剩一句
+  「no second rail found」，看起来像硬件没有第二个 port）。接收槽从 24 降到 8（两条 rail 4.72 MB），
+  并把每一处资源创建失败改成带 errno 与 rlimit 的日志。实测：改后两端 13/13 连接 `RDMA(2 rails)`。
+- `tools/roce/rpc-multirail/`：24 B rail-2 描述符改走 TCP 控制套接字，不再走刚激活的 rail0 RDMA ——
+  RC 下对端 QP 未到 RTS 时早到的报文被丢，只能等 ack 超时重传（67 ms 起按次翻倍），每次连接多 250–450 ms。
+  实测墙钟 7.4–10.0 s → 2.28–2.67 s，连接建立间隔 ~540 ms → ~20 ms。
+- `tools/roce/rpc-multirail/`：接收端按帧 `seq` 重排并保留乱序帧的槽位作为背压。两条 rail 是两个完成队列、
+  扫描顺序固定，到达顺序不等于发送顺序；按到达顺序消费会把载荷交错（实测把 8 B 的响应长度读成
+  128693673984）。
+
 ### 变更
+- ADR-0018 追加第二条 addendum（2026-11-30 round 6）：memlock 根因、控制面走 TCP、按 `seq` 重排，
+  以及修正前一条 addendum 里「两端 9/9 双 rail」的结论——那条只对 client 成立。分条仍标明不可用。
 - ADR-0018 追加「RPC wiring」小节（2026-11-30）：记录 `ib_port = 1` 的缺口、扩容而不改 wire 格式的协商方式，
   以及「三次重复下 RDMA 只赢在 `avg_sync` 0.49→0.43 ms，吞吐与 TCP 相同」——中途单次测量得出的 3× 差已撤回。
 - `docs/INDEX.md`：新增「我想知道这个库是怎么被管理的」一节，指向 `AGENTS.md`、`docs/adoption.md`、`ARCHIVE.md`、`ROADMAP.md` —— 治理文档此前在索引里没有入口。
