@@ -1,0 +1,31 @@
+# 行尾与二进制判定（layout/gitattributes，旧 R016）
+#
+# 仓库里的 blob 一直是 LF（114 个文件），这份文件把它写死：
+# 免得 Windows 上 core.autocrlf 的差异在 diff 里变成整文件改动。
+# 只声明，不重归一化 —— 没有跑 git add --renormalize，历史不动。
+
+* text=auto eol=lf
+
+*.py       text eol=lf
+*.cpp      text eol=lf
+*.h        text eol=lf
+*.hip      text eol=lf
+*.md       text eol=lf
+*.yml      text eol=lf
+*.yaml     text eol=lf
+*.json     text eol=lf
+*.sh       text eol=lf
+*.toml     text eol=lf
+Makefile   text eol=lf
+
+# 二进制：不做行尾归一化，也不要在 diff 里展开
+*.gguf     binary
+*.xclbin   binary
+*.xsa      binary
+*.png      binary
+*.jpg      binary
+*.ico      binary
+*.so       binary
+*.o        binary
+*.tar.gz   binary
+*.zip      binary
