@@ -16,7 +16,7 @@
 | 文档 | 内容 |
 |:--|:--|
 | [`AGENTS.md`](../AGENTS.md) | 人与 Agent 共用的协作规则：修改边界、不可逆操作审批清单、身份与归属、安全基线、门禁位置 |
-| [`adoption.md`](adoption.md) | `agent-ready-repo-spec` 3.0.0 采用记录：目标档位、未采用项与理由、平台设置（含"谁能改"）、复审日期 |
+| [`adoption.md`](adoption.md) | `agent-ready-repo-spec` 3.1.0 采用记录：目标档位、未采用项与理由、平台设置（含"谁能改"）、复审日期 |
 | [`ARCHIVE.md`](../ARCHIVE.md) | 实验记录外移的去处、锚点对照、历史重写与脱敏做了什么 |
 | [`ROADMAP.md`](../ROADMAP.md) | 引擎阶段 E0–E4 与各阶段闸门 |
 | [`CONTRIBUTING.md`](../CONTRIBUTING.md) | 贡献流程：分支模型、提交格式、PR 流程、评审响应时间 |

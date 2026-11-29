@@ -2,8 +2,9 @@
 
 > 本文件是 `adoption/record`（旧 `R063`）要求的采用记录，载体在**被管理的仓库内**——写在别处等于没写。
 > 结构照 `agent-ready-repo-spec` 的 `templates/adoption.md.tmpl`；规范只提供选项，**决定与理由记在这里**。
+> 每个"采用"都必须有落点；没有落点的决定等于没采用。
 
-- **specVersion**：3.0.0（55 条判据 / 8 板块，ADR-0009 无检查器）
+- **specVersion**：3.1.0（55 条判据 / 8 板块）。3.0.0 → 3.1.0 只新增 `spec/audit-prompt.md`，**判据零变化**；本记录于 2026-11-29 按 3.1.0 重签。
 - **采用日期**：2026-11-29
 - **决策人**：@ArtomYuan
 - **目标档位**：L2
@@ -13,46 +14,49 @@
 
 | # | 决定 | 选择 | 落点（缺了就不算采用） |
 |:--|:--|:--|:--|
-| 1 | 目标档位 | L2 | 本文件 + 按 `spec/rules/README.md` 逐条对表 |
-| 2 | PR 门禁 | 必须 PR；批准数 0；只允许 squash | ruleset `protect-master`（id `28331214`，`~DEFAULT_BRANCH`） |
+| 1 | 目标档位 | **L2**（@ArtomYuan 2026-11-29 确认；L1 只差一条偏离但放弃"可追溯"，L3 的"可拒绝"目前只有人工批准） | 本文件 + 按 `spec/rules/README.md` 逐条对表 |
+| 2 | PR 门禁 | 必须 PR；批准数 0（**平台不强制**，流程上由 @ArtomYuan 批准）；只允许 squash | ruleset `protect-master`（id `28331214`） |
 | 3 | 管理员是否可绕过 | 不允许 | 同 ruleset：`bypass_actors: []`、`current_user_can_bypass: never` |
 | 4 | 必需检查 | 无（本库不设 CI，见「未采用」） | ruleset 不含 `required_status_checks` |
-| 5 | 提交规范 | 仅文档约定，无 commitlint | `AGENTS.md` 的「提交约定」一节 |
-| 6 | agent 归属 | author=人 / committer=Agent / `Assisted-by:` trailer；**不用** `Co-authored-by` | `AGENTS.md` §4 |
+| 5 | 提交规范 | 仅文档约定，无 commitlint | `AGENTS.md` §12 |
+| 6 | 提交身份 | `KujiraAgent[bot] <357582985+KujiraAgent[bot]@users.noreply.github.com>`；人类署名走正文 `Co-authored-by:` | `AGENTS.md` §15 |
 | 7 | agent 指令形态 | 单根 `AGENTS.md`，无平台级指令文件 | `AGENTS.md` |
 | 8 | 权限基线 | 不适用：本库无仓内共享工具配置文件 | 见「未采用」 |
-| 9 | 硬约束形态 | 本地门禁（`make engine-test` / `make security-scan`）+ GitHub ruleset | `Makefile`、`AGENTS.md` §8、ruleset |
-| 10 | 文档集 | README（双语）/ LICENSE / CHANGELOG（双语）/ ADR / ARCHIVE / ROADMAP | 对应文件本身 |
-| 11 | 平台设置 | 见「设置」节 | 本文件 |
+| 9 | 硬约束形态 | 本地门禁（`make engine-test` / `make security-scan`）+ GitHub ruleset | `Makefile`、`AGENTS.md` §11、ruleset |
+| 10 | 文档集 | README（双语）/ LICENSE + NOTICE / CHANGELOG（双语）/ ADR / ARCHIVE / ROADMAP / CONTRIBUTING / SECURITY | 对应文件本身 |
+| 11 | 发布物 | 每个版本 tag + Release 页（四节正文 + 升号理由） | `releases/tag/v0.2.0` 起的 3 个 Release 页 |
+| 12 | 平台设置 | 见「设置」节 | 本文件 |
 
 ## 未采用
 
 > 写清「不做」与「为什么」。不写，下一个人会当成漏了，然后顺手补错。
+> **本节每条都是某个未满足的 `should` 的书面理由**——即符合性声明的条件 2。
 
-- **CI workflow**（`settings/ci-exists` R005、`settings/required-check-names` R043、`settings/workflow-permissions` R061）
-  —— 家族规范 §8「GitHub 不存 workflows」，门禁本地化。
-  **代价已认**：PR 上没有可拒绝 agent 的机器依据，ruleset 的必需检查只能留空。
-  **恢复路径**：开始接受外部协作或需要第三方复核时，先加一个只读、无 secrets、Action 固定到 40 位 SHA 的 workflow，再补一条 ADR 说明这次例外。
-- **CODE_OF_CONDUCT**（`documents/code-of-conduct` R021）—— 单人维护，不收外部贡献。
-- **commitlint**（`governance/commit-lint-carrier` R028）—— 无自动生成 CHANGELOG 的需求；格式由 `AGENTS.md` 约束。
-- **共享工具配置文件 / `permissions.deny`**（R024 / R026）—— 本库没有仓内的工具配置文件（Agent 配置在设备上）。
-  **条件一旦成立（引入仓内配置），这两条立即生效**：文件必须提交、`deny` 必须非空。
-- **`require_extra_approval_for_unattributed_changes`** —— ruleset 里**显式设为 `false`**。
-  GitHub 新建 ruleset 默认 `true`，而本库的 PR 多为 Agent 代提交（`committer: DSH Agent`），单人维护下没人能点第二次批准，开着等于把 PR 永久锁死。
-  **恢复路径**：有第二位复核人时打开。
+- **CI workflow（`settings/ci-exists`，旧 `R005`）** —— 家族规范 `AGENTS.md` §8「GitHub 不存 workflows」，门禁全部在本地（`make engine-test` / `make security-scan`）。
+  **代价已认**：PR 上没有可拒绝 agent 的机器依据，检查只能靠人在本地跑。
+  **恢复路径**：开始接受外部协作、或需要第三方复核时，先立 ADR，再加一个只读、无 secrets、Action 固定到 40 位 SHA 的 workflow。
+- **ruleset 里的必需检查（`settings/main-protection`，旧 `R060` 的「必需检查」一项）** —— 没有 CI 就没有检查名可填。该 ruleset 的其余四项（必须 PR / 禁强推 / 禁删分支 / 线性历史）已生效。
+  **代价已认**：测试红了不会挡住合并。
+  **恢复路径**：同 R005——先有 workflow，再把 job 名从下拉里选进 `required_status_checks`（顺序：先加 job → 改 ruleset → 下个 PR 删旧 job）。
+- **治理面的独立 owner（`governance/owner`，旧 `R044`）** —— 单人维护：`.github/CODEOWNERS` 四行全部指向 `@ArtomYuan`；`Require review from Code Owners` 未开（单人库会把 bot 提的 PR 永久锁在"缺一次批准"）。
+  **恢复路径**：出现第二位人类维护者时，把 `/AGENTS.md`、`/.github/` 指给第二人并打开该开关。
+- **CODE_OF_CONDUCT（`documents/code-of-conduct`，旧 `R021`）** —— 单人维护，不收外部贡献。
+- **commitlint（`governance/commit-lint-carrier`，旧 `R028`）** —— 无自动生成 CHANGELOG 的需求；格式由 `AGENTS.md` §12 约束。
+- **共享工具配置文件 / `permissions.deny`（`R024` / `R026`）** —— 本库没有仓内的工具配置文件（Agent 配置在设备上）。**条件一旦成立（引入仓内配置），这两条立即生效**：文件必须提交、`deny` 必须非空。
+- **`require_extra_approval_for_unattributed_changes`** —— ruleset 里**显式设为 `false`**（GitHub 默认 `true`；单人库 + bot 代提交会把 PR 永久锁死）。有第二位复核人时再打开。
 
-## 已排期的缺口（是「还没做」，不是「不采用」）
+## 本轮落地（2026-11-29）
 
-| 判据 | 现状 | 计划 |
-|:--|:--|:--|
-| R031 命令节 / R032 禁区节 / R041 提交约定 / R042 语言 / R045 不可信输入 | `AGENTS.md` 缺这五节 | 下一个 PR 一次补完（属 §9 协议文档，避免二次触碰） |
-| R037 `AGENTS.md` 引用失效 | `docs/decisions/0014` 缺 `.md`；`/home/user` 占位写法 | 与上一条同批 |
-| R066 过期计数 | `README.md` / `README.en.md` 三处：27 项单测→**34**、16 项断言→**34**、ADR 0001–0014→**0001–0015** | 与文档改名同批，并改成指向唯一事实源 |
-| R022 / R023 / R038 | `docs/INDEX.md`（大小写）、`docs/decisions/`（规范认 `docs/adr/`） | 一次 `git mv` + 约 35 处引用同步 |
-| R064 / R065 / R067 / R070 | 4 个 tag、**0 个 Release 页**；版本节无「升了哪一位、为什么」；`v0.1-lab` 于 2026-11-10 随历史重写移出本库（旧锚 `320e462` 只在私有归档库） | 补 Release 页（**平台操作，非文件**）+ 在 `v0.2.0` 正文写清 tag 去向 |
-| R011 / R012 / R013 / R020 / R039 | 无 CODEOWNERS、PR 模板、Issue 模板、`SECURITY.md` | 与 PR 流程配套补 |
-| R044 | 无 CODEOWNERS；规则面靠 ruleset + 单维护者 | 有第二位维护者时补 CODEOWNERS 并开 Require review |
-| R062 凭证 | 已改用短效令牌：GitHub App installation token（有效期 1 小时，用完立即 `DELETE /installation/token`）；classic PAT 与细粒度 PAT 用过即撤 | 已执行；不再长期存放凭据 |
+| 判据 | 落点 |
+|:--|:--|
+| `R010` `R011` `R012` `R013` `R020` | `CONTRIBUTING.md`、`.github/CODEOWNERS`、`.github/PULL_REQUEST_TEMPLATE.md`、`.github/ISSUE_TEMPLATE/`、`SECURITY.md` |
+| `R015` `R016` | `.editorconfig`、`.gitattributes` |
+| `R022` | `docs/INDEX.md` → `docs/index.md` |
+| `R027` | `NOTICE`（`Copyright (c) 2026 ArtomYuan`） |
+| `R031` `R032` `R037` `R041` `R042` `R045` | `AGENTS.md` §10–§14 + §3.4 失效引用 |
+| `R039` `R048` `R049` | PR 模板：自检 5 条 / agent 参与声明 / 怎么回滚 |
+| `R064` `R065` `R067` `R068` `R070` | 3 个 Release 页（四节 + 升号理由）；`v0.1-lab` 在 `ARCHIVE.md` 标 Superseded |
+| `R066` | `CHANGELOG` `[Unreleased]` 不再写死测试计数 |
 
 ## 设置
 
@@ -61,12 +65,13 @@
 
 | 设置 | 值 | 谁能改 |
 |:--|:--|:--|
-| 可见性 | public（2026-11-29 变更，变更前跑过标识扫描与残留探测） | @ArtomYuan |
-| ruleset `protect-master`（id `28331214`） | `deletion` + `non_fast_forward` + `required_linear_history` + `pull_request`（批准 0、squash only）；`bypass_actors: []` | @ArtomYuan |
+| 可见性 | public（2026-11-29 恢复，变更前跑过标识扫描与残留探测） | @ArtomYuan |
+| ruleset `protect-master`（id `28331214`） | `deletion` + `non_fast_forward` + `required_linear_history` + `pull_request`（批准 0、squash only、`dismiss_stale_reviews_on_push: true`、`require_last_push_approval: false`）；`bypass_actors: []`、`current_user_can_bypass: never` | @ArtomYuan |
 | 合并方式 | 只允许 Squash；合并后自动删分支 | @ArtomYuan |
-| Actions 默认权限 | `read` | @ArtomYuan |
-| Secret scanning / Push protection | 均 `enabled` | @ArtomYuan |
-| 必需检查 | 无 | @ArtomYuan |
+| Actions 默认权限 | `read`（本轮未回读，沿用 2026-11-29 早先的 API 回读值） | @ArtomYuan |
+| Secret scanning / Push protection | 均 `enabled`（本轮未回读，同上） | @ArtomYuan |
+| 必需检查 | 无（见「未采用」） | @ArtomYuan |
+| Release 页 | `v0.2.0` / `v0.3.0` / `v0.4.0` 三个，2026-11-29 由 bot 建、管理员"发"后 Publish | @ArtomYuan |
 
 ## 复审
 
@@ -77,4 +82,5 @@
 ## 备注
 
 - 平台设置（ruleset、必需检查、Actions 权限、代码安全开关）没有任何工具读得到，只能靠本表 + 人工核对；仓库内文件可以直接打开核对。
-- `specVersion` 一升，本文件的符合性声明自动作废待复核（见 `agent-ready-repo-spec` `spec/README.md`「符合性声明」四个条件）。
+- `specVersion` 一升，本文件对应的符合性声明自动作废待复核（见 `agent-ready-repo-spec` `spec/README.md`「符合性声明」四个条件）。
+- 符合性声明由仓库主人写在自己选定的位置；本文件只记录决定、落点与理由，不代替声明。
