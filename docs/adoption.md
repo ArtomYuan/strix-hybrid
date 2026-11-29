@@ -14,7 +14,7 @@
 
 | # | 决定 | 选择 | 落点（缺了就不算采用） |
 |:--|:--|:--|:--|
-| 1 | 目标档位 | L2 | 本文件 + 按 `spec/rules/README.md` 逐条对表 |
+| 1 | 目标档位 | **L2**（@ArtomYuan 2026-11-29 确认；L1 只差一条偏离但放弃"可追溯"，L3 的"可拒绝"目前只有人工批准） | 本文件 + 按 `spec/rules/README.md` 逐条对表 |
 | 2 | PR 门禁 | 必须 PR；批准数 0（**平台不强制**，流程上由 @ArtomYuan 批准）；只允许 squash | ruleset `protect-master`（id `28331214`） |
 | 3 | 管理员是否可绕过 | 不允许 | 同 ruleset：`bypass_actors: []`、`current_user_can_bypass: never` |
 | 4 | 必需检查 | 无（本库不设 CI，见「未采用」） | ruleset 不含 `required_status_checks` |

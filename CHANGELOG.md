@@ -30,7 +30,7 @@
 - `AGENTS.md`：按 `agent-ready-repo-spec` 3.1.0 增补五节——语言约定（§10）、命令（§11）、提交约定（§12）、禁区（§13）、不可信输入（§14），对应 `R042` / `R031` / `R041` / `R032` / `R045`；同时修正 §3.4 里失效的 `docs/decisions/0014` 引用（`R037`）。新节只追加、不重排旧编号，§3.2 / §5.1 / §5.3 / §9 的既有引用全部有效。
 - 文档账目修正：`docs/INDEX.md` → `docs/index.md`（大小写，`R022`）；`[Unreleased]` 不再写死测试计数（`R066`）；`README` 中英的 `tools/` 数量改成按用途描述（原「39 个」把 `security/scan_identifiers.py` 也算进去了）；`docs/decisions/README.md` 补 0015 行、`ARCHIVE.md` 给 `v0.1-lab` 标 Superseded（`R068`）。
 - 提交身份改造：`author` / `committer` 改为 `KujiraAgent[bot] <357582985+KujiraAgent[bot]@users.noreply.github.com>`，人类署名改为正文 `Co-authored-by: ArtomYuan <8846758+ArtomYuan@users.noreply.github.com>`；`AGENTS.md` 新增 §15，§4 与 §12 的旧口径改为指针。2026-11-12/13 的 4 个本地身份提交只记录、不改写。
-- `docs/adoption.md`：采用记录升到 `specVersion` **3.1.0**（3.0.0→3.1.0 判据零变化，重签）；未满足的 `should` 逐条写成书面偏离（R005 / R060 / R044），已清空的「已排期」表换成「本轮落地」表；设置表补 Release 行与「批准数 0 = 平台不强制」的说明。`docs/index.md` 的入口描述同步。
+- `docs/adoption.md`：采用记录升到 `specVersion` **3.1.0**（3.0.0→3.1.0 判据零变化，重签）；未满足的 `should` 逐条写成书面偏离（R005 / R060 / R044），已清空的「已排期」表换成「本轮落地」表；设置表补 Release 行与「批准数 0 = 平台不强制」的说明。`docs/index.md` 的入口描述同步；**目标档位 L2 由 @ArtomYuan 于 2026-11-29 确认**，L1/L3 的取舍理由记在决定表第 1 行。
 
 ## [v0.4.0](https://github.com/ArtomYuan/strix-hybrid/compare/v0.3.0...v0.4.0) (2026-11-12)
 
