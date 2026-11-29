@@ -14,6 +14,7 @@
 - `AGENTS.md`: shared working rules for humans and agents (startup/close-out order, edit boundaries, irreversible-operation approval list, identity and attribution, security baseline, definition of done, handoff contract, gate location, meta-rules).
 - Collaboration entry points: `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/ISSUE_TEMPLATE/{bug,feature}.yml` plus `config.yml`, `SECURITY.md`, `CONTRIBUTING.md` (R011 / R012 / R013 / R020 / R010); two entries added to the governance section of `docs/INDEX.md`. The PR template carries the agent-participation line and a rollback section (R048 / R049).
 - Root files: `.editorconfig` (utf-8 / LF / final newline / no trailing-whitespace trim in Markdown) and `.gitattributes` (`* text=auto eol=lf` plus binary detection), covering `R015` / `R016`. Blobs were already LF (114 files), so this declares the state without renormalising history.
+- `NOTICE`: the Apache-2.0 copyright attribution (`Copyright (c) 2026 ArtomYuan`) — the LICENSE body is the license text and does not name the holder (`R027`); the licence pointers in both READMEs now point at it.
 - `docs/HANDOFF.template.md`: field template for handoff snapshots (instances live in the intranet docs tree, never in the public repo).
 - `tools/security/scan_identifiers.py` + `make security-scan`: hard pre-push gate (identifier and credential scan, placeholder namespace whitelisted, masked output).
 

@@ -14,6 +14,7 @@
 - `AGENTS.md`：人与 Agent 共用的协作规则（启动/收尾顺序、修改边界、不可逆操作审批清单、身份与归属、安全基线、完成判定、交接契约、门禁位置、元规则）。
 - 协作入口六件：`.github/CODEOWNERS`、`.github/PULL_REQUEST_TEMPLATE.md`、`.github/ISSUE_TEMPLATE/{bug,feature}.yml` + `config.yml`、`SECURITY.md`、`CONTRIBUTING.md`，对应 `R011` / `R012` / `R013` / `R020` / `R010`；`docs/INDEX.md` 治理节补两个入口。PR 模板里含 agent 参与声明与「怎么回滚」两节（`R048` / `R049`）。
 - 根文件补齐：`.editorconfig`（utf-8 / LF / 末尾换行 / Markdown 不 trim 行尾）与 `.gitattributes`（`* text=auto eol=lf` + 二进制判定），对应 `R015` / `R016`。仓库 blob 本来就是 LF（114 个文件），所以这次只声明、不重归一化。
+- `NOTICE`：Apache-2.0 的著作权人声明（`Copyright (c) 2026 ArtomYuan`）——`LICENSE` 正文是协议文本，不写具体权利人，对应 `R027`；README 中英两版的许可指针同步指向它。
 - `docs/HANDOFF.template.md`：交接快照字段模板（实例只存内网 docs 树，不进公开库）。
 - `tools/security/scan_identifiers.py` + `make security-scan`：推送前硬门禁（标识与凭据扫描，占位命名空间白名单，输出脱敏）。
 

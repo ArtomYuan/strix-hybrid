@@ -61,6 +61,6 @@ GitHub repository (private ones included). A local pre-push hook runs an increme
 but **redaction protects history only** — new commits still get scanned, and internal addresses must not
 find their way back in.
 
-Release history is in [CHANGELOG.md](CHANGELOG.md). Licence in [LICENSE](LICENSE) (Apache-2.0).
+Release history is in [CHANGELOG.md](CHANGELOG.md). Licence in [LICENSE](LICENSE) (Apache-2.0); the copyright holder is named in [NOTICE](NOTICE).
 
 **Working rules**: [AGENTS.md](AGENTS.md) at the repository root (shared boundaries for humans and agents; includes the irreversible-operation approval list and the `make security-scan` hard gate). The handoff snapshot template is in [docs/HANDOFF.template.md](docs/HANDOFF.template.md).
