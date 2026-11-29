@@ -66,3 +66,35 @@ Two hardware facts decided the design before any code was written (`e3/artifacts
 - `e3/artifacts/roce-lib.md` — transport/collective gates, three-way (1 rail / 2 rails / TCP) comparison.
 - `e3/artifacts/roce/{test,testasan,bench}-*.txt` — raw runs on both sides.
 - `e3/state/network.md`, `e3/state/roce-setup.md` — the network and port-type change, with rollback.
+
+## Addendum — RPC wiring (2026-11-30)
+
+Putting the transport behind `ggml-rpc` (the `llama-cli --rpc` path) instead of only behind the
+standalone benchmark, because T1/T2 alone never proves the data plane is in the inference path.
+
+**Found:** the fork's `transport.cpp` hard-codes `ib_port = 1` in `rdma_probe()`. Since the GID is
+chosen by matching the *local* TCP address against the GID table, an endpoint reached through the
+second rail matches no GID and the connection silently stays on TCP. Measured with per-port HCA
+counters: endpoint on rail0 moved 1,102,091,050 units on port 1 and 0 on port 2; endpoint on rail1
+moved **0 on both** — plain kernel TCP while `--rpc` reported success.
+
+**Decided:**
+
+- Probe all ports, keep address-based GID selection (indices drift, see above).
+- Two rails per connection; the second borrows the first's context/PD/completion channel.
+- No wire-format change: the multirail bit lives in the unused high byte of the 24-byte caps blob
+  (`psn` is 24 bits), so old and new peers interoperate. A peer that does not advertise it keeps
+  the original single-QP stream.
+- Frame every send as header+payload with the rail id inside the frame, so a retried chunk cannot
+  be misread.
+- **Striping stays opt-in** (`GGML_RPC_STRIPE=1`). With it enabled, one connection in nine aborts at
+  the first command in a real run; until that is root-caused the default keeps payloads on the
+  arrival rail while still bringing up and monitoring both. Do not describe multirail over `--rpc`
+  as delivered.
+
+**Consequences, measured (3 repeats per configuration, same binary):** `avg_sync` 0.49 → 0.43 ms
+versus TCP, `max_sync` 25.5 → 23.7 ms, and *equal* throughput (~899 MB/s both, PCIe x4 bound).
+An earlier single-run comparison that showed a 3x difference was noise: identical configurations
+varied 3.4x run to run, so single runs are not usable for this comparison.
+
+Evidence: `e3/artifacts/rpc-multirail.md`; patch and applier in `tools/roce/rpc-multirail/`.

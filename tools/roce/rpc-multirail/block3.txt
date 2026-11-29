@@ -1,0 +1,657 @@
+#ifdef GGML_RPC_RDMA
+
+// Build a RoCE GID-shaped 16-byte target from a TCP socket's local address.
+// Used to match the socket's local IP against the kernel's GID table so that
+// a single memcmp handles IPv4, IPv4-mapped IPv6, and native IPv6 uniformly:
+//   AF_INET                -> ::ffff:a.b.c.d  (bytes 10-11 = 0xff, last 4 = IPv4)
+//   AF_INET6 (IPv4-mapped) -> ::ffff:a.b.c.d  (already in GID shape)
+//   AF_INET6 (native v6)   -> the 16-byte IPv6 address as-is
+// Returns std::nullopt on unsupported family or getsockname failure.
+std::optional<rdma_gid_t> socket_t::impl::rdma_build_target_gid() {
+    sockaddr_storage addr = {};
+    socklen_t addr_len = sizeof(addr);
+    if (getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &addr_len) != 0) {
+        return std::nullopt;
+    }
+    rdma_gid_t target = {};
+    if (addr.ss_family == AF_INET) {
+        const auto * a = reinterpret_cast<const sockaddr_in *>(&addr);
+        target[10] = 0xff;
+        target[11] = 0xff;
+        memcpy(&target[12], &a->sin_addr, 4);
+        return target;
+    }
+    if (addr.ss_family == AF_INET6) {
+        const auto * a = reinterpret_cast<const sockaddr_in6 *>(&addr);
+        memcpy(target.data(), &a->sin6_addr, RDMA_GID_SIZE);
+        return target;
+    }
+    return std::nullopt;
+}
+
+#ifndef GGML_RPC_RDMA_APPLE
+
+bool socket_t::impl::tcp_peer_closed() {
+    if (fd < 0) return false;
+#ifndef _WIN32
+    struct pollfd pfd = { fd, POLLIN | POLLRDHUP, 0 };
+    int r = poll(&pfd, 1, 0);
+    return r > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLRDHUP));
+#else
+    return false;
+#endif
+}
+
+// Allocate the per-rail resources. ctx/pd/ch are passed in so the second rail can borrow the
+// first one's device objects instead of opening the HCA twice.
+bool socket_t::impl::rdma_conn_setup(rdma_conn * c, struct ibv_context * ctx, struct ibv_pd * pd,
+                                     struct ibv_comp_channel * ch, int port, int gid_idx,
+                                     enum ibv_mtu mtu, int rail) {
+    c->ctx      = ctx;
+    c->pd       = pd;
+    c->ch       = ch;
+    c->port     = port;
+    c->gid_idx  = gid_idx;
+    c->path_mtu = mtu;
+    c->rail     = rail;
+
+    // both CQs share one completion channel, so an idle link can sleep on a single fd
+    c->scq = ibv_create_cq(ctx, 16, nullptr, ch, 0);
+    c->rcq = ibv_create_cq(ctx, RDMA_RX_DEPTH + 4, nullptr, ch, 0);
+    if (!c->scq || !c->rcq) return false;
+
+    ibv_qp_init_attr qia = {};
+    qia.send_cq = c->scq;
+    qia.recv_cq = c->rcq;
+    qia.qp_type = IBV_QPT_RC;
+    qia.cap.max_send_wr     = 4;
+    qia.cap.max_recv_wr     = RDMA_RX_DEPTH + 4;
+    qia.cap.max_send_sge    = 1;
+    qia.cap.max_recv_sge    = 1;
+    qia.cap.max_inline_data = 256;
+
+    c->qp = ibv_create_qp(pd, &qia);
+    if (!c->qp) return false;
+    c->max_inline = qia.cap.max_inline_data;
+
+    c->tx_buf = aligned_alloc(4096, RDMA_SLOT);
+    c->rx_buf = aligned_alloc(4096, static_cast<size_t>(RDMA_RX_DEPTH) * RDMA_SLOT);
+    if (!c->tx_buf || !c->rx_buf) return false;
+
+    c->tx_mr = ibv_reg_mr(pd, c->tx_buf, RDMA_SLOT, IBV_ACCESS_LOCAL_WRITE);
+    c->rx_mr = ibv_reg_mr(pd, c->rx_buf, static_cast<size_t>(RDMA_RX_DEPTH) * RDMA_SLOT,
+                          IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+    if (!c->tx_mr || !c->rx_mr) return false;
+    return true;
+}
+
+// Rail 0: find the GID that matches the local TCP address the RPC connection arrived on. Ports are
+// searched in order rather than assuming port 1 -- a two-rail host reaches port 2 through its own
+// address, and hardcoding port 1 silently demotes those connections to TCP.
+bool socket_t::impl::rdma_probe() {
+    const char * dev_env = std::getenv("GGML_RDMA_DEV");
+    const char * gid_env = std::getenv("GGML_RDMA_GID");
+
+    auto target_gid = rdma_build_target_gid();
+    if (!target_gid) {
+        return false;
+    }
+
+    int num_devs = 0;
+    ibv_device ** devs = ibv_get_device_list(&num_devs);
+    if (!devs || num_devs == 0) return false;
+
+    ibv_context * ibctx    = nullptr;
+    struct ibv_pd * ibpd   = nullptr;
+    const char * matched_dev = nullptr;
+    int  match_port = 1;
+    int  match_gid  = -1;
+    int  match_version = IBV_GID_TYPE_IB;
+    enum ibv_mtu match_mtu = IBV_MTU_1024;
+    const int explicit_gid = gid_env ? atoi(gid_env) : -1;
+
+    for (int d = 0; d < num_devs && !ibctx; d++) {
+        const char * dn = ibv_get_device_name(devs[d]);
+        if (dev_env && strcmp(dev_env, dn) != 0) continue;
+
+        ibv_context * ctx = ibv_open_device(devs[d]);
+        if (!ctx) continue;
+
+        struct ibv_device_attr da = {};
+        if (ibv_query_device(ctx, &da) != 0) { ibv_close_device(ctx); continue; }
+
+        // GGML_RDMA_GID pins an index, which is only meaningful on port 1
+        const int last_port = explicit_gid >= 0 ? 1 : (int) da.phys_port_cnt;
+        for (int p = 1; p <= last_port && !ibctx; p++) {
+            struct ibv_port_attr pa = {};
+            if (ibv_query_port(ctx, (uint8_t) p, &pa) != 0) continue;
+            if (pa.state != IBV_PORT_ACTIVE) continue;
+
+            int found_gid = -1;
+            int found_version = IBV_GID_TYPE_IB;
+            if (explicit_gid >= 0) {
+                ibv_gid_entry entry = {};
+                if (ibv_query_gid_ex(ctx, (uint8_t) p, explicit_gid, &entry, 0) != 0) continue;
+                found_gid = explicit_gid;
+                found_version = entry.gid_type;
+            } else {
+                // Prefer RoCE v2 (UDP/IP, L3-routable) over v1 (raw Ethernet, same-L2 only)
+                int v2_idx = -1;
+                int v1_idx = -1;
+                for (int i = 0; i < pa.gid_tbl_len; i++) {
+                    ibv_gid_entry entry = {};
+                    if (ibv_query_gid_ex(ctx, (uint8_t) p, i, &entry, 0) != 0) continue;
+                    if (memcmp(entry.gid.raw, target_gid->data(), RDMA_GID_SIZE) != 0) continue;
+                    if (entry.gid_type == IBV_GID_TYPE_ROCE_V2 && v2_idx < 0) {
+                        v2_idx = i;
+                    } else if (entry.gid_type == IBV_GID_TYPE_ROCE_V1 && v1_idx < 0) {
+                        v1_idx = i;
+                    }
+                }
+                if (v2_idx >= 0) {
+                    found_gid = v2_idx;
+                    found_version = IBV_GID_TYPE_ROCE_V2;
+                } else if (v1_idx >= 0) {
+                    found_gid = v1_idx;
+                    found_version = IBV_GID_TYPE_ROCE_V1;
+                }
+            }
+            if (found_gid < 0) continue;
+
+            ibpd = ibv_alloc_pd(ctx);
+            if (!ibpd) continue;
+
+            ibctx        = ctx;
+            match_port   = p;
+            match_gid    = found_gid;
+            match_version = found_version;
+            match_mtu    = pa.active_mtu;
+            matched_dev  = dn;
+        }
+        if (!ibctx) ibv_close_device(ctx);
+    }
+    ibv_free_device_list(devs);
+    if (!ibctx) return false;
+
+    rdma_local.ib_port  = (uint8_t) match_port;
+    rdma_local.gid_idx  = match_gid;
+    rdma_local.path_mtu = match_mtu;
+
+    rdma = std::make_unique<rdma_conn>();
+    rdma->ch = ibv_create_comp_channel(ibctx);
+    if (!rdma->ch) return false;
+
+    if (!rdma_conn_setup(rdma.get(), ibctx, ibpd, rdma->ch, match_port, match_gid, match_mtu, 0)) {
+        return false;
+    }
+
+    ibv_gid local_gid;
+    if (ibv_query_gid(ibctx, (uint8_t) match_port, match_gid, &local_gid) != 0) return false;
+
+    rdma_local.qpn = rdma->qp->qp_num;
+    rdma_local.psn = rdma->qp->qp_num & 0xffffff;
+    memcpy(&rdma_local.gid, &local_gid, RDMA_GID_SIZE);
+
+    const char * ver_str = "";
+    if (match_version == IBV_GID_TYPE_ROCE_V2) {
+        ver_str = " RoCEv2";
+    } else if (match_version == IBV_GID_TYPE_ROCE_V1) {
+        ver_str = " RoCEv1";
+    }
+    LOG_INFO("RDMA probed: dev=%s port=%d gid=%d%s qpn=%u inline=%u\n",
+                  matched_dev, match_port, match_gid, ver_str, rdma_local.qpn, rdma->max_inline);
+    return true;
+}
+
+// Rail 1: another ACTIVE port of the same HCA with a RoCE v2 IPv4 GID that is not the one rail 0
+// already uses. Best effort -- returning false just means the connection stays single rail.
+bool socket_t::impl::rdma_probe_rail2() {
+    if (std::getenv("GGML_RPC_NO_RAIL2")) {
+        LOG_DBG("[%s] GGML_RPC_NO_RAIL2 set, single rail only\n", __func__);
+        return false;
+    }
+    if (!rdma || !rdma->ctx) return false;
+
+    struct ibv_device_attr da = {};
+    if (ibv_query_device(rdma->ctx, &da) != 0) return false;
+    if (da.phys_port_cnt < 2) return false;
+
+    uint32_t primary_ip = 0;
+    {
+        ibv_gid g = {};
+        if (ibv_query_gid(rdma->ctx, (uint8_t) rdma->port, rdma->gid_idx, &g) != 0) return false;
+        rdma_gid_ipv4(g.raw, &primary_ip);
+    }
+
+    for (int p = 1; p <= (int) da.phys_port_cnt; p++) {
+        if (p == rdma->port) continue;
+        struct ibv_port_attr pa = {};
+        if (ibv_query_port(rdma->ctx, (uint8_t) p, &pa) != 0) continue;
+        if (pa.state != IBV_PORT_ACTIVE) continue;
+        for (int i = 0; i < pa.gid_tbl_len; i++) {
+            ibv_gid_entry entry = {};
+            if (ibv_query_gid_ex(rdma->ctx, (uint8_t) p, i, &entry, 0) != 0) continue;
+            if (entry.gid_type != IBV_GID_TYPE_ROCE_V2) continue;
+            uint32_t ip = 0;
+            if (!rdma_gid_ipv4(entry.gid.raw, &ip)) continue;
+            if (ip == primary_ip) continue;
+
+            auto c = std::make_unique<rdma_conn>();
+            c->owns_ctx = false;
+            c->owns_pd  = false;
+            c->owns_ch  = false;
+            if (!rdma_conn_setup(c.get(), rdma->ctx, rdma->pd, rdma->ch, p, i, pa.active_mtu, 1)) {
+                continue;
+            }
+            ibv_gid lg = {};
+            if (ibv_query_gid(rdma->ctx, (uint8_t) p, i, &lg) != 0) continue;
+
+            rdma_local2.ib_port  = (uint8_t) p;
+            rdma_local2.gid_idx  = i;
+            rdma_local2.path_mtu = pa.active_mtu;
+            rdma_local2.qpn      = c->qp->qp_num;
+            rdma_local2.psn      = c->qp->qp_num & 0xffffff;
+            memcpy(rdma_local2.gid, &lg, RDMA_GID_SIZE);
+
+            rdma2 = std::move(c);
+            LOG_INFO("RDMA rail2 probed: port=%d gid=%d qpn=%u mtu=%d\n",
+                     p, i, rdma_local2.qpn, 128 << pa.active_mtu);
+            return true;
+        }
+    }
+    LOG_DBG("[%s] no second rail found on this device\n", __func__);
+    return false;
+}
+
+// Phase 2: Given remote QPN/PSN/GID, transition the QP: RESET->INIT->pre-post->RTR->RTS.
+// On success, the connection is live and ready for rdma_send_raw/rdma_recv_raw.
+bool socket_t::impl::rdma_activate(rdma_conn * c, uint32_t remote_qpn, uint32_t remote_psn, const uint8_t * remote_gid) {
+    // RESET -> INIT
+    {
+        struct ibv_qp_attr a = {};
+        a.qp_state        = IBV_QPS_INIT;
+        a.port_num        = (uint8_t) c->port;
+        a.pkey_index      = 0;
+        a.qp_access_flags = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_LOCAL_WRITE;
+        if (ibv_modify_qp(c->qp, &a,
+                IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) != 0) {
+            return false;
+        }
+    }
+
+    for (int i = 0; i < RDMA_RX_DEPTH; i++) {
+        if (!c->post_rx(i)) return false;
+    }
+
+    // INIT -> RTR
+    {
+        struct ibv_qp_attr a = {};
+        a.qp_state           = IBV_QPS_RTR;
+        a.path_mtu           = c->path_mtu;
+        a.dest_qp_num        = remote_qpn;
+        a.rq_psn             = remote_psn;
+        a.max_dest_rd_atomic = 1;
+        a.min_rnr_timer      = 1;
+        a.ah_attr.is_global  = 1;
+        memcpy(&a.ah_attr.grh.dgid, remote_gid, RDMA_GID_SIZE);
+        a.ah_attr.grh.hop_limit  = 1;
+        a.ah_attr.grh.sgid_index = (uint8_t) c->gid_idx;
+        a.ah_attr.dlid       = 0;
+        a.ah_attr.port_num   = (uint8_t) c->port;
+        if (ibv_modify_qp(c->qp, &a,
+                IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
+                IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) != 0) {
+            return false;
+        }
+    }
+
+    // RTR -> RTS
+    {
+        struct ibv_qp_attr a = {};
+        a.qp_state      = IBV_QPS_RTS;
+        a.timeout       = 14;
+        a.retry_cnt     = 7;
+        a.rnr_retry     = 7;
+        a.sq_psn        = (uint32_t) (c->qp->qp_num & 0xffffff);
+        a.max_rd_atomic = 1;
+        if (ibv_modify_qp(c->qp, &a,
+                IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY |
+                IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC) != 0) {
+            return false;
+        }
+    }
+
+    c->last_active = std::chrono::steady_clock::now();
+
+    LOG_INFO("RDMA activated: rail=%d qpn=%u->%u mtu=%d rx_depth=%d\n",
+                  c->rail, c->qp->qp_num, remote_qpn, 128 << c->path_mtu, RDMA_RX_DEPTH);
+    return true;
+}
+
+// Sleep until the shared completion channel has an event or the TCP peer closes.
+bool socket_t::impl::rdma_wait_event(rdma_conn * c) {
+    struct ibv_comp_channel * ch = c ? c->ch : (rdma ? rdma->ch : nullptr);
+    if (!ch) return false;
+    // POLLHUP and POLLERR are always reported, the TCP socket carries no data after the RDMA upgrade
+    struct pollfd pfds[2] = {
+        { ch->fd,   POLLIN,    0 },
+        { fd,       POLLRDHUP, 0 },
+    };
+    if (poll(pfds, 2, -1) < 0) {
+        const int e = errno;
+        if (e == EINTR) return true;
+        LOG_ERROR("RDMA wait_event poll failed: errno=%d\n", e);
+        return false;
+    }
+    if (pfds[1].revents & (POLLHUP | POLLERR | POLLRDHUP)) {
+        LOG_ERROR("RDMA wait_event: control socket hung up (revents=0x%x)\n", pfds[1].revents);
+        return false;
+    }
+    if (pfds[0].revents & POLLIN) {
+        struct ibv_cq * ev_cq  = nullptr;
+        void          * ev_ctx = nullptr;
+        if (ibv_get_cq_event(ch, &ev_cq, &ev_ctx) != 0) {
+            LOG_ERROR("RDMA ibv_get_cq_event failed: errno=%d\n", errno);
+            return false;
+        }
+        ibv_ack_cq_events(ev_cq, 1);
+    }
+    return true;
+}
+
+bool socket_t::impl::rdma_poll(rdma_conn * c, struct ibv_cq * cq, struct ibv_wc * wc) {
+    bool armed = false;
+    for (uint64_t s = 1; ; s++) {
+        int n = ibv_poll_cq(cq, 1, wc);
+        if (n > 0) {
+            c->last_active = std::chrono::steady_clock::now();
+            if (wc->status != IBV_WC_SUCCESS) {
+                LOG_ERROR("RDMA CQ wc error: status=%d (%s) vendor_err=0x%x\n",
+                    wc->status, ibv_wc_status_str(wc->status), wc->vendor_err);
+            }
+            return wc->status == IBV_WC_SUCCESS;
+        }
+        if (n < 0) return false;
+        if (armed) {
+            // armed and still empty: sleep until the next completion
+            if (!rdma_wait_event(c)) {
+                return false;
+            }
+            armed = false;
+            continue;
+        }
+        // spin while the connection is busy, arm the CQ once it has been idle for RDMA_SPIN_TIME
+        // a completion that arrives before arming raises no event, so poll once more after arming
+        if (c->ch && (s & 0x3FF) == 0 && std::chrono::steady_clock::now() - c->last_active > RDMA_SPIN_TIME) {
+            if (ibv_req_notify_cq(cq, 0) != 0) {
+                return false;
+            }
+            armed = true;
+            continue;
+        }
+        if ((s & 0xFFFFF) == 0) {
+            if (tcp_peer_closed()) {
+                return false;
+            }
+        }
+    }
+}
+
+// Receive from whichever rail has a completion. Chunks are emitted one at a time and consumed
+// strictly in order, so "any rail" is always exactly one rail: no reorder buffer is needed.
+bool socket_t::impl::rdma_poll_any(rdma_conn ** out, struct ibv_wc * wc) {
+    rdma_conn * rails[2] = { rdma.get(), rdma2 ? rdma2.get() : nullptr };
+    const int nrails = rails[1] && use_rail2 ? 2 : 1;
+    bool armed = false;
+    for (uint64_t s = 1; ; s++) {
+        for (int i = 0; i < nrails; i++) {
+            rdma_conn * c = rails[i];
+            if (!c || !c->rcq) continue;
+            int n = ibv_poll_cq(c->rcq, 1, wc);
+            if (n > 0) {
+                c->last_active = std::chrono::steady_clock::now();
+                if (wc->status != IBV_WC_SUCCESS) {
+                    LOG_ERROR("RDMA CQ wc error on rail %d: status=%d (%s) vendor_err=0x%x\n",
+                              c->rail, wc->status, ibv_wc_status_str(wc->status), wc->vendor_err);
+                    return false;
+                }
+                *out = c;
+                return true;
+            }
+            if (n < 0) {
+                LOG_ERROR("RDMA ibv_poll_cq failed on rail %d\n", c->rail);
+                return false;
+            }
+        }
+        if (armed) {
+            if (!rdma_wait_event(nullptr)) return false;
+            armed = false;
+            continue;
+        }
+        if (rdma->ch && (s & 0x3FF) == 0) {
+            bool idle = true;
+            for (int i = 0; i < nrails; i++) {
+                if (rails[i] && std::chrono::steady_clock::now() - rails[i]->last_active <= RDMA_SPIN_TIME) {
+                    idle = false;
+                }
+            }
+            if (idle) {
+                bool ok = true;
+                for (int i = 0; i < nrails; i++) {
+                    if (rails[i] && rails[i]->rcq && ibv_req_notify_cq(rails[i]->rcq, 0) != 0) {
+                        LOG_ERROR("RDMA ibv_req_notify_cq failed on rail %d\n", rails[i]->rail);
+                        ok = false;
+                    }
+                }
+                if (!ok) return false;
+                armed = true;
+                continue;
+            }
+        }
+        if ((s & 0xFFFFF) == 0) {
+            if (tcp_peer_closed()) {
+                LOG_ERROR("RDMA recv: control socket closed by peer while waiting on %d rail(s)\n", nrails);
+                return false;
+            }
+        }
+    }
+}
+
+// Unframed byte stream on one rail: the pre-multirail behaviour, still used by peers that do not
+// advertise RDMA_CAP_FRAME and by the second-rail descriptor exchange.
+bool socket_t::impl::rdma_send_raw(rdma_conn * c, const void * data, size_t size) {
+    const uint8_t * src = (const uint8_t *)data;
+    size_t rem = size;
+    while (rem > 0) {
+        size_t chunk = std::min(rem, RDMA_CHUNK);
+
+        struct ibv_sge sge = {};
+        struct ibv_send_wr wr = {}, * bad = nullptr;
+        wr.opcode  = IBV_WR_SEND;
+        wr.sg_list = &sge;
+        wr.num_sge = 1;
+
+        if (chunk <= c->max_inline) {
+            sge.addr   = (uintptr_t)src;
+            sge.length = chunk;
+            wr.send_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
+        } else {
+            memcpy(c->tx_buf, src, chunk);
+            sge.addr   = (uintptr_t)c->tx_buf;
+            sge.length = chunk;
+            sge.lkey   = c->tx_mr->lkey;
+            wr.send_flags = IBV_SEND_SIGNALED;
+        }
+
+        if (ibv_post_send(c->qp, &wr, &bad) != 0) return false;
+        c->last_active = std::chrono::steady_clock::now();
+        struct ibv_wc wc;
+        if (!rdma_poll(c, c->scq, &wc)) return false;
+
+        src += chunk;
+        rem -= chunk;
+    }
+    return true;
+}
+
+bool socket_t::impl::rdma_recv_raw(rdma_conn * c, void * data, size_t size) {
+    uint8_t * dst = (uint8_t *)data;
+    size_t rem = size;
+    while (rem > 0) {
+        if (c->rx_cur < 0) {
+            struct ibv_wc wc;
+            if (!rdma_poll(c, c->rcq, &wc)) return false;
+
+            c->rx_cur = (int)wc.wr_id;
+            c->rx_off = 0;
+            c->rx_len = wc.byte_len;
+        }
+
+        size_t got = std::min(rem, c->rx_len - c->rx_off);
+        memcpy(dst, c->rx_slot(c->rx_cur) + c->rx_off, got);
+        c->rx_off += got;
+
+        // repost the slot only once it is fully consumed
+        if (c->rx_off == c->rx_len) {
+            if (!c->post_rx(c->rx_cur)) return false;
+            c->rx_cur = -1;
+        }
+
+        dst += got;
+        rem -= got;
+    }
+    return true;
+}
+
+// Emit one header+payload message on the given rail. The header names the rail it was physically
+// posted on, so the receiver never has to guess where a chunk is.
+bool socket_t::impl::framed_emit(rdma_conn * c, const uint8_t * src, size_t len, uint32_t seq) {
+    rdma_frame h = {};
+    h.magic = RDMA_FRAME_MAGIC;
+    h.len   = (uint32_t) len;
+    h.seq   = seq;
+    h.rail  = (uint32_t) c->rail;
+
+    struct ibv_sge sge = {};
+    struct ibv_send_wr wr = {}, * bad = nullptr;
+    wr.opcode  = IBV_WR_SEND;
+    wr.sg_list = &sge;
+    wr.num_sge = 1;
+
+    if (RDMA_HDR + len <= c->max_inline) {
+        uint8_t inl[512];
+        if (RDMA_HDR + len > sizeof(inl)) return false;
+        memcpy(inl, &h, RDMA_HDR);
+        memcpy(inl + RDMA_HDR, src, len);
+        sge.addr   = (uintptr_t) inl;
+        sge.length = RDMA_HDR + len;
+        wr.send_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
+        const int rc = ibv_post_send(c->qp, &wr, &bad);
+        if (rc != 0) {
+            LOG_ERROR("RDMA post_send(inline) failed on rail %d len=%zu: rc=%d errno=%d\n",
+                      c->rail, RDMA_HDR + len, rc, errno);
+            return false;
+        }
+    } else {
+        memcpy(c->tx_buf, &h, RDMA_HDR);
+        memcpy((uint8_t *) c->tx_buf + RDMA_HDR, src, len);
+        sge.addr   = (uintptr_t) c->tx_buf;
+        sge.length = RDMA_HDR + len;
+        sge.lkey   = c->tx_mr->lkey;
+        wr.send_flags = IBV_SEND_SIGNALED;
+        const int rc = ibv_post_send(c->qp, &wr, &bad);
+        if (rc != 0) {
+            LOG_ERROR("RDMA post_send failed on rail %d len=%zu: rc=%d errno=%d\n",
+                      c->rail, RDMA_HDR + len, rc, errno);
+            return false;
+        }
+    }
+
+    c->last_active = std::chrono::steady_clock::now();
+    struct ibv_wc wc;
+    return rdma_poll(c, c->scq, &wc);
+}
+
+// Alternate rails per chunk. Both rails share the HCA's PCIe link, so this is about spreading
+// queueing and surviving a failure, not about adding bandwidth (measured: 27.58 vs 27.76 Gb/s).
+rdma_conn * socket_t::impl::rail_for_chunk() {
+    // Striping is opt-in: with it on, one connection in nine dies early in a real llama.cpp run
+    // (see e3/artifacts/rpc-multirail.md §5), so the default keeps every payload on the rail the
+    // RPC connection actually arrived on. Both rails are still brought up and monitored.
+    static const bool stripe = std::getenv("GGML_RPC_STRIPE") != nullptr;
+    if (!stripe) {
+        return rdma.get();
+    }
+    if (rdma2 && use_rail2 && rdma2->up && (send_seq & 1u) == 1u) {
+        return rdma2.get();
+    }
+    return rdma.get();
+}
+
+bool socket_t::impl::framed_send(const void * data, size_t size) {
+    const uint8_t * src = (const uint8_t *) data;
+    size_t rem = size;
+    while (rem > 0) {
+        size_t chunk = std::min(rem, RDMA_CHUNK);
+        rdma_conn * c = rail_for_chunk();
+        if (!framed_emit(c, src, chunk, send_seq)) {
+            if (c->rail == 0) {
+                LOG_ERROR("RDMA send failed on the primary rail\n");
+                return false;
+            }
+            // the chunk never landed: retry it on the primary and stop using this rail
+            LOG_WARN("RDMA send failed on rail %d, retrying on rail 0 and marking rail %d down\n",
+                     c->rail, c->rail);
+            c->up = false;
+            if (!framed_emit(rdma.get(), src, chunk, send_seq)) return false;
+        }
+        src += chunk;
+        rem -= chunk;
+        send_seq++;
+    }
+    return true;
+}
+
+bool socket_t::impl::framed_recv(void * data, size_t size) {
+    uint8_t * dst = (uint8_t *) data;
+    size_t rem = size;
+    while (rem > 0) {
+        if (rx_active == nullptr) {
+            rdma_conn * c = nullptr;
+            struct ibv_wc wc;
+            if (!rdma_poll_any(&c, &wc)) return false;
+
+            const int slot = (int) wc.wr_id;
+            rdma_frame h = {};
+            memcpy(&h, c->rx_slot(slot), RDMA_HDR);
+            if (h.magic != RDMA_FRAME_MAGIC || h.len > RDMA_CHUNK ||
+                RDMA_HDR + h.len > wc.byte_len) {
+                LOG_ERROR("RDMA frame desync on rail %d: magic=0x%x len=%u byte_len=%u\n",
+                          c->rail, h.magic, h.len, wc.byte_len);
+                return false;
+            }
+            c->rx_cur  = slot;
+            c->rx_off  = RDMA_HDR;
+            c->rx_len  = RDMA_HDR + h.len;
+            rx_active  = c;
+        }
+
+        size_t got = std::min(rem, rx_active->rx_len - rx_active->rx_off);
+        memcpy(dst, rx_active->rx_slot(rx_active->rx_cur) + rx_active->rx_off, got);
+        rx_active->rx_off += got;
+
+        if (rx_active->rx_off == rx_active->rx_len) {
+            if (!rx_active->post_rx(rx_active->rx_cur)) return false;
+            rx_active->rx_cur = -1;
+            rx_active = nullptr;
+        }
+
+        dst += got;
+        rem -= got;
+    }
+    return true;
+}
+
+#endif // !GGML_RPC_RDMA_APPLE (Linux RC transport)
+
+#endif // GGML_RPC_RDMA

@@ -1,0 +1,33 @@
+#ifdef GGML_RPC_RDMA
+    std::optional<rdma_gid_t> rdma_build_target_gid();
+
+#  ifdef GGML_RPC_RDMA_APPLE
+    std::unique_ptr<apple_rdma> rdma;
+#  else
+    bool rdma_probe();
+    bool rdma_probe_rail2();
+    bool rdma_conn_setup(rdma_conn * c, struct ibv_context * ctx, struct ibv_pd * pd,
+                         struct ibv_comp_channel * ch, int port, int gid_idx,
+                         enum ibv_mtu mtu, int rail);
+    bool rdma_activate(rdma_conn * c, uint32_t remote_qpn, uint32_t remote_psn, const uint8_t * remote_gid);
+    bool rdma_send_raw(rdma_conn * c, const void * data, size_t size);
+    bool rdma_recv_raw(rdma_conn * c, void * data, size_t size);
+    bool framed_send(const void * data, size_t size);
+    bool framed_recv(void * data, size_t size);
+    bool framed_emit(rdma_conn * c, const uint8_t * src, size_t len, uint32_t seq);
+    rdma_conn * rail_for_chunk();
+    bool tcp_peer_closed();
+    bool rdma_poll(rdma_conn * c, struct ibv_cq * cq, struct ibv_wc * wc);
+    bool rdma_poll_any(rdma_conn ** out, struct ibv_wc * wc);
+    bool rdma_wait_event(rdma_conn * c);
+
+    std::unique_ptr<rdma_conn> rdma;   // rail 0, always present once probed
+    std::unique_ptr<rdma_conn> rdma2;  // rail 1, optional (probed best effort)
+    rdma_local_info            rdma_local  = {};
+    rdma_local_info            rdma_local2 = {};
+    rdma_conn *                rx_active = nullptr; // rail holding the partly consumed frame
+    bool     framed    = false;   // both sides speak the header+payload framing
+    bool     use_rail2 = false;   // rail 1 activated and usable
+    uint32_t send_seq  = 0;       // chunk counter, also drives the rail alternation
+#  endif
+#endif // GGML_RPC_RDMA

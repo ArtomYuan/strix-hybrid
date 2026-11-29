@@ -1,0 +1,143 @@
+#ifdef GGML_RPC_RDMA
+static constexpr size_t RDMA_GID_SIZE = 16;            // RoCE GID / IB GID is always 16 bytes
+using rdma_gid_t = std::array<uint8_t, RDMA_GID_SIZE>;
+#endif // GGML_RPC_RDMA
+
+#if defined(GGML_RPC_RDMA) && !defined(GGML_RPC_RDMA_APPLE)
+// One SEND carries a 16-byte frame header plus up to RDMA_CHUNK payload bytes. Keeping the header
+// in the same message as its payload means the rail a chunk travelled on is self-describing, so a
+// chunk that had to be retried on the other rail can never be misread: there is nothing to correct.
+static constexpr size_t RDMA_HDR        = 16;
+static constexpr size_t RDMA_CHUNK      = 256 * 1024;   // payload bytes per send
+static constexpr size_t RDMA_SLOT       = RDMA_CHUNK + RDMA_HDR;
+static constexpr int    RDMA_RX_DEPTH   = 24;            // pre-posted recv slots per rail (6.3 MiB)
+static constexpr uint32_t RDMA_FRAME_MAGIC = 0x524d4131u; // "RMA1"
+// keep polling the CQ for this long after the last activity, then sleep until the next completion
+static constexpr auto   RDMA_SPIN_TIME  = std::chrono::milliseconds(100);
+
+// Transport capabilities ride in the unused high byte of the 24-byte caps blob: its psn field only
+// ever uses 24 bits. An older peer leaves that byte zero, keeps the plain single-QP byte stream and
+// stays compatible in both directions -- no wire format change, no caps size change.
+static constexpr uint32_t RDMA_CAP_FRAME = 1u << 24;   // framed stream (header+payload per send)
+static constexpr uint32_t RDMA_CAP_RAIL2 = 1u << 25;   // a second rail was probed locally
+static constexpr uint32_t RDMA_PSN_MASK  = 0x00ffffffu;
+
+struct rdma_frame {
+    uint32_t magic;
+    uint32_t len;   // payload bytes that follow in this message
+    uint32_t seq;   // monotonic; diagnostics only, the stream is consumed strictly in order
+    uint32_t rail;  // rail this frame was sent on
+};
+static_assert(sizeof(rdma_frame) == RDMA_HDR, "frame header must be exactly RDMA_HDR bytes");
+
+// Second-rail parameters, exchanged over the primary rail once it is live (symmetric send+recv).
+struct rdma_rail2_desc {
+    uint32_t qpn;
+    uint32_t psn;
+    uint8_t  gid[RDMA_GID_SIZE];
+};
+static_assert(sizeof(rdma_rail2_desc) == 24, "rail2 descriptor is a fixed 24-byte message");
+
+struct rdma_conn {
+    struct ibv_context * ctx = nullptr;
+    struct ibv_pd * pd  = nullptr;
+    struct ibv_cq * scq = nullptr;   // send completions
+    struct ibv_cq * rcq = nullptr;   // recv completions
+    struct ibv_qp * qp  = nullptr;
+    struct ibv_comp_channel * ch = nullptr; // CQ events, shared by both rails so an idle link sleeps
+
+    // the second rail borrows ctx/pd/ch from the first; only these flags decide who frees what
+    bool owns_ctx = true;
+    bool owns_pd  = true;
+    bool owns_ch  = true;
+
+    int             port     = 1;
+    int             gid_idx  = -1;
+    enum ibv_mtu    path_mtu = IBV_MTU_1024;
+    int             rail     = 0;
+    bool            up       = true;
+
+    std::chrono::steady_clock::time_point last_active; // last completion or posted send
+
+    void          * tx_buf = nullptr;
+    struct ibv_mr * tx_mr  = nullptr;
+
+    void          * rx_buf = nullptr; // RDMA_RX_DEPTH × RDMA_SLOT contiguous
+    struct ibv_mr * rx_mr  = nullptr;
+
+    // received slot that is only partly consumed, so recv sizes need not match send sizes
+    int             rx_cur  = -1;
+    size_t          rx_off  = 0;
+    size_t          rx_len  = 0;
+
+    uint32_t        max_inline = 0;
+
+    uint8_t * rx_slot(int i) const {
+        return static_cast<uint8_t *>(rx_buf) + static_cast<size_t>(i) * RDMA_SLOT;
+    }
+
+    bool post_rx(int i) {
+        struct ibv_sge sge = {};
+        sge.addr   = (uintptr_t)rx_slot(i);
+        sge.length = RDMA_SLOT;
+        sge.lkey   = rx_mr->lkey;
+        struct ibv_recv_wr wr = {}, * bad = nullptr;
+        wr.wr_id   = (uint64_t)i;
+        wr.sg_list = &sge;
+        wr.num_sge = 1;
+        const int rc = ibv_post_recv(qp, &wr, &bad);
+        if (rc != 0) {
+            LOG_ERROR("RDMA post_recv failed on rail %d slot %d: rc=%d errno=%d\n", rail, i, rc, errno);
+            return false;
+        }
+        return true;
+    }
+
+    ~rdma_conn() {
+        if (tx_mr) ibv_dereg_mr(tx_mr);
+        if (rx_mr) ibv_dereg_mr(rx_mr);
+        free(tx_buf);
+        free(rx_buf);
+        if (qp)  ibv_destroy_qp(qp);
+        if (scq) ibv_destroy_cq(scq);
+        if (rcq) ibv_destroy_cq(rcq);
+        if (ch && owns_ch) ibv_destroy_comp_channel(ch);
+        if (pd && owns_pd) ibv_dealloc_pd(pd);
+        if (ctx && owns_ctx) ibv_close_device(ctx);
+    }
+};
+
+// Local RDMA parameters captured during the probe phase and later consumed
+// by the activate step after the remote side's caps arrive via HELLO.
+struct rdma_local_info {
+    uint32_t qpn     = 0;
+    uint32_t psn     = 0;
+    uint8_t  gid[RDMA_GID_SIZE] = {};
+    uint8_t  ib_port = 0;
+    int      gid_idx = 0;
+    enum ibv_mtu path_mtu = IBV_MTU_1024;
+};
+
+struct rdma_caps {
+    uint32_t qpn;
+    uint32_t psn;
+    uint8_t  gid[RDMA_GID_SIZE];
+};
+
+static_assert(sizeof(rdma_caps) == RPC_CONN_CAPS_SIZE, "rdma_caps must match conn_caps size");
+
+// True for the IPv4 (v2 UDP-encapsulated) GID shape ::ffff:a.b.c.d, skipping loopback and
+// link-local addresses, which never identify a rail.
+static bool rdma_gid_ipv4(const uint8_t * gid, uint32_t * ipv4_be) {
+    if (gid[10] != 0xff || gid[11] != 0xff) return false;
+    if (gid[12] == 0 && gid[13] == 0 && gid[14] == 0 && gid[15] == 0) return false;
+    if (gid[12] == 127) return false;
+    if (gid[12] == 169 && gid[13] == 254) return false;
+    if (ipv4_be) {
+        *ipv4_be = ((uint32_t) gid[12] << 24) | ((uint32_t) gid[13] << 16) |
+                   ((uint32_t) gid[14] <<  8) |  (uint32_t) gid[15];
+    }
+    return true;
+}
+
+#endif // GGML_RPC_RDMA && !GGML_RPC_RDMA_APPLE

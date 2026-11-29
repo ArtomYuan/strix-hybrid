@@ -7,6 +7,16 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- `tools/roce/rpc-multirail/`: plugs the dual-rail transport into `--rpc` (the `Transport` seam of `ggml-rpc`)
+  — the probe walks every port, the second rail borrows the first rail's context/PD/completion channel, the
+  multirail capability rides in the unused high byte of the 24-byte caps blob (`psn` is 24 bits) so the wire
+  format is unchanged and an older peer keeps the single-QP byte stream, plus `GGML_RPC_NO_RAIL2` /
+  `GGML_RPC_STRIPE` knobs.
+  Measured: closes the gap where the fork's hard-coded `ib_port = 1` silently demoted any connection arriving
+  through the second rail's address to TCP — before the patch that endpoint moved 0 counter units on both
+  rails; after it the payload runs entirely on port 2 (1.10e9 units) with port 1 untouched. **The striped data
+  path still has a reproducible bug, so striping stays opt-in**; calibers, the repeat matrix and the open item
+  are in `e3/artifacts/rpc-multirail.md` (intranet notes tree, not in this repo).
 - `tools/roce/`: a self-built dual-rail RoCE v2 transport and collective layer (M1/T1+T2) — the
   `verbs`/`mem`/`rail`/`ops` modules, a `test.cpp` correctness gate and a `bench.cpp` latency/bandwidth/TCP
   comparison leg, with its own `Makefile` and `CMakeLists.txt`; the repository root gains
@@ -26,6 +36,9 @@
 - `tools/security/scan_identifiers.py` + `make security-scan`: hard pre-push gate (identifier and credential scan, placeholder namespace whitelisted, masked output).
 
 ### Changed
+- ADR-0018 gains an "RPC wiring" addendum (2026-11-30): the `ib_port = 1` gap, the negotiated second rail that
+  does not change the wire format, and "over three repeats RDMA wins only on `avg_sync`, 0.49 to 0.43 ms, with
+  throughput equal to TCP" — a 3x difference seen in a single run earlier was retracted.
 - `docs/INDEX.md`: added a "how this repository is managed" section pointing at `AGENTS.md`, `docs/adoption.md`, `ARCHIVE.md` and `ROADMAP.md` — governance docs previously had no entry in the index.
 - The stale count in this very `[Unreleased]` section is corrected: E3-min added **7 tests (34 total)**, higher than previously recorded; the count now defers to `make engine-test` output (`release/no-stale-numbers`, formerly `R066`).
 - `README.md` / `README.en.md`: three volatile counts now point at a **single source of truth** — the test count at `make engine-test` output, the ADR range at the `docs/decisions/README.md` index. Per `release/no-stale-numbers` (formerly `R066`): such counts stop being true after the next PR, so hard-coding them in outward-facing docs rots.

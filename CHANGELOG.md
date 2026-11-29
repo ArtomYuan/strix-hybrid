@@ -7,6 +7,12 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- `tools/roce/rpc-multirail/`：把双 rail 传输接到 `--rpc`（`ggml-rpc` 的 `Transport` seam）——probe 遍历所有 port、
+  第二 rail 借用第一 rail 的 context/PD/完成通道、多 rail 能力藏在 24 B caps 的 `psn` 高 8 位（不改 wire 格式，
+  旧对端仍走单 QP 字节流）、`GGML_RPC_NO_RAIL2` / `GGML_RPC_STRIPE` 两个开关。
+  实测：补上了 fork 里 `ib_port = 1` 写死导致「从 rail1 端点进来的连接静默退回 TCP」的缺口——改前该端点两条 rail
+  的计数器增量都是 0，改后载荷全走 port 2（1.10e9 计数单位）、port 1 保持 0。**分条数据面仍有稳定可复现的 bug，
+  所以 stripe 保持 opt-in**；口径、矩阵与未完成项见 `e3/artifacts/rpc-multirail.md`（内网笔记树，不进库）。
 - `tools/roce/`：双 rail RoCE v2 自研传输与集合通信（M1/T1+T2）——`verbs`/`mem`/`rail`/`ops` 四个模块、
   `test.cpp` 正确性闸门、`bench.cpp` 延迟/带宽/TCP 对照腿，自带 `Makefile` 与 `CMakeLists.txt`；
   仓库根新增 `make roce-test` / `make roce-bench`（转发到 `tools/roce`）。
@@ -23,6 +29,8 @@
 - `tools/security/scan_identifiers.py` + `make security-scan`：推送前硬门禁（标识与凭据扫描，占位命名空间白名单，输出脱敏）。
 
 ### 变更
+- ADR-0018 追加「RPC wiring」小节（2026-11-30）：记录 `ib_port = 1` 的缺口、扩容而不改 wire 格式的协商方式，
+  以及「三次重复下 RDMA 只赢在 `avg_sync` 0.49→0.43 ms，吞吐与 TCP 相同」——中途单次测量得出的 3× 差已撤回。
 - `docs/INDEX.md`：新增「我想知道这个库是怎么被管理的」一节，指向 `AGENTS.md`、`docs/adoption.md`、`ARCHIVE.md`、`ROADMAP.md` —— 治理文档此前在索引里没有入口。
 - `CHANGELOG` 自身 `[Unreleased]` 的过期计数已更正：E3-min 实为测试 **+7 项（共 34）**，原记录偏低；并注明项数以 `make engine-test` 输出为准（`release/no-stale-numbers`，旧 `R066`）。
 - `README.md` / `README.en.md`：三处会过期的计数改为指向**唯一事实源**——单测项数指向 `make engine-test` 的输出，ADR 范围指向 `docs/decisions/README.md` 索引。对应 `release/no-stale-numbers`（旧 `R066`）：这类计数"在下一个 PR 之后就不成立"，写死在对外文档里必然腐烂。
