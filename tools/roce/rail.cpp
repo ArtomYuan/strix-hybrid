@@ -20,7 +20,12 @@ constexpr int kCqe = 4096;
 constexpr int kMaxWr = 1024;
 constexpr uint32_t kMagic = 0x524f4345u;  // 'ROCE'
 constexpr uint32_t kVersion = 1;
+// Completion deadline when the caller does not set one. See RailSet::poll_slice_ns.
 constexpr uint64_t kPollSlice = 2000000000ull;  // 2 s per completion by default
+// Clamp for ROCE_POLL_SLICE_US: below this a scheduling hiccup looks like a dead
+// rail; above the default there is no point in being configurable.
+constexpr long long kPollSliceMinUs = 50;
+constexpr long long kPollSliceMaxUs = 60000000;
 
 struct __attribute__((packed)) Hdr {
     uint32_t magic;
@@ -210,6 +215,17 @@ void wait_one(Rail& r, ibv_wc* wc, uint64_t timeout_ns) {
 
 void RailSet::open(const std::vector<std::string>& netdevs, size_t blen) {
     buf_len = (blen + 4095) & ~static_cast<size_t>(4095);
+    if (const char * e = std::getenv("ROCE_POLL_SLICE_US")) {
+        const long long us = std::atoll(e);
+        if (us >= kPollSliceMinUs && us <= kPollSliceMaxUs) {
+            poll_slice_ns = static_cast<uint64_t>(us) * 1000ull;
+            std::fprintf(stderr, "INFO poll_slice_us=%lld source=env\n", us);
+        } else {
+            std::fprintf(stderr, "INFO poll_slice_us=%lld ignored (out of [%lld,%lld])\n", us,
+                         kPollSliceMinUs, kPollSliceMaxUs);
+        }
+    }
+    if (poll_slice_ns == 0) poll_slice_ns = kPollSlice;
     rails.clear();
     for (size_t i = 0; i < netdevs.size(); ++i) {
         auto rail = std::make_unique<Rail>();
@@ -440,8 +456,8 @@ int RailSet::exchange2(size_t off_send, size_t send_len, size_t off_recv, size_t
     ibv_wc wc_s{}, wc_r{};
     post_recv(r, r.buf.mr, off_recv, recv_len);
     post_send(r, IBV_WR_SEND, r.buf.mr, off_send, send_len, 0, 0, 0, true);
-    wait_one(r, &wc_s, 0);
-    wait_one(r, &wc_r, 0);
+    wait_one(r, &wc_s, poll_slice_ns);
+    wait_one(r, &wc_r, poll_slice_ns);
     bytes_[static_cast<size_t>(idx)] += send_len + recv_len;
     return idx;
 }
@@ -462,7 +478,7 @@ int RailSet::write_to(size_t off, size_t len, uint64_t raddr, uint32_t rkey) {
     Rail& r = *rails[static_cast<size_t>(idx)];
     ibv_wc wc{};
     post_send(r, IBV_WR_RDMA_WRITE, r.buf.mr, off, len, raddr, rkey, 0, true);
-    wait_one(r, &wc, 0);
+    wait_one(r, &wc, poll_slice_ns);
     bytes_[static_cast<size_t>(idx)] += len;
     return idx;
 }

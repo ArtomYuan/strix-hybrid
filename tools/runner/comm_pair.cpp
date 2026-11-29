@@ -60,6 +60,14 @@ struct Args {
     int check_every = 50;
     int report_every = 200;
     bool verbose = false;
+    // Data-plane completion deadline, ms. 0 = transport default (2 s). This is
+    // the cost of a dead rail, so R3 needs it tunable; see RailSet::poll_slice_ns.
+    int poll_ms = 0;
+    // sched mode only: pin the second matmul (and its weight) back to the accel
+    // backend. Without it the scheduler leaves everything after the CPU-only
+    // collective on the CPU, so "sched costs ~1 ms" would really be "sched
+    // pushed the graph onto the CPU".
+    bool pin_accel = false;
     // problem sizes for the graph mode
     int64_t K = 512;  // in-features
     int64_t M = 256;  // out-features (per-rank partials sum to the same M)
@@ -71,7 +79,7 @@ void usage(const char * p) {
         "usage: %s [--role server|client] [--mode graph|bench|alltoall|d2h|sched|survive|idle]\n"
         "          [--peer IP] [--port N] [--devs a,b] [--staging-mib N]\n"
         "          [--no-comm] [--iters N] [--bench-mib N] [--K N] [--M N] [--L N]\n"
-        "          [--check-every N] [--report-every N] [--verbose]\n",
+        "          [--check-every N] [--report-every N] [--poll-ms N] [--pin-accel] [--verbose]\n",
         p);
 }
 
@@ -104,6 +112,8 @@ Args parse(int argc, char ** argv) {
         else if (k == "--no-comm") a.no_comm = true;
         else if (k == "--check-every" && i + 1 < argc) a.check_every = std::max(1, std::stoi(val()));
         else if (k == "--report-every" && i + 1 < argc) a.report_every = std::max(1, std::stoi(val()));
+        else if (k == "--poll-ms" && i + 1 < argc) a.poll_ms = std::stoi(val());
+        else if (k == "--pin-accel") a.pin_accel = true;
         else if (k == "--verbose") a.verbose = true;
         else { usage(argv[0]); std::exit(2); }
     }
@@ -553,6 +563,12 @@ int run_sched_mode(const Args & a) {
         std::printf("SCHED_REF_ALLOC_FAIL\n");
         return 1;
     }
+    if (a.pin_accel) {
+        // Everything downstream of the collective goes back to the accelerator;
+        // the scheduler has to insert the H2D copy that makes that legal.
+        ggml_backend_sched_set_tensor_backend(sched, V, acc);
+        ggml_backend_sched_set_tensor_backend(sched, z, acc);
+    }
     if (!ggml_backend_sched_alloc_graph(sched, g1)) {
         std::printf("SCHED_ALLOC_FAIL\n");
         ggml_backend_buffer_free(b2);
@@ -611,6 +627,28 @@ int run_sched_mode(const Args & a) {
     ggml_backend_tensor_get(z, hz.data(), 0, ggml_nbytes(z));
     ggml_backend_tensor_get(rZ, hzr.data(), 0, ggml_nbytes(rZ));
 
+    // Read the collective's own output back and compare it to rY = (W0+W1)*x.
+    // This separates "the collective produced the wrong value" from "the value
+    // did not survive the trip to whichever backend runs the consumer" — the
+    // pinned layout fails Z but this stays correct (runner-r2c.md).
+    {
+        std::vector<float> hy((size_t) M), hyr((size_t) M);
+        ggml_backend_tensor_get(y, hy.data(), 0, ggml_nbytes(y));
+        ggml_backend_tensor_get(rY, hyr.data(), 0, ggml_nbytes(rY));
+        double y_max_abs = 0.0, y_scale = 0.0;
+        for (int64_t i = 0; i < M; ++i) {
+            y_scale = std::fmax(y_scale, std::fabs((double) hyr[(size_t) i]));
+        }
+        for (int64_t i = 0; i < M; ++i) {
+            y_max_abs =
+                std::fmax(y_max_abs, std::fabs((double) hy[(size_t) i] - (double) hyr[(size_t) i]));
+        }
+        std::printf("Y_FNV64 %016llx YREF_FNV64 %016llx Y_MAX_REL_ERR %.9g\n",
+                    (unsigned long long) fnv1a(hy.data(), hy.size() * sizeof(float)),
+                    (unsigned long long) fnv1a(hyr.data(), hyr.size() * sizeof(float)),
+                    y_scale > 0 ? y_max_abs / y_scale : y_max_abs);
+    }
+
     double max_abs = 0.0, max_rel = 0.0, scale = 0.0;
     for (int64_t i = 0; i < L; ++i) scale = std::fmax(scale, std::fabs((double) hzr[(size_t) i]));
     for (int64_t i = 0; i < L; ++i) {
@@ -662,10 +700,16 @@ int run_sched_mode(const Args & a) {
     std::printf("MODE sched BLOCK 1\n");
     std::printf("RANK %d ACTIVE %d\n", rank, g_comm.active ? 1 : 0);
     std::printf("SCHED_ACCEL %s\n", ggml_backend_name(acc));
+    std::printf("SCHED_PIN pin_accel=%d\n", a.pin_accel ? 1 : 0);
     std::printf("SCHED_SPLITS n=%d copies=%d\n", ggml_backend_sched_get_n_splits(sched),
                 ggml_backend_sched_get_n_copies(sched));
     std::printf("SCHED_LAYOUT W_loc=%s x=%s y0=%s allreduce=%s z=%s\n", where(W_loc), where(x),
                 where(y0), where(y), where(z));
+    // Which buffer actually holds the collective's output. The callback writes
+    // dst->data on the host, so this must be a host-visible buffer — after a pin
+    // it is not, and the result is silently wrong (runner-r2c.md).
+    std::printf("SCHED_BUF allreduce_out=%s\n",
+                y->buffer ? ggml_backend_buffer_name(y->buffer) : "none");
     std::printf("PROBLEM K=%lld M=%lld L=%lld PAYLOAD_BYTES %zu\n", (long long) K, (long long) M,
                 (long long) L, payload);
     std::printf("T_SCHED_FIRST_US %lld T_SCHED_AVG_US %.1f T_CPUREF_AVG_US %.1f\n",
@@ -801,6 +845,9 @@ int main(int argc, char ** argv) {
         rs.ctrl_port = (uint16_t) a.port;
         try {
             rs.open(a.devs, a.staging_mib << 20);
+            if (a.poll_ms > 0) {
+                rs.poll_slice_ns = (uint64_t) a.poll_ms * 1000000ull;
+            }
             if (a.role == "server") {
                 rs.listen_and_accept(1);
             } else {
@@ -818,9 +865,10 @@ int main(int argc, char ** argv) {
         g_comm.rs = &rs;
         g_comm.active = !a.no_comm;
         g_comm.verbose = a.verbose;
-        std::printf("INFO role=%s rank=%d size=%d rails_up=%d staging_mib=%zu active=%d\n",
+        std::printf("INFO role=%s rank=%d size=%d rails_up=%d staging_mib=%zu active=%d "
+                    "poll_slice_us=%llu\n",
                     a.role.c_str(), rs.rank, rs.size, rs.rails_up(), rs.buf_len >> 20,
-                    g_comm.active ? 1 : 0);
+                    g_comm.active ? 1 : 0, (unsigned long long) (rs.poll_slice_ns / 1000ull));
         std::fflush(stdout);
     }
 

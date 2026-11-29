@@ -7,8 +7,26 @@
 // would be a correctness bug hidden behind a thread count.
 #include "comm_op.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+
+namespace {
+// Per-tag sample cap: 128 Ki calls * 4 B = 512 KiB per tag. A model with 48
+// layers makes 48 tags, so a full short run still fits in ~24 MiB worst case;
+// past the cap calls are counted but not timed (samples_dropped says how many).
+constexpr size_t kCommSampleCap = 1u << 17;
+
+int64_t percentile(std::vector<uint32_t> v, double q) {
+    if (v.empty()) {
+        return 0;
+    }
+    std::sort(v.begin(), v.end());
+    size_t i = static_cast<size_t>(q * (double) (v.size() - 1) + 0.5);
+    if (i >= v.size()) i = v.size() - 1;
+    return static_cast<int64_t>(v[i]);
+}
+}  // namespace
 
 int ggml_comm::stat_index(const char * tag) {
     if (tag == nullptr) {
@@ -37,6 +55,11 @@ void account(struct ggml_comm * comm, int idx, size_t bytes, int64_t us) {
         s.total_us += us;
         if (us > s.max_us) {
             s.max_us = us;
+        }
+        if (s.samples.size() < kCommSampleCap) {
+            s.samples.push_back(static_cast<uint32_t>(us < 0 ? 0 : us));
+        } else {
+            s.samples_dropped++;
         }
     }
     if (comm->verbose) {
@@ -144,12 +167,34 @@ struct ggml_tensor * ggml_comm_alltoallv_i64(struct ggml_context * ctx, struct g
 int ggml_comm_report(const struct ggml_comm * comm) {
     std::printf("COMM_OPS calls=%llu bytes=%llu\n", (unsigned long long) comm->calls,
                 (unsigned long long) comm->bytes);
+    std::vector<uint32_t> pooled;
+    const char * worst_tag = nullptr;
+    int64_t worst_p99 = 0;
     for (size_t i = 0; i < comm->stats.size(); ++i) {
         const ggml_comm_stat & s = comm->stats[i];
         const double avg = s.calls ? (double) s.total_us / (double) s.calls : 0.0;
-        std::printf("COMM_STAT tag=%s calls=%llu bytes=%llu avg_us=%.1f max_us=%lld\n", s.tag,
-                    (unsigned long long) s.calls, (unsigned long long) s.bytes, avg,
-                    (long long) s.max_us);
+        const int64_t p50 = percentile(s.samples, 0.50);
+        const int64_t p99 = percentile(s.samples, 0.99);
+        std::printf("COMM_STAT tag=%s calls=%llu bytes=%llu avg_us=%.1f p50_us=%lld p99_us=%lld "
+                    "max_us=%lld samples=%zu dropped=%llu\n",
+                    s.tag, (unsigned long long) s.calls, (unsigned long long) s.bytes, avg,
+                    (long long) p50, (long long) p99, (long long) s.max_us, s.samples.size(),
+                    (unsigned long long) s.samples_dropped);
+        if (p99 > worst_p99) {
+            worst_p99 = p99;
+            worst_tag = s.tag;
+        }
+        if (!s.samples.empty()) {
+            pooled.insert(pooled.end(), s.samples.begin(), s.samples.end());
+        }
+    }
+    // Pooled row: the whole graph's collective latency distribution. Two ends
+    // differ here for the same reason as per tag — the slow rank is waiting.
+    if (!pooled.empty()) {
+        std::printf("COMM_ALL calls=%zu p50_us=%lld p99_us=%lld max_us=%lld worst_tag=%s\n",
+                    pooled.size(), (long long) percentile(pooled, 0.50),
+                    (long long) percentile(pooled, 0.99), (long long) worst_p99,
+                    worst_tag != nullptr ? worst_tag : "-");
     }
     return static_cast<int>(comm->stats.size());
 }

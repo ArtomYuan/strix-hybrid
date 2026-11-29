@@ -20,6 +20,11 @@
 // what"), and the wall clock of a whole model is not a substitute: it cannot
 // say *where* the time went. The tag is a string literal owned by the caller,
 // so it has to outlive the graph — literals do.
+//
+// Every call's latency is also kept (bounded) so the table reports p50/p99 next
+// to avg/max: a collective's distribution is bimodal by construction (fast
+// calls, plus outliers when the peer is late), and an average over a bimodal
+// distribution is a number with no meaning.
 #pragma once
 
 #include <cstddef>
@@ -31,12 +36,22 @@
 #include "ops.h"  // tools/roce: allreduce / alltoallv_i64
 
 // One row of per-tag accounting.
+//
+// p50/p99 exist because avg hid the answer once already: the same 1 MiB
+// allreduce measured 0.749 / 1.004 / 1.238 ms as three run averages while the
+// individual calls were 0.43-0.52 ms with a few 2.0-2.8 ms outliers, at a rate
+// that differed per run (runner-r2b.md section 3). "Is it slower after a rail
+// was pulled" cannot be answered from avg and max.
 struct ggml_comm_stat {
     const char * tag = nullptr;
     uint64_t calls = 0;
     uint64_t bytes = 0;    // payload handed to the transport (send direction)
     int64_t total_us = 0;  // in-callback time: copy + collective, no queueing
     int64_t max_us = 0;
+    int64_t p50_us = 0;  // filled by ggml_comm_report(), from samples
+    int64_t p99_us = 0;
+    uint64_t samples_dropped = 0;  // calls past the cap: counted, not timed
+    std::vector<uint32_t> samples;  // per-call us, capped (see kCommSampleCap)
 };
 
 // One op's userdata, one per graph node. Lives in ggml_comm::args so the pointer

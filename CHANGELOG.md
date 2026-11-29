@@ -7,6 +7,26 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- `tools/roce/`：数据面完成超时从硬编码改成**可配**。`RailSet::poll_slice_ns` 由
+  `ROCE_POLL_SLICE_US`（钳位 50 µs–60 s）或 `comm_pair --poll-ms` 设定，`exchange2()`/`write_to()`
+  用它代替原来写死的 2 s，实际值打进 `INFO ... poll_slice_us=`。这条值就是**拔掉一条 rail 的代价**：
+  同一个 20000 次 allreduce 的闸门，2 s / 200 ms / 50 ms 三档的单次最差是 2002.4 / 202.2 / 52.0 ms
+  （线性、截距约 2 ms），三档都 401/401 校验通过、`retries=1`、rc=0；不拔线的对照跑 20000 次
+  `retries=0`、最差 3.2 ms、p99 2.7 ms —— 50 ms 有 15× 余量，故 R3 的建议默认是 50–100 ms，
+  2 s 只留在人手跑的闸门里（ADR-0018 附录 8）。
+- `tools/runner/`：`comm_op` 现在存**每次调用的延迟样本**（每 tag 上限 128 Ki，溢出计入
+  `samples_dropped`），`ggml_comm_report()` 除 avg/max 外打 `p50_us`/`p99_us`，并加一行
+  `COMM_ALL`（所有 tag 合并 + `worst_tag`）。字段只增不改，旧的 `COMM_STAT tag=… avg_us=` 匹配仍有效。
+  第一次用就关掉了 round 11 的悬案：1 MiB 集合算子的 avg 0.73 ms 而 p50 只有 0.485 ms、p99 2.9 ms
+  （双峰、约 1/1500 的 2.0–2.9 ms 离群），所以「三次运行均值 0.749/1.004/1.238 ms」是离群率差异，
+  不是通信变慢；拔线后 p50/p99 不变（485/2879 → 484/2822 µs），只有 max 变成超时值。
+- `tools/runner/`：`comm_pair --mode sched` 新增 `--pin-accel`（在 `alloc_graph` 前用
+  `ggml_backend_sched_set_tensor_backend()` 把集合算子之后的 `mul_mat` 钉回加速器）、`SCHED_BUF`
+  （集合算子输出实际落在哪个 buffer）、`Y_FNV64`/`YREF_FNV64`/`Y_MAX_REL_ERR`（把集合算子**自己的输出**
+  与单机 `(W0+W1)·x` 比对，用来区分「通信算错」和「结果没活着送到消费者」）。
+  实测负结果见 `### 变更`。
+- `e3/scripts/r12_noflap.py`：拔线闸门的对照驱动 —— 同一套 setup、同一个循环、同样 20000 次，
+  只是不碰链路，用来证明小超时不是被自然抖动骗出来的（`retries=0` 才算通过）。
 - `tools/runner/`：给集合算子加**按 tag 的通信账**，并把 R2 的两条遗留缺口各做成一个闸门。
   `ggml_comm_allreduce_tagged()` / `ggml_comm_report()` 让每个图节点带 tag，回调里记 calls/bytes/avg_us/max_us，
   退出时打 `COMM_STAT` 行；`comm_pair --mode sched` 把同一张图交给 `ggml_backend_sched(ROCm0, CPU)` 并读回
@@ -97,6 +117,15 @@
   128693673984）。
 
 ### 变更
+- `comm_op` 的通信账口径写明并扩大：每条 `COMM_STAT` 都是**回调内墙钟**（含本地拷贝，不含图调度），
+  对称 exchange 下两端数字不同时**慢的那端是在等**，报"层内通信量"必须同时看两端；新增 p50/p99 与
+  `COMM_ALL` 后，判断"拔线后是否变慢"改用分位数，不再用总均值。
+- ADR-0018 追加第八条 addendum（2026-11-30 round 12）：①`poll_slice_ns` 的实测三档（2 s / 200 ms /
+  50 ms → 2002 / 202 / 52 ms，斜率 1、截距约 2 ms）与"为什么不能直接改小"（对称失败假设，需要实测下限）；
+  ②p50/p99 结掉附录 7 的悬案；③`sched --pin-accel` 的**负结果**：布局钉对了（`n_splits=3`、`z=ROCm0`）
+  但数值全错（集合算子自身输出 `Y` 相对误差 1.0e7、整图 `Z` 绝对误差 2.776e9），**两端错成逐位相同**
+  （跨机 digest 相等这条判据会误判通过，只有单机 CPU 参考抓得住），且它比对照**快 22%**——
+  所以 R3 不以 `set_tensor_backend()` 为基础，改走"显式 D2H/H2D + CPU 图"。
 - `GGML_RPC_STRIPE` 语义反转：分条改为**默认开启**，关闭用 `GGML_RPC_NO_STRIPE=1`（或
   `GGML_RPC_STRIPE=0`），`GGML_RPC_STRIPE=1` 仍可传但已是空操作；依据是附录 4/5 的两个字节闸门（ADR-0018
   附录 6）。**这次改的是源码，两台机器上跑的仍是旧默认**，重新部署需要两端重建并重跑字节闸门，未做即不算落地。

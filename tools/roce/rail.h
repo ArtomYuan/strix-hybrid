@@ -61,6 +61,20 @@ class RailSet {
     int size = 0;
     uint16_t ctrl_port = 18515;
 
+    // Deadline for one data-plane completion (exchange / write). This number is
+    // the entire cost of a dead rail: the completion never comes, so the wait
+    // burns the whole slice before TransportError can trigger failover to the
+    // other rail. 2 s (the historical kPollSlice) is fine for a gate and
+    // impossible inside a decode loop. Set by open() from ROCE_POLL_SLICE_US, or
+    // by the caller before exchange(); 0 keeps the 2 s default.
+    //
+    // Measured side effect, which is the reason it is not just made small: the
+    // failover path assumes *both* ranks see the same failure. A slice short
+    // enough that one rank times out while the other's completion still lands
+    // splits the pair (one has rail 0 down, the other rail 1) and the retry
+    // deadlocks. See e3/artifacts/runner-r2c.md.
+    uint64_t poll_slice_ns = 0;
+
     void open(const std::vector<std::string>& netdevs, size_t buf_len);
     void close();
 

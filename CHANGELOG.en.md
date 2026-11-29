@@ -7,6 +7,29 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- `tools/roce/`: the data-plane completion deadline is no longer hard-coded. `RailSet::poll_slice_ns` is set from
+  `ROCE_POLL_SLICE_US` (clamped to 50 µs–60 s) or `comm_pair --poll-ms`, `exchange2()`/`write_to()` use it instead
+  of the old fixed 2 s, and the live value is printed as `INFO ... poll_slice_us=`. That number **is** the cost of
+  losing a rail: on the same 20 000-call allreduce gate, the worst single call at 2 s / 200 ms / 50 ms was
+  2002.4 / 202.2 / 52.0 ms (slope 1, intercept ≈2 ms), all three passing 401/401 payload checks with `retries=1`
+  and rc=0. The control with no link toggle ran 20 000 calls with `retries=0`, worst call 3.2 ms and p99 2.7 ms,
+  so 50 ms keeps a 15× margin; R3's suggested default is 50–100 ms and 2 s stays in hand-run gates only
+  (ADR-0018 addendum 8).
+- `tools/runner/`: `comm_op` now keeps **per-call latency samples** (128 Ki per tag, overflow counted in
+  `samples_dropped`); `ggml_comm_report()` prints `p50_us`/`p99_us` beside avg/max and adds a `COMM_ALL` row
+  (all tags pooled, plus `worst_tag`). Fields were only added, so existing `COMM_STAT tag=… avg_us=` matches still
+  work. Its first use closed round 11's open question: the 1 MiB collective has avg 0.73 ms but p50 0.485 ms and
+  p99 2.9 ms (bimodal, ~1/1500 calls at 2.0–2.9 ms), so "three run averages of 0.749/1.004/1.238 ms" was a
+  difference in outlier rate, not a slowdown — after the pull p50/p99 are unchanged (485/2879 → 484/2822 µs) and
+  only max moves, to the timeout value.
+- `tools/runner/`: `comm_pair --mode sched` gained `--pin-accel` (pin the `mul_mat` after the collective back to
+  the accelerator with `ggml_backend_sched_set_tensor_backend()` before `alloc_graph`), `SCHED_BUF` (which buffer
+  actually holds the collective's output) and `Y_FNV64`/`YREF_FNV64`/`Y_MAX_REL_ERR` (the collective's **own**
+  output against the single-machine `(W0+W1)·x`, which separates "the collective computed wrong" from "the value
+  did not reach the consumer"). Measured negative result under `### Changed`.
+- `e3/scripts/r12_noflap.py`: control driver for the rail-pull gate — same setup, same loop, same 20 000 calls,
+  only without touching the link, to show a small deadline is not triggered by natural jitter (`retries=0` is the
+  pass condition).
 - `tools/runner/`: per-tag accounting for the collective operators, plus one gate for each of R2's two
   remaining gaps. `ggml_comm_allreduce_tagged()` / `ggml_comm_report()` give every graph node a tag and record
   calls/bytes/avg_us/max_us inside the callback, printed as `COMM_STAT` lines; `comm_pair --mode sched` hands the
@@ -131,6 +154,18 @@
   128693673984).
 
 ### Changed
+- The collective accounting's units are now stated and enlarged: every `COMM_STAT` is **in-callback wall clock**
+  (includes the local copy, excludes graph scheduling); with a symmetric exchange, when the two ranks disagree the
+  slow rank is **waiting**, so a per-layer volume has to be read from both ends. With p50/p99 and `COMM_ALL` in
+  place, "is it slower after a rail was pulled" is answered by quantiles, not by a run average.
+- ADR-0018 gains an eighth addendum (2026-11-30, round 12): (1) the three measured settings of `poll_slice_ns`
+  (2 s / 200 ms / 50 ms → 2002 / 202 / 52 ms, slope 1, intercept ≈2 ms) and why shrinking it is not free (the
+  failover path assumes both ranks fail together, so the lower bound has to be measured); (2) p50/p99 closes
+  addendum 7's open question; (3) the **negative result** on `sched --pin-accel`: the layout is right
+  (`n_splits=3`, `z=ROCm0`) and the values are wrong (the collective's own output `Y` is off by 1.0e7 relative;
+  the graph's `Z` by 2.776e9 absolute), **both ranks wrong bit-identically** — cross-rank digest equality would
+  have passed this, only the single-machine CPU reference catches it — and it is **22% faster** than the control,
+  so R3 will not be built on `set_tensor_backend()` and goes the "explicit D2H/H2D + CPU graph" way instead.
 - `GGML_RPC_STRIPE` semantics inverted: striping is now the **default**, turned off with
   `GGML_RPC_NO_STRIPE=1` (or `GGML_RPC_STRIPE=0`); `GGML_RPC_STRIPE=1` is still accepted and is a no-op. Basis is
   the two byte gates in addenda 4 and 5 (ADR-0018 addendum 6). **This changes the source, not the boxes**: both

@@ -390,3 +390,62 @@ three identical runs; individual ops print 0.43–0.52 ms and the mean is dragge
 whose frequency varies. The accounting keeps only avg/max, so "post-failover is slower" and "this run
 had more outliers" cannot be separated yet. No claim is made either way; a p50/p99 histogram in
 `comm_op` is the missing instrument.
+
+## Addendum 8 — the rail-pull stall is the poll slice, and pinning the consumer silently corrupts (2026-11-30, round 12)
+
+Addendum 7 left two debts: the 2 s completion deadline ("make it configurable before R3 puts a
+collective in every layer") and the missing latency distribution. Both are paid here, and the
+`set_tensor_backend()` route that addendum 7 §1 proposed as the way to get the GPU on both sides of a
+collective turns out to be unusable as-is. Numbers: `e3/artifacts/runner-r2c.md`.
+
+**1. The stall is exactly the deadline — measurably, not by argument.** `RailSet::poll_slice_ns` is now
+a field, fed by `ROCE_POLL_SLICE_US` (clamped to 50 µs–60 s) or by `comm_pair --poll-ms`, and used by
+`exchange2()`/`write_to()`. Same gate, same 20 000-call loop, same physical pull of `enp101s0`:
+
+| poll slice | worst single call | p50 | p99 | retries / rails_up |
+|:--|:--|:--|:--|:--|
+| 2 s (old hard-coded) | 2002.4 / 2002.8 ms | — | — | 1 / 1 |
+| 200 ms | 202.243 / 202.227 ms | 485 / 488 µs | 2879 / 2912 µs | 1 / 1 |
+| 50 ms | 51.984 / 52.018 ms | 484 / 483 µs | 2822 / 2766 µs | 1 / 1 |
+
+All three PASS (401/401 full-payload checks, rc=0). Slope 1, intercept ≈2 ms: **a dead rail costs the
+slice, plus one healthy exchange.** The control that makes 50 ms defensible: the identical loop with no
+link toggle, 20 000 calls, `retries=0`, worst call 3.2 ms, p99 2.7 ms — a 15× margin, zero spurious
+failovers. So the R3 default is 50–100 ms; 2 s stays only in hand-run gates.
+
+The reason it is a knob rather than just a smaller constant: `with_failover()` assumes *both* ranks see
+the same failure. A slice short enough that one rank times out while the other's completion still lands
+leaves the pair with different rails marked down, and the retry waits forever. That is why the lower
+bound is measured (§ above) instead of chosen.
+
+**2. p50/p99 exist now, and they settle addendum 7's open question.** `ggml_comm_stat` keeps per-call
+samples (128 Ki per tag, overflow counted in `samples_dropped`) and `ggml_comm_report()` prints
+p50/p99 plus a pooled `COMM_ALL` row with the p99-worst tag. The 1 MiB collective is bimodal: avg
+0.73 ms, p50 0.485 ms, p99 2.9 ms, with ~1/1500 calls at 2.0–2.9 ms. That is what moved the three run
+averages in addendum 7, not a slowdown: after the rail was pulled p50 and p99 are unchanged
+(485/2879 → 484/2822 µs) and only `max` moved, to the timeout value itself.
+
+**3. `ggml_backend_sched_set_tensor_backend()` gets the layout right and the values wrong.** Pinning
+`V` and `z` to ROCm0 before `alloc_graph` gives the intended three-way split
+(`n_splits=3`, `z=ROCm0`), and the collective's output buffer still reports `CPU`. The values are
+garbage: reading the collective's *own* output back and comparing with `(W0+W1)·x` gives a relative
+error of **1.0e7** (vs 2.2e-7 unpinned), and the final `Z` is off by 2.776e9 absolute / 77781 relative
+(vs 1.09e-7). Root cause not chased in this round — what is established is that the error is already in
+the collective's output, so it is not our transport and not a last-step copy.
+
+Two consequences that shape R3:
+
+- **Both ranks produced bit-identical wrong values** (`Y_FNV64 68d5ed61ee6593bd`, `Z_FNV64
+  ae4e3720002af730` on both). Cross-rank digest equality — the criterion used throughout M1 — would
+  have passed this. Every R3 gate needs the single-machine CPU reference; agreement between ranks is
+  not evidence of correctness.
+- **The corrupt arrangement is 22% faster** (2486 vs 3174 µs) and would have been adopted as a win on
+  wall clock alone. It also is not a stable measurement: the unpinned arrangement measured 2461 and
+  3174 µs on the same graph an hour apart, so sched timings on this box need their variance reduced
+  before any "X% faster" claim.
+
+So the R3 position is the fallback addendum 7 §1 already named, promoted from "if the scheduler
+misbehaves" to the plan: **explicit D2H/H2D with the layer's collective run on a CPU graph**, or a
+root-cause understanding of the copy semantics in the CPU-after-accel split. `set_tensor_backend()` is
+not a foundation for TP slicing.
+
