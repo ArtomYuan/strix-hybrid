@@ -7,6 +7,23 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- `tools/runner/`: the first two slices of M2 (R1 single-machine equivalence, R2 collectives as graph nodes).
+  `runner.cpp` links `libllama`/`libggml` and builds the batch itself (`llama_batch_ext_*` + `llama_process`, the
+  same new API the fork's own CLI uses, not the deprecated `llama_decode`); `comm_op.{h,cpp}` turns allreduce and
+  alltoallv into graph operators via `ggml_map_custom1/2` whose CPU-backend callback calls `tools/roce`;
+  `comm_pair.cpp` is the two-rank gate driver. New root targets `make runner` / `make runner-comm`.
+- Measured (R1, 395-B, olMoE q4_k_m): same prompt, greedy `-n 32` — the runner's generated text is byte-identical
+  to the fork's non-interactive completion CLI (120 B, sha256 `eee3ff50…`, the CLI only adds two trailing
+  newlines), the two self-comparison runs agree on both token ids and text, and the runner's 32 token ids equal the
+  ids obtained by re-tokenising the CLI text. Counter-example kept on purpose: this fork's `llama-cli` is a
+  conversation TUI (it prints a command banner and blocks even with stdin closed) and `-st` wraps the prompt in a
+  ChatML turn, so the oracle is `llama-completion -no-cnv` from the same source tree.
+- Measured (R2, two machines): the graph `matmul → allreduce → matmul` matches the single-machine reference to a
+  maximum relative error of `1.09e-7` (gate 1e-3, the fp16 tolerance), and the FNV-1a of `z` is identical on both
+  ranks; variable-length alltoallv with mismatched counts (8/5) verified value by value; one 1 MiB allreduce op
+  costs 1.006 ms (1.04 GB/s) and 4 MiB costs 2.02 ms (2.08 GB/s); on the APU a 1 MiB D2H copy is 35 µs, 4 MiB
+  140 µs, 16 MiB 604 µs — i.e. 3.5% of a 1 MiB collective. Calibre: single op, single rail, no striping, no
+  instrumentation in the loop.
 - `tools/roce/rpc-multirail/apply_rpc_tensorhash2.py` + `ggml-rpc-tensorhash2.diff`: extends the end-to-end hash
   gate to the **response** direction — the client hashes the buffer a GET/GET2D response landed in, inside the
   dispatcher, so one insertion covers both the synchronous callback and `get_tensor_async`, and the server hashes
@@ -93,6 +110,17 @@
   128693673984).
 
 ### Changed
+- `GGML_RPC_STRIPE` semantics inverted: striping is now the **default**, turned off with
+  `GGML_RPC_NO_STRIPE=1` (or `GGML_RPC_STRIPE=0`); `GGML_RPC_STRIPE=1` is still accepted and is a no-op. Basis is
+  the two byte gates in addenda 4 and 5 (ADR-0018 addendum 6). **This changes the source, not the boxes**: both
+  395s still run the previous default, and re-deploying means rebuilding both ends and re-running the byte gate.
+- `tools/roce` has no striping switch and will not grow one: its collectives use a single rail because two rails
+  measurably do not add bandwidth here (27.58 vs 27.76 Gb/s), so "striping on by default" is a no-op on that side —
+  stated in ADR-0018 addendum 6 so nobody goes looking for a flag that does not exist.
+- Transport criterion: `1 MB ≥ 2× TCP` replaced by **≥1.5× TCP and ≥85% of line rate**. The old one was out of
+  reach: the HCA sits on a PCIe 3.0 x4 link (`LnkSta x4 (downgraded)`), measured 27.70–27.82 Gb/s is 88% of that
+  slot's rate, and 1 MiB against TCP was 1.77×. Both halves must be reported together, otherwise a slow TCP leg can
+  pass a slow RDMA leg.
 - ADR-0018 gains a third addendum (2026-11-30, round 7): it retracts both "striping is broken" and "the RNR
   budget is the cause", records the real capacity bound (7 → 8), the per-rail degrade rule, the async-event
   drain and the link-drop measurement; `timeout` 14 → 12 and `min_rnr_timer` 1 → 14 are marked as safety

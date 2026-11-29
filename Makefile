@@ -163,5 +163,19 @@ roce-bench:
 roce-clean:
 	$(MAKE) -C tools/roce clean
 
+# ---- tools/runner/ (M2): self-hosted runner + collectives as graph operators ----
+# Needs a llama.cpp build tree to link against: set LLAMA_SRC (default
+# $(HOME)/src/llama-k1, libs from $(LLAMA_SRC)/build-k1/bin).
+# `runner` is the R1 binary (byte-gate vs the CLI); `runner-comm` is the R2
+# two-rank driver that runs allreduce/alltoallv as ggml graph nodes.
+runner:
+	$(MAKE) -C tools/runner runner
+
+runner-comm:
+	$(MAKE) -C tools/runner comm_pair
+
+runner-clean:
+	$(MAKE) -C tools/runner clean
+
 .PHONY: engine-test engine-gate engine-plan engine-sim engine-trace security-scan \
-	roce-test roce-bench roce-clean
+	roce-test roce-bench roce-clean runner runner-comm runner-clean

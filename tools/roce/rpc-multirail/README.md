@@ -35,12 +35,17 @@ a real distributed run instead of only in `roce-bench`.
   per rail, not 24. At 24 the second rail's `ibv_reg_mr` fails with ENOMEM and the rail disappears
   silently — which is exactly what had happened on one of the two hosts;
 - `GGML_RPC_NO_RAIL2=1` — single rail, for testing the negotiation downgrade;
-- `GGML_RPC_STRIPE=1` — spread payload chunks over both rails. **Opt-in**: the default keeps
-  payloads on the rail the connection arrived on while still bringing up and monitoring both.
-  Striping itself is no longer broken (the give-up bound was one frame too small — see ADR-0018
-  addendum 3) and 30 striped legs over 390 connections ran with zero failures and byte-identical
-  payloads on both ends (addendum 4), but turning it on by default is a behaviour change that needs
-  an owner decision.
+- `GGML_RPC_NO_STRIPE=1` (or `GGML_RPC_STRIPE=0`) — **striping is now the default**
+  (owner decision 2026-11-30, ADR-0018 addendum 6): payload chunks alternate between the two rails.
+  It used to be opt-in while the give-up bound was one frame too small; that was fixed (addendum 3),
+  and two gates ran it green — 30 legs / 390 connections with byte-identical payloads on both ends
+  in the request direction (addendum 4) and 3 legs with identical response digests, including legs
+  with a rail physically down (addendum 5). The off switch keeps every payload on the rail the
+  connection arrived on while both rails are still brought up and monitored.
+  `GGML_RPC_STRIPE=1` is still accepted and is a no-op now.
+- Note on the default change: the sources in this directory are the post-image, but the two 395s
+  still run the previous build (no-stripe default) until re-deployed. Re-deploying means rebuilding
+  both ends from this tree and re-running the byte gate — see `e3/artifacts/rpc-multirail.md`.
 
 ## Applying it
 

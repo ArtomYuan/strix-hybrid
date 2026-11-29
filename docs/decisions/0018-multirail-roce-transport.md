@@ -305,3 +305,42 @@ source shas, 0 build errors), `r9-block{2,3}-cli.txt` + `r9-srv{2,3}.log` + `r9-
 (per-direction digests), `r9-f{1,2}-run.txt` (both pulls), `r9-g-run.txt` + `r9-g{1,2,3}.log`
 (every run of a 3-run block pulls a rail), `r9-leg1-cli.log` (the 296/281 line-by-line
 reconciliation), `r9-tensorhash2.diff`.
+
+
+## Addendum 6 — striping is the default; and the transport criterion was wrong (2026-11-30, round 10)
+
+Two owner decisions from 2026-11-30 06:5x, recorded here because both change behaviour or a gate.
+
+**1. Striping is on by default.** `rail_for_chunk()` used to read `GGML_RPC_STRIPE` and keep every
+payload on the rail the connection arrived on unless the variable was set. It now stripes unless
+**`GGML_RPC_NO_STRIPE=1`** (or `GGML_RPC_STRIPE=0`) is set; `GGML_RPC_STRIPE=1` is accepted and is a
+no-op. The reason it was opt-in is gone: the give-up bound was one frame too small (addendum 3), and
+after the fix two independent gates ran it green — 30 legs / 390 connections with byte-identical
+payloads in the request direction (addendum 4), and a striped-vs-unstriped matrix plus five rail
+pulls with identical response digests (addendum 5). The off switch is kept because when a link
+misbehaves, "one rail, no surprises" is a useful control.
+
+**Deployment state, stated plainly:** this repository now holds the new default, but the two 395s
+still run the previous build, i.e. no-stripe. Re-deploying means rebuilding both ends from this tree
+and re-running the byte gate; until then any measurement on the boxes is a no-stripe measurement.
+Doing it without the gate would mean shipping a changed default on the strength of someone's
+afternoon.
+
+**2. `tools/roce` has no stripe switch, and that is the design.** There is nothing in the standalone
+library to "turn on": `ops.cpp`'s collectives use `RailSet::staging()`, which picks one rail, because
+opening both rails never bought bandwidth on this hardware — T2b measured 27.76 Gb/s with one rail
+against 27.58 Gb/s with two (`e3/artifacts/roce-lib.md` §4). Both rails are still opened, monitored
+and used for failover. Read the owner decision as "no opt-in flags left to forget", not as "collectives
+now stripe"; inventing a striping mode that measurably loses 0.6% would be worse than saying so.
+
+**3. The transport criterion was mis-specified.** The old gate was "1 MiB ≥ 2× TCP". The measured
+ratio was 1.77× (`roce-lib.md` §4), and it was never going to reach 2×: the HCA sits on a
+**PCIe 3.0 x4** link (`LnkSta x4 (downgraded)`, STATE.md §3), so the ceiling is the slot, not the
+wire. The criterion is now **≥1.5× TCP *and* ≥85% of line rate**, where line rate means what
+`ib_write_bw` sees on that slot: 27.70–27.82 Gb/s per rail is 88% of the x4 payload rate. Both
+halves must be reported together — a TCP leg that is slow for unrelated reasons would otherwise
+"pass" the ratio while the RDMA leg is equally slow.
+
+**Not proven:** no measurement in this addendum. It is a decision record plus two document fixes; the
+striped default has not run on the boxes yet, and the revised criterion has not been re-applied to a
+fresh pair of legs.

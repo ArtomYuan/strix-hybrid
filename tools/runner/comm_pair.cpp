@@ -1,0 +1,478 @@
+// tools/runner/comm_pair.cpp — R2 gate driver: collectives as graph operators.
+//
+// Two processes, one per box. Each rank:
+//   * runs the *same* ggml graph  y = AllReduce(MatMul(W_rank, x))  then
+//     z = MatMul(V, y)  on a CPU backend,
+//   * the reference is the same graph with the collective switched off and
+//     W replaced by W0 + W1 — i.e. the single-machine computation, same
+//     kernels, so a mismatch means the collective is wrong, not that we
+//     compared two different numerics.
+//
+// Both ranks can build the reference locally because W0/W1/x/V are generated
+// from fixed seeds. Nothing is exchanged to verify, only to compute.
+//
+// Modes:
+//   graph     correctness of matmul -> allreduce -> matmul   (the R2 gate)
+//   bench     one allreduce op of --bench-mib, --iters runs   (op latency/band)
+//   alltoall  variable-length alltoallv, mismatched counts both ways
+//   d2h       GPU -> host copy cost for the sizes a graph would need
+//   idle      transport only (bring-up check, no ggml)
+//
+// Roles: server = rank 0 (395-A), client = rank 1 (395-B).
+//
+// No credentials, no paths outside HOME; driven by e3/scripts/r2_gate.py.
+
+#include "comm_op.h"
+
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "ops.h"
+#include "rail.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+struct Args {
+    std::string role = "server";  // server | client
+    std::string mode = "graph";
+    std::string peer = "";
+    int port = 18516;
+    std::vector<std::string> devs = {"enp101s0", "enp101s0d1"};
+    size_t staging_mib = 8;
+    bool no_comm = false;
+    int iters = 20;
+    int bench_mib = 1;
+    bool verbose = false;
+    // problem sizes for the graph mode
+    int64_t K = 512;  // in-features
+    int64_t M = 256;  // out-features (per-rank partials sum to the same M)
+    int64_t L = 64;   // second matmul out-features
+};
+
+void usage(const char * p) {
+    std::printf(
+        "usage: %s [--role server|client] [--mode graph|bench|alltoall|d2h|idle]\n"
+        "          [--peer IP] [--port N] [--devs a,b] [--staging-mib N]\n"
+        "          [--no-comm] [--iters N] [--bench-mib N] [--K N] [--M N] [--L N]\n"
+        "          [--verbose]\n",
+        p);
+}
+
+Args parse(int argc, char ** argv) {
+    Args a;
+    for (int i = 1; i < argc; ++i) {
+        const std::string k = argv[i];
+        auto val = [&]() { return std::string(argv[++i]); };
+        if (k == "--role" && i + 1 < argc) a.role = val();
+        else if (k == "--mode" && i + 1 < argc) a.mode = val();
+        else if (k == "--peer" && i + 1 < argc) a.peer = val();
+        else if (k == "--port" && i + 1 < argc) a.port = std::stoi(val());
+        else if (k == "--devs" && i + 1 < argc) {
+            const std::string v = val();
+            a.devs.clear();
+            size_t s = 0;
+            while (s <= v.size()) {
+                const size_t c = v.find(',', s);
+                a.devs.push_back(v.substr(s, c == std::string::npos ? std::string::npos : c - s));
+                if (c == std::string::npos) break;
+                s = c + 1;
+            }
+        }
+        else if (k == "--staging-mib" && i + 1 < argc) a.staging_mib = (size_t) std::stoul(val());
+        else if (k == "--iters" && i + 1 < argc) a.iters = std::stoi(val());
+        else if (k == "--bench-mib" && i + 1 < argc) a.bench_mib = std::stoi(val());
+        else if (k == "--K" && i + 1 < argc) a.K = std::stoll(val());
+        else if (k == "--M" && i + 1 < argc) a.M = std::stoll(val());
+        else if (k == "--L" && i + 1 < argc) a.L = std::stoll(val());
+        else if (k == "--no-comm") a.no_comm = true;
+        else if (k == "--verbose") a.verbose = true;
+        else { usage(argv[0]); std::exit(2); }
+    }
+    return a;
+}
+
+// Set by main() once the transport is up; the graph ops read it as userdata.
+ggml_comm g_comm;
+
+uint64_t fnv1a(const void * p, size_t n) {
+    const auto * b = static_cast<const uint8_t *>(p);
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+// Deterministic filler. Values are kept small and exactly representable so an
+// fp32 mismatch is a real mismatch and not a rounding of the fixture.
+void fill_lcg(float * p, size_t n, uint32_t seed) {
+    uint32_t s = seed;
+    for (size_t i = 0; i < n; ++i) {
+        s = s * 1664525u + 1013904223u;
+        p[i] = (float) ((int32_t) (s >> 16) % 1000) / 1000.0f;  // [-1, 1) in 1e-3 steps
+    }
+}
+
+struct GraphPair {
+    ggml_context * ctx = nullptr;
+    ggml_cgraph * graph = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+};
+
+bool make_ctx(ggml_context ** ctx, size_t bytes) {
+    ggml_init_params ip{};
+    ip.mem_size = bytes;
+    ip.mem_buffer = nullptr;
+    ip.no_alloc = true;
+    *ctx = ggml_init(ip);
+    return *ctx != nullptr;
+}
+
+int run_graph_mode(const Args & a) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    if (!cpu) {
+        std::fprintf(stderr, "comm_pair: no CPU backend\n");
+        return 1;
+    }
+
+    const int64_t K = a.K, M = a.M, L = a.L;
+
+    // --- graph 1: the distributed one -------------------------------------
+    ggml_context * ctx = nullptr;
+    if (!make_ctx(&ctx, ggml_tensor_overhead() * 32 + ggml_graph_overhead())) return 1;
+    ggml_tensor * W_loc = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);  // [in, out]
+    ggml_tensor * W1   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);  // peer's copy (reference only)
+    ggml_tensor * x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
+    ggml_tensor * V    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, M, L);
+    ggml_tensor * y0   = ggml_mul_mat(ctx, W_loc, x);   // [M, 1] partial product of this rank
+    ggml_tensor * y    = ggml_comm_allreduce(ctx, y0, &g_comm);  // [M, 1] full product
+    ggml_tensor * z    = ggml_mul_mat(ctx, V, y);       // [L, 1]
+    ggml_cgraph * g1   = ggml_new_graph(ctx);
+    ggml_build_forward_expand(g1, z);
+
+    // --- graph 2: single-machine reference, same kernels -------------------
+    ggml_context * rctx = nullptr;
+    if (!make_ctx(&rctx, ggml_tensor_overhead() * 32 + ggml_graph_overhead())) return 1;
+    ggml_tensor * rW0 = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, K, M);
+    ggml_tensor * rW1 = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, K, M);
+    ggml_tensor * rx  = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, K, 1);
+    ggml_tensor * rV  = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, M, L);
+    ggml_tensor * rY  = ggml_mul_mat(rctx, ggml_add(rctx, rW0, rW1), rx);
+    ggml_tensor * rZ  = ggml_mul_mat(rctx, rV, rY);
+    ggml_cgraph * g2  = ggml_new_graph(rctx);
+    ggml_build_forward_expand(g2, rZ);
+
+    ggml_backend_buffer_t b1 = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+    ggml_backend_buffer_t b2 = ggml_backend_alloc_ctx_tensors(rctx, cpu);
+    if (!b1 || !b2) {
+        std::fprintf(stderr, "comm_pair: alloc_ctx_tensors failed\n");
+        return 1;
+    }
+
+    // Fixtures: W0 and W1 are generated identically on both ranks; each rank
+    // owns one of them, and the reference owns the sum.
+    std::vector<float> h(K * M), h1(K * M), hx((size_t) K), hv((size_t) (M * L));
+    fill_lcg(h.data(), h.size(), 1000u);   // W0
+    fill_lcg(h1.data(), h1.size(), 2000u); // W1
+    fill_lcg(hx.data(), hx.size(), 3000u); // x
+    fill_lcg(hv.data(), hv.size(), 4000u); // V
+
+    const int rank = g_comm.rs ? g_comm.rs->rank : 0;
+    ggml_backend_tensor_set(W_loc, (rank == 0 ? h : h1).data(), 0, ggml_nbytes(W_loc));
+    ggml_backend_tensor_set(W1, h1.data(), 0, ggml_nbytes(W1));
+    ggml_backend_tensor_set(x, hx.data(), 0, ggml_nbytes(x));
+    ggml_backend_tensor_set(V, hv.data(), 0, ggml_nbytes(V));
+    ggml_backend_tensor_set(rW0, h.data(), 0, ggml_nbytes(rW0));
+    ggml_backend_tensor_set(rW1, h1.data(), 0, ggml_nbytes(rW1));
+    ggml_backend_tensor_set(rx, hx.data(), 0, ggml_nbytes(rx));
+    ggml_backend_tensor_set(rV, hv.data(), 0, ggml_nbytes(rV));
+
+    // --- run -------------------------------------------------------------
+    const int64_t t0 = ggml_time_us();
+    const ggml_status s1 = ggml_backend_graph_compute(cpu, g1);
+    const int64_t t1 = ggml_time_us();
+    const ggml_status s2 = ggml_backend_graph_compute(cpu, g2);
+    ggml_backend_synchronize(cpu);
+    const int64_t t2 = ggml_time_us();
+    if (s1 != GGML_STATUS_SUCCESS || s2 != GGML_STATUS_SUCCESS) {
+        std::fprintf(stderr, "comm_pair: compute failed %d/%d\n", (int) s1, (int) s2);
+        return 1;
+    }
+
+    std::vector<float> hz((size_t) a.L), hzr((size_t) a.L);
+    ggml_backend_tensor_get(z, hz.data(), 0, ggml_nbytes(z));
+    ggml_backend_tensor_get(rZ, hzr.data(), 0, ggml_nbytes(rZ));
+
+    double max_abs = 0.0, max_rel = 0.0, scale = 0.0;
+    for (int64_t i = 0; i < L; ++i) scale = std::fmax(scale, std::fabs((double) hzr[(size_t) i]));
+    for (int64_t i = 0; i < L; ++i) {
+        const double d = std::fabs((double) hz[(size_t) i] - (double) hzr[(size_t) i]);
+        max_abs = std::fmax(max_abs, d);
+        if (scale > 0) max_rel = std::fmax(max_rel, d / scale);
+    }
+
+    std::printf("MODE graph BLOCK 1\n");
+    std::printf("RANK %d ACTIVE %d\n", rank, g_comm.active ? 1 : 0);
+    std::printf("PROBLEM K=%lld M=%lld L=%lld\n", (long long) K, (long long) M, (long long) L);
+    std::printf("COMM_OPS calls=%llu bytes=%llu\n", (unsigned long long) g_comm.calls,
+                (unsigned long long) g_comm.bytes);
+    std::printf("ALLREDUCE_ELEMS %lld\n", (long long) M);
+    std::printf("Z_FIRST4 %.8f %.8f %.8f %.8f\n", hz[0], hz[1], hz[2], hz[3]);
+    std::printf("ZREF_FIRST4 %.8f %.8f %.8f %.8f\n", hzr[0], hzr[1], hzr[2], hzr[3]);
+    std::printf("Z_FNV64 %016llx\n", (unsigned long long) fnv1a(hz.data(), hz.size() * sizeof(float)));
+    std::printf("ZREF_FNV64 %016llx\n", (unsigned long long) fnv1a(hzr.data(), hzr.size() * sizeof(float)));
+    std::printf("MAX_ABS_ERR %.9g\n", max_abs);
+    std::printf("MAX_REL_ERR %.9g\n", max_rel);
+    // fp16 has ~1e-3 relative resolution; the gate is "equal within fp16 tol".
+    std::printf("EQUAL_WITHIN_FP16 %s\n", max_rel <= 1e-3 ? "PASS" : "FAIL");
+    std::printf("T_GRAPH_US %lld T_REF_US %lld\n", (long long) (t1 - t0), (long long) (t2 - t1));
+
+    ggml_backend_buffer_free(b1);
+    ggml_backend_buffer_free(b2);
+    ggml_free(ctx);
+    ggml_free(rctx);
+    ggml_backend_free(cpu);
+    return max_rel <= 1e-3 ? 0 : 1;
+}
+
+int run_bench_mode(const Args & a) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    if (!cpu) return 1;
+
+    const size_t bytes = (size_t) a.bench_mib * 1024u * 1024u;
+    const size_t n = bytes / sizeof(float);
+    ggml_context * ctx = nullptr;
+    if (!make_ctx(&ctx, ggml_tensor_overhead() * 8 + ggml_graph_overhead())) return 1;
+    ggml_tensor * a0 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) n);
+    ggml_tensor * y = ggml_comm_allreduce(ctx, a0, &g_comm);
+    ggml_cgraph * g = ggml_new_graph(ctx);
+    ggml_build_forward_expand(g, y);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+    if (!buf) return 1;
+
+    std::vector<float> h(n);
+    fill_lcg(h.data(), n, 77u);
+    ggml_backend_tensor_set(a0, h.data(), 0, ggml_nbytes(a0));
+
+    // warm-up (QP caches, page faults, staging alloc)
+    ggml_backend_graph_compute(cpu, g);
+    ggml_backend_synchronize(cpu);
+
+    std::vector<double> ms;
+    ms.reserve((size_t) a.iters);
+    for (int i = 0; i < a.iters; ++i) {
+        const int64_t t0 = ggml_time_us();
+        ggml_backend_graph_compute(cpu, g);
+        ggml_backend_synchronize(cpu);
+        ms.push_back((double) (ggml_time_us() - t0) / 1000.0);
+    }
+    double sum = 0, best = 1e30;
+    for (double v : ms) { sum += v; best = std::fmin(best, v); }
+    const double avg = sum / (double) ms.size();
+
+    std::printf("MODE bench BLOCK 1\n");
+    std::printf("RANK %d ACTIVE %d\n", g_comm.rs ? g_comm.rs->rank : 0, g_comm.active ? 1 : 0);
+    std::printf("BYTES %zu ITERS %d\n", bytes, a.iters);
+    std::printf("OP_AVG_MS %.3f OP_BEST_MS %.3f\n", avg, best);
+    std::printf("GBPS_AVG %.3f (payload bytes moved per direction, wall clock of one op)\n",
+                bytes / (avg / 1000.0) / 1e9);
+    std::printf("COMM_OPS calls=%llu bytes=%llu\n", (unsigned long long) g_comm.calls,
+                (unsigned long long) g_comm.bytes);
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(cpu);
+    return 0;
+}
+
+int run_alltoall_mode(const Args & a) {
+    (void) a;
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    if (!cpu) return 1;
+
+    // Mismatched on purpose: rank 0 ships 8 int64 and receives 5,
+    // rank 1 ships 5 and receives 8. Capacity must hold the larger side.
+    ggml_context * ctx = nullptr;
+    if (!make_ctx(&ctx, ggml_tensor_overhead() * 8 + ggml_graph_overhead())) return 1;
+    ggml_tensor * snd = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 8);
+    ggml_tensor * guard = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    ggml_comm_a2av cfg;
+    cfg.comm = &g_comm;
+    const int rank = g_comm.rs ? g_comm.rs->rank : 0;
+    if (rank == 0) {
+        cfg.sendcounts[0] = 0; cfg.sendcounts[1] = 8;
+        cfg.recvcounts[0] = 0; cfg.recvcounts[1] = 5;
+    } else {
+        cfg.sendcounts[0] = 5; cfg.sendcounts[1] = 0;
+        cfg.recvcounts[0] = 8; cfg.recvcounts[1] = 0;
+    }
+    ggml_tensor * out = ggml_comm_alltoallv_i64(ctx, snd, guard, &cfg);
+    ggml_cgraph * g = ggml_new_graph(ctx);
+    ggml_build_forward_expand(g, out);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+    if (!buf) return 1;
+
+    const int32_t one = 1;
+    ggml_backend_tensor_set(guard, &one, 0, sizeof(one));
+    std::vector<int64_t> mine(8);
+    for (int i = 0; i < 8; ++i) mine[(size_t) i] = (int64_t) rank * 1000 + i;  // rank-tagged
+    ggml_backend_tensor_set(snd, mine.data(), 0, ggml_nbytes(snd));
+
+    const ggml_status st = ggml_backend_graph_compute(cpu, g);
+    ggml_backend_synchronize(cpu);
+    if (st != GGML_STATUS_SUCCESS) {
+        std::printf("A2AV_COMPUTE FAIL %d\n", (int) st);
+        return 1;
+    }
+
+    std::vector<int64_t> got(8, -1);
+    ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+
+    // Expected: the peer's block at the front, laid out by source rank.
+    const int peer = 1 - rank;
+    const size_t n_expect = (size_t) (rank == 0 ? 5 : 8);
+    bool ok = true;
+    for (size_t i = 0; i < n_expect; ++i) {
+        const int64_t want = (int64_t) peer * 1000 + (int64_t) i;
+        if (got[i] != want) {
+            ok = false;
+            std::printf("A2AV_MISMATCH idx=%zu got=%lld want=%lld\n", i, (long long) got[i],
+                        (long long) want);
+        }
+    }
+    std::printf("MODE alltoall BLOCK 1\n");
+    std::printf("RANK %d ACTIVE %d\n", rank, g_comm.active ? 1 : 0);
+    std::printf("SENDS %zu RECVS %zu\n", cfg.sendcounts[peer], cfg.recvcounts[peer]);
+    std::printf("GOT:");
+    for (size_t i = 0; i < n_expect; ++i) std::printf(" %lld", (long long) got[i]);
+    std::printf("\n");
+    std::printf("A2AV_VERIFY %s\n", ok ? "PASS" : "FAIL");
+    std::printf("COMM_OPS calls=%llu bytes=%llu\n", (unsigned long long) g_comm.calls,
+                (unsigned long long) g_comm.bytes);
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(cpu);
+    return ok ? 0 : 1;
+}
+
+int run_d2h_mode(const Args & a) {
+    (void) a;
+    ggml_backend_load_all();
+    const size_t nd = ggml_backend_dev_count();
+    ggml_backend_dev_t gpu = nullptr;
+    for (size_t i = 0; i < nd; ++i) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+        std::printf("DEV %zu %s type=%d\n", i, ggml_backend_dev_name(d), (int) ggml_backend_dev_type(d));
+        // Strix Halo reports its ROCm device as IGPU (host memory), not GPU.
+        // Both matter here: what we measure is the copy the scheduler would
+        // insert for a CPU-side collective.
+        if (!gpu && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            gpu = d;
+        }
+    }
+    if (!gpu) {
+        std::printf("D2H_NO_GPU\n");
+        return 0;
+    }
+    ggml_backend_t be = ggml_backend_dev_init(gpu, nullptr);
+    if (!be) {
+        std::printf("D2H_INIT_FAIL\n");
+        return 1;
+    }
+
+    // Sizes that matter for the collectives: an attention/MLP allreduce payload.
+    const size_t sizes[] = {64u << 10, 256u << 10, 1u << 20, 4u << 20, 16u << 20};
+    for (size_t sz : sizes) {
+        ggml_init_params ip{};
+        ip.mem_size = ggml_tensor_overhead() * 4;
+        ip.no_alloc = true;
+        ip.mem_buffer = nullptr;
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) (sz / sizeof(float)));
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        if (!buf) {
+            std::printf("SIZE %zu ALLOC_FAIL\n", sz);
+            ggml_free(ctx);
+            continue;
+        }
+        std::vector<uint8_t> host(sz, 1);
+        ggml_backend_tensor_set(t, host.data(), 0, sz);
+        ggml_backend_synchronize(be);
+        // warm-up then a small series; H2D is measured too so the asymmetry of
+        // the APU path is visible in the table rather than assumed.
+        double best_g = 1e30, best_s = 1e30;
+        for (int i = 0; i < 6; ++i) {
+            int64_t t0 = ggml_time_us();
+            ggml_backend_tensor_get(t, host.data(), 0, sz);
+            ggml_backend_synchronize(be);
+            best_g = std::fmin(best_g, (double) (ggml_time_us() - t0));
+            t0 = ggml_time_us();
+            ggml_backend_tensor_set(t, host.data(), 0, sz);
+            ggml_backend_synchronize(be);
+            best_s = std::fmin(best_s, (double) (ggml_time_us() - t0));
+        }
+        std::printf("SIZE %zu D2H_US %.1f D2H_GBPS %.2f H2D_US %.1f H2D_GBPS %.2f\n", sz, best_g,
+                    sz / (best_g * 1e3), best_s, sz / (best_s * 1e3));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+    ggml_backend_free(be);
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char ** argv) {
+    const Args a = parse(argc, argv);
+
+    // Transport bring-up is common to every mode except d2h.
+    roce::RailSet rs;
+    if (a.mode != "d2h") {
+        rs.ctrl_port = (uint16_t) a.port;
+        try {
+            rs.open(a.devs, a.staging_mib << 20);
+            if (a.role == "server") {
+                rs.listen_and_accept(1);
+            } else {
+                if (a.peer.empty()) {
+                    std::fprintf(stderr, "comm_pair: --peer required for client\n");
+                    return 2;
+                }
+                rs.dial(a.peer, 1);
+            }
+            rs.handshake();
+        } catch (const std::exception & e) {
+            std::fprintf(stderr, "comm_pair: transport setup failed: %s\n", e.what());
+            return 1;
+        }
+        g_comm.rs = &rs;
+        g_comm.active = !a.no_comm;
+        g_comm.verbose = a.verbose;
+        std::printf("INFO role=%s rank=%d size=%d rails_up=%d staging_mib=%zu active=%d\n",
+                    a.role.c_str(), rs.rank, rs.size, rs.rails_up(), rs.buf_len >> 20,
+                    g_comm.active ? 1 : 0);
+        std::fflush(stdout);
+    }
+
+    int rc = 0;
+    if (a.mode == "graph") rc = run_graph_mode(a);
+    else if (a.mode == "bench") rc = run_bench_mode(a);
+    else if (a.mode == "alltoall") rc = run_alltoall_mode(a);
+    else if (a.mode == "d2h") rc = run_d2h_mode(a);
+    else if (a.mode == "idle") std::printf("MODE idle OK\n");
+    else { std::printf("MODE unknown %s\n", a.mode.c_str()); rc = 2; }
+
+    if (a.mode != "d2h") rs.close();
+    std::printf("RUN_RC %d\n", rc);
+    return rc;
+}

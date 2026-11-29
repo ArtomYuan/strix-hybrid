@@ -7,6 +7,19 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- `tools/runner/`：M2 自研 runner 的头两片（R1 单机等价、R2 通信进图）。
+  `runner.cpp` 直接链 `libllama`/`libggml` 自建 batch（`llama_batch_ext_*` + `llama_process`，与 fork 的 CLI
+  走同一套新 API，不用已废弃的 `llama_decode`），`comm_op.{h,cpp}` 用 `ggml_map_custom1/2` 把 allreduce 与
+  alltoallv 做成图算子、回调里调 `tools/roce`，`comm_pair.cpp` 是两机闸门驱动。仓库根新增
+  `make runner` / `make runner-comm`。
+- 实测（R1，395-B，olMoE q4_k_m）：同一 prompt、贪心 `-n 32`，runner 生成文本与 fork 的非交互 completion
+  CLI 逐字节相同（120 B，sha256 `eee3ff50…`，只差 CLI 自己补的两个换行），两次自比的 token id 与文本都相同；
+  runner 的 32 个 token id 与把 CLI 文本重新分词的 id 完全一致。反例记录：本 fork 的 `llama-cli` 已是对话 TUI
+  （闭着 stdin 也打印命令表并阻塞），`-st` 还会套 ChatML 模板，所以对照用的是同一源码树的 `llama-completion -no-cnv`。
+- 实测（R2，双机）：图 `matmul → allreduce → matmul` 与单机参考最大相对误差 `1.09e-7`（判据 1e-3，fp16 容差），
+  两端 z 的 FNV-1a 相同；变长 alltoallv（双向计数 8/5 不相等）逐值校验通过；1 MiB allreduce 单算子
+  1.006 ms（1.04 GB/s）、4 MiB 2.02 ms（2.08 GB/s）；APU 上 1 MiB D2H 35 µs、4 MiB 140 µs、16 MiB 604 µs，
+  即 1 MiB 集合通信里搬运只占 3.5%。口径：单算子、单 rail、无分条、观测未介入。
 - `tools/roce/rpc-multirail/apply_rpc_tensorhash2.py` + `ggml-rpc-tensorhash2.diff`：把端到端哈希闸门补到
   **响应方向**——客户端在 dispatcher 里对 GET/GET2D 响应落地的 buffer 打 FNV-1a（一处覆盖同步回调与
   `get_tensor_async` 两条路径），服务端对即将上线的 `response` 向量打同一个 hash；每行加 `dir=set|get|get2d`
@@ -70,6 +83,14 @@
   128693673984）。
 
 ### 变更
+- `GGML_RPC_STRIPE` 语义反转：分条改为**默认开启**，关闭用 `GGML_RPC_NO_STRIPE=1`（或
+  `GGML_RPC_STRIPE=0`），`GGML_RPC_STRIPE=1` 仍可传但已是空操作；依据是附录 4/5 的两个字节闸门（ADR-0018
+  附录 6）。**这次改的是源码，两台机器上跑的仍是旧默认**，重新部署需要两端重建并重跑字节闸门，未做即不算落地。
+- `tools/roce` 侧没有分条开关，也不打算加：集合通信用单 rail，因为双 rail 实测不涨带宽（27.58 vs 27.76 Gb/s），
+  "分条默认开启"在这半边是空操作——写进 ADR-0018 附录 6，免得下一个人去找一个不存在的开关。
+- 传输判据：`1 MB ≥2× TCP` 改为 **≥1.5× TCP 且 ≥85% 线速**。旧判据本身就够不到：HCA 挂在 PCIe 3.0 x4
+  （`LnkSta x4 (downgraded)`）上，实测 27.70–27.82 Gb/s = x4 线速的 88%，而 1 MiB 对 TCP 是 1.77×。两个条件
+  必须同时报，否则一条慢 TCP 腿能把慢 RDMA 腿"判过"。
 - ADR-0018 追加第三条 addendum（2026-11-30 round 7）：推翻「分条不可用」与「RNR 预算耗尽」两条旧判断，
   记录真正的容量边界（7 → 8）、非主 rail 降级、async event 轮询与拔 rail 实测；`timeout` 14 → 12、
   `min_rnr_timer` 1 → 14 标明为安全垫，不是根因。

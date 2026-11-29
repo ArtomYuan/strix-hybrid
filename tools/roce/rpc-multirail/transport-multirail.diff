@@ -1116,10 +1116,24 @@
 +// Alternate rails per chunk. Both rails share the HCA's PCIe link, so this is about spreading
 +// queueing and surviving a failure, not about adding bandwidth (measured: 27.58 vs 27.76 Gb/s).
 +rdma_conn * socket_t::impl::rail_for_chunk() {
-+    // Striping is opt-in: with it on, one connection in nine dies early in a real llama.cpp run
-+    // (see e3/artifacts/rpc-multirail.md §5), so the default keeps every payload on the rail the
-+    // RPC connection actually arrived on. Both rails are still brought up and monitored.
-+    static const bool stripe = std::getenv("GGML_RPC_STRIPE") != nullptr;
++    // Striping is ON by default (owner decision 2026-11-30, ADR-0018 addendum 6). It used to be
++    // opt-in while the give-up bound was one frame too small; that was fixed, and two gates then
++    // ran it green: 30 legs / 390 connections with byte-identical payloads on both ends
++    // (addendum 4, request direction) and 3 more legs with identical get digests (addendum 5,
++    // response direction), including legs with a rail physically down.
++    // Turn it off with GGML_RPC_NO_STRIPE=1 (or GGML_RPC_STRIPE=0) to get the old behaviour:
++    // every payload stays on the rail the RPC connection arrived on, both rails still monitored.
++    static const bool stripe = [] {
++        const char * off = std::getenv("GGML_RPC_NO_STRIPE");
++        if (off != nullptr && off[0] != '0') {
++            return false;
++        }
++        const char * on = std::getenv("GGML_RPC_STRIPE");
++        if (on != nullptr && (on[0] == '0' || on[0] == 'n' || on[0] == 'N')) {
++            return false;
++        }
++        return true;
++    }();
 +    if (!stripe) {
 +        return rdma.get();
 +    }
