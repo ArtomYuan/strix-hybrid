@@ -16,6 +16,12 @@
 //   bench     one allreduce op of --bench-mib, --iters runs   (op latency/band)
 //   alltoall  variable-length alltoallv, mismatched counts both ways
 //   d2h       GPU -> host copy cost for the sizes a graph would need
+//   sched     same graph under ggml_backend_sched(accel, cpu): does the scheduler
+//             put the CPU-only collective on the CPU and copy around it, and
+//             what do those copies cost (R2 gap 1)
+//   survive   one allreduce node executed --iters times while an external
+//             process pulls a rail: does the *op layer* fail over the way the
+//             transport layer does (R2 gap 2)
 //   idle      transport only (bring-up check, no ggml)
 //
 // Roles: server = rank 0 (395-A), client = rank 1 (395-B).
@@ -31,6 +37,7 @@
 #include "ops.h"
 #include "rail.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -50,6 +57,8 @@ struct Args {
     bool no_comm = false;
     int iters = 20;
     int bench_mib = 1;
+    int check_every = 50;
+    int report_every = 200;
     bool verbose = false;
     // problem sizes for the graph mode
     int64_t K = 512;  // in-features
@@ -59,10 +68,10 @@ struct Args {
 
 void usage(const char * p) {
     std::printf(
-        "usage: %s [--role server|client] [--mode graph|bench|alltoall|d2h|idle]\n"
+        "usage: %s [--role server|client] [--mode graph|bench|alltoall|d2h|sched|survive|idle]\n"
         "          [--peer IP] [--port N] [--devs a,b] [--staging-mib N]\n"
         "          [--no-comm] [--iters N] [--bench-mib N] [--K N] [--M N] [--L N]\n"
-        "          [--verbose]\n",
+        "          [--check-every N] [--report-every N] [--verbose]\n",
         p);
 }
 
@@ -93,6 +102,8 @@ Args parse(int argc, char ** argv) {
         else if (k == "--M" && i + 1 < argc) a.M = std::stoll(val());
         else if (k == "--L" && i + 1 < argc) a.L = std::stoll(val());
         else if (k == "--no-comm") a.no_comm = true;
+        else if (k == "--check-every" && i + 1 < argc) a.check_every = std::max(1, std::stoi(val()));
+        else if (k == "--report-every" && i + 1 < argc) a.report_every = std::max(1, std::stoi(val()));
         else if (k == "--verbose") a.verbose = true;
         else { usage(argv[0]); std::exit(2); }
     }
@@ -154,7 +165,7 @@ int run_graph_mode(const Args & a) {
     ggml_tensor * x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
     ggml_tensor * V    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, M, L);
     ggml_tensor * y0   = ggml_mul_mat(ctx, W_loc, x);   // [M, 1] partial product of this rank
-    ggml_tensor * y    = ggml_comm_allreduce(ctx, y0, &g_comm);  // [M, 1] full product
+    ggml_tensor * y    = ggml_comm_allreduce_tagged(ctx, y0, &g_comm, "graph.allreduce");  // [M, 1] full product
     ggml_tensor * z    = ggml_mul_mat(ctx, V, y);       // [L, 1]
     ggml_cgraph * g1   = ggml_new_graph(ctx);
     ggml_build_forward_expand(g1, z);
@@ -223,8 +234,7 @@ int run_graph_mode(const Args & a) {
     std::printf("MODE graph BLOCK 1\n");
     std::printf("RANK %d ACTIVE %d\n", rank, g_comm.active ? 1 : 0);
     std::printf("PROBLEM K=%lld M=%lld L=%lld\n", (long long) K, (long long) M, (long long) L);
-    std::printf("COMM_OPS calls=%llu bytes=%llu\n", (unsigned long long) g_comm.calls,
-                (unsigned long long) g_comm.bytes);
+    ggml_comm_report(&g_comm);
     std::printf("ALLREDUCE_ELEMS %lld\n", (long long) M);
     std::printf("Z_FIRST4 %.8f %.8f %.8f %.8f\n", hz[0], hz[1], hz[2], hz[3]);
     std::printf("ZREF_FIRST4 %.8f %.8f %.8f %.8f\n", hzr[0], hzr[1], hzr[2], hzr[3]);
@@ -285,8 +295,7 @@ int run_bench_mode(const Args & a) {
     std::printf("OP_AVG_MS %.3f OP_BEST_MS %.3f\n", avg, best);
     std::printf("GBPS_AVG %.3f (payload bytes moved per direction, wall clock of one op)\n",
                 bytes / (avg / 1000.0) / 1e9);
-    std::printf("COMM_OPS calls=%llu bytes=%llu\n", (unsigned long long) g_comm.calls,
-                (unsigned long long) g_comm.bytes);
+    ggml_comm_report(&g_comm);
 
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
@@ -356,8 +365,7 @@ int run_alltoall_mode(const Args & a) {
     for (size_t i = 0; i < n_expect; ++i) std::printf(" %lld", (long long) got[i]);
     std::printf("\n");
     std::printf("A2AV_VERIFY %s\n", ok ? "PASS" : "FAIL");
-    std::printf("COMM_OPS calls=%llu bytes=%llu\n", (unsigned long long) g_comm.calls,
-                (unsigned long long) g_comm.bytes);
+    ggml_comm_report(&g_comm);
 
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
@@ -430,6 +438,358 @@ int run_d2h_mode(const Args & a) {
     return 0;
 }
 
+// Best-of-6 D2H/H2D for `bytes` on `be`. Own context, so it can run after the
+// scheduler has already allocated its own buffers.
+bool measure_copy(ggml_backend_t be, size_t bytes, double & d2h_us, double & h2d_us) {
+    ggml_init_params ip{};
+    ip.mem_size = ggml_tensor_overhead() * 4;
+    ip.mem_buffer = nullptr;
+    ip.no_alloc = true;
+    ggml_context * ctx = ggml_init(ip);
+    if (!ctx) return false;
+    ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) (bytes / sizeof(float)));
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    if (!buf) {
+        ggml_free(ctx);
+        return false;
+    }
+    std::vector<uint8_t> host(bytes, 1);
+    ggml_backend_tensor_set(t, host.data(), 0, bytes);
+    ggml_backend_synchronize(be);
+    double bg = 1e30, bs = 1e30;
+    for (int i = 0; i < 6; ++i) {
+        int64_t t0 = ggml_time_us();
+        ggml_backend_tensor_get(t, host.data(), 0, bytes);
+        ggml_backend_synchronize(be);
+        bg = std::fmin(bg, (double) (ggml_time_us() - t0));
+        t0 = ggml_time_us();
+        ggml_backend_tensor_set(t, host.data(), 0, bytes);
+        ggml_backend_synchronize(be);
+        bs = std::fmin(bs, (double) (ggml_time_us() - t0));
+    }
+    d2h_us = bg;
+    h2d_us = bs;
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return true;
+}
+
+// --- sched: let ggml_backend_sched place a graph containing a CPU-only op ----
+//
+// R2's first gap. Same graph shape as `graph` mode, but here the scheduler
+// decides where every node runs: the accel backend is registered first (higher
+// priority), the CPU second, and nothing is assigned by hand. What we want to
+// know is (a) does the scheduler move the collective to the CPU instead of
+// failing, (b) how many splits/copies that costs, and (c) what the copies cost
+// at the payload size the collective actually carries.
+int run_sched_mode(const Args & a) {
+    ggml_backend_load_all();
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    if (!cpu) {
+        std::printf("SCHED_NO_CPU\n");
+        return 1;
+    }
+
+    ggml_backend_dev_t accdev = nullptr;
+    const size_t nd = ggml_backend_dev_count();
+    for (size_t i = 0; i < nd; ++i) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+        std::printf("DEV %zu %s type=%d\n", i, ggml_backend_dev_name(d),
+                    (int) ggml_backend_dev_type(d));
+        // Strix Halo reports its ROCm device as IGPU (host memory), not GPU, so
+        // "not CPU" is the test (same as d2h mode).
+        if (!accdev && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            accdev = d;
+        }
+    }
+    if (!accdev) {
+        std::printf("SCHED_NO_ACCEL detail=only-CPU-devices\n");
+        ggml_backend_free(cpu);
+        return 0;
+    }
+    ggml_backend_t acc = ggml_backend_dev_init(accdev, nullptr);
+    if (!acc) {
+        std::printf("SCHED_ACCEL_INIT_FAIL dev=%s\n", ggml_backend_dev_name(accdev));
+        ggml_backend_free(cpu);
+        return 1;
+    }
+
+    ggml_backend_t backs[2] = {acc, cpu};
+    ggml_backend_sched_t sched =
+        ggml_backend_sched_new(backs, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false);
+    if (!sched) {
+        std::printf("SCHED_NEW_FAIL\n");
+        ggml_backend_free(acc);
+        ggml_backend_free(cpu);
+        return 1;
+    }
+
+    const int64_t K = a.K, M = a.M, L = a.L;
+
+    ggml_context * ctx = nullptr;
+    if (!make_ctx(&ctx, ggml_tensor_overhead() * 32 + ggml_graph_overhead())) return 1;
+    ggml_tensor * W_loc = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);
+    ggml_tensor * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
+    ggml_tensor * V     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, M, L);
+    ggml_tensor * y0    = ggml_mul_mat(ctx, W_loc, x);
+    ggml_tensor * y     = ggml_comm_allreduce_tagged(ctx, y0, &g_comm, "sched.allreduce");
+    ggml_tensor * z     = ggml_mul_mat(ctx, V, y);
+    ggml_cgraph * g1    = ggml_new_graph(ctx);
+    ggml_build_forward_expand(g1, z);
+
+    ggml_context * rctx = nullptr;
+    if (!make_ctx(&rctx, ggml_tensor_overhead() * 32 + ggml_graph_overhead())) return 1;
+    ggml_tensor * rW0 = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, K, M);
+    ggml_tensor * rW1 = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, K, M);
+    ggml_tensor * rx  = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, K, 1);
+    ggml_tensor * rV  = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, M, L);
+    ggml_tensor * rY  = ggml_mul_mat(rctx, ggml_add(rctx, rW0, rW1), rx);
+    ggml_tensor * rZ  = ggml_mul_mat(rctx, rV, rY);
+    ggml_cgraph * g2  = ggml_new_graph(rctx);
+    ggml_build_forward_expand(g2, rZ);
+
+    ggml_backend_buffer_t b2 = ggml_backend_alloc_ctx_tensors(rctx, cpu);
+    if (!b2) {
+        std::printf("SCHED_REF_ALLOC_FAIL\n");
+        return 1;
+    }
+    if (!ggml_backend_sched_alloc_graph(sched, g1)) {
+        std::printf("SCHED_ALLOC_FAIL\n");
+        ggml_backend_buffer_free(b2);
+        return 1;
+    }
+
+    auto where = [&](ggml_tensor * t) -> const char * {
+        ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched, t);
+        return b ? ggml_backend_name(b) : "none";
+    };
+
+    std::vector<float> h(K * M), h1(K * M), hx((size_t) K), hv((size_t) (M * L));
+    fill_lcg(h.data(), h.size(), 1000u);   // W0
+    fill_lcg(h1.data(), h1.size(), 2000u); // W1
+    fill_lcg(hx.data(), hx.size(), 3000u); // x
+    fill_lcg(hv.data(), hv.size(), 4000u); // V
+
+    const int rank = g_comm.rs ? g_comm.rs->rank : 0;
+    ggml_backend_tensor_set(W_loc, (rank == 0 ? h : h1).data(), 0, ggml_nbytes(W_loc));
+    ggml_backend_tensor_set(x, hx.data(), 0, ggml_nbytes(x));
+    ggml_backend_tensor_set(V, hv.data(), 0, ggml_nbytes(V));
+    ggml_backend_tensor_set(rW0, h.data(), 0, ggml_nbytes(rW0));
+    ggml_backend_tensor_set(rW1, h1.data(), 0, ggml_nbytes(rW1));
+    ggml_backend_tensor_set(rx, hx.data(), 0, ggml_nbytes(rx));
+    ggml_backend_tensor_set(rV, hv.data(), 0, ggml_nbytes(rV));
+
+    // First run pays any one-off split/allocation work; the average below is of
+    // the three runs after it.
+    const int64_t t0 = ggml_time_us();
+    const ggml_status s1 = ggml_backend_sched_graph_compute(sched, g1);
+    ggml_backend_sched_synchronize(sched);
+    const int64_t t_first = ggml_time_us() - t0;
+    int64_t t_sched_sum = 0;
+    for (int i = 0; i < 3; ++i) {
+        const int64_t ti = ggml_time_us();
+        ggml_backend_sched_graph_compute(sched, g1);
+        ggml_backend_sched_synchronize(sched);
+        t_sched_sum += ggml_time_us() - ti;
+    }
+
+    const ggml_status s2 = ggml_backend_graph_compute(cpu, g2);
+    ggml_backend_synchronize(cpu);
+    int64_t t_ref_sum = 0;
+    for (int i = 0; i < 3; ++i) {
+        const int64_t ti = ggml_time_us();
+        ggml_backend_graph_compute(cpu, g2);
+        ggml_backend_synchronize(cpu);
+        t_ref_sum += ggml_time_us() - ti;
+    }
+    if (s1 != GGML_STATUS_SUCCESS || s2 != GGML_STATUS_SUCCESS) {
+        std::printf("SCHED_COMPUTE_FAIL %d/%d\n", (int) s1, (int) s2);
+        return 1;
+    }
+
+    std::vector<float> hz((size_t) a.L), hzr((size_t) a.L);
+    ggml_backend_tensor_get(z, hz.data(), 0, ggml_nbytes(z));
+    ggml_backend_tensor_get(rZ, hzr.data(), 0, ggml_nbytes(rZ));
+
+    double max_abs = 0.0, max_rel = 0.0, scale = 0.0;
+    for (int64_t i = 0; i < L; ++i) scale = std::fmax(scale, std::fabs((double) hzr[(size_t) i]));
+    for (int64_t i = 0; i < L; ++i) {
+        const double d = std::fabs((double) hz[(size_t) i] - (double) hzr[(size_t) i]);
+        max_abs = std::fmax(max_abs, d);
+        if (scale > 0) max_rel = std::fmax(max_rel, d / scale);
+    }
+
+    const size_t payload = ggml_nbytes(y);
+    double d2h = -1, h2d = -1;
+    const bool copied = measure_copy(acc, payload, d2h, h2d);
+
+    // Control: the same three matmuls with no CPU-only node, so the whole graph
+    // stays on the accel backend. Without this number "sched is slow" cannot be
+    // separated from "this iGPU backend has a fixed per-graph cost".
+    int64_t t_accel_avg = -1;
+    {
+        ggml_context * gctx = nullptr;
+        if (make_ctx(&gctx, ggml_tensor_overhead() * 16 + ggml_graph_overhead())) {
+            ggml_tensor * gW = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, M);
+            ggml_tensor * gx = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, 1);
+            ggml_tensor * gV = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, M, L);
+            ggml_tensor * gY = ggml_mul_mat(gctx, gW, gx);
+            ggml_tensor * gZ = ggml_mul_mat(gctx, gV, gY);
+            ggml_cgraph * g3 = ggml_new_graph(gctx);
+            ggml_build_forward_expand(g3, gZ);
+            ggml_backend_buffer_t bg = ggml_backend_alloc_ctx_tensors(gctx, acc);
+            if (bg) {
+                ggml_backend_tensor_set(gW, (rank == 0 ? h : h1).data(), 0, ggml_nbytes(gW));
+                ggml_backend_tensor_set(gx, hx.data(), 0, ggml_nbytes(gx));
+                ggml_backend_tensor_set(gV, hv.data(), 0, ggml_nbytes(gV));
+                ggml_backend_synchronize(acc);  // warm: first launch loads kernels
+                ggml_backend_graph_compute(acc, g3);
+                ggml_backend_synchronize(acc);
+                int64_t sum = 0;
+                for (int i = 0; i < 3; ++i) {
+                    const int64_t ti = ggml_time_us();
+                    ggml_backend_graph_compute(acc, g3);
+                    ggml_backend_synchronize(acc);
+                    sum += ggml_time_us() - ti;
+                }
+                t_accel_avg = sum / 3;
+                ggml_backend_buffer_free(bg);
+            }
+            ggml_free(gctx);
+        }
+    }
+
+    std::printf("MODE sched BLOCK 1\n");
+    std::printf("RANK %d ACTIVE %d\n", rank, g_comm.active ? 1 : 0);
+    std::printf("SCHED_ACCEL %s\n", ggml_backend_name(acc));
+    std::printf("SCHED_SPLITS n=%d copies=%d\n", ggml_backend_sched_get_n_splits(sched),
+                ggml_backend_sched_get_n_copies(sched));
+    std::printf("SCHED_LAYOUT W_loc=%s x=%s y0=%s allreduce=%s z=%s\n", where(W_loc), where(x),
+                where(y0), where(y), where(z));
+    std::printf("PROBLEM K=%lld M=%lld L=%lld PAYLOAD_BYTES %zu\n", (long long) K, (long long) M,
+                (long long) L, payload);
+    std::printf("T_SCHED_FIRST_US %lld T_SCHED_AVG_US %.1f T_CPUREF_AVG_US %.1f\n",
+                (long long) t_first, t_sched_sum / 3.0, t_ref_sum / 3.0);
+    if (t_accel_avg >= 0) {
+        std::printf("T_ACCEL_ONLY_AVG_US %lld (same 3 matmuls, no CPU node)\n",
+                    (long long) t_accel_avg);
+    }
+    if (copied) {
+        std::printf("COPY_AT_PAYLOAD D2H_US %.1f H2D_US %.1f ROUNDTRIP_PCT_OF_SCHED %.1f\n", d2h,
+                    h2d, 100.0 * (d2h + h2d) / (t_sched_sum / 3.0));
+    } else {
+        std::printf("COPY_AT_PAYLOAD FAIL\n");
+    }
+    std::printf("Z_FNV64 %016llx\n", (unsigned long long) fnv1a(hz.data(), hz.size() * sizeof(float)));
+    std::printf("ZREF_FNV64 %016llx\n",
+                (unsigned long long) fnv1a(hzr.data(), hzr.size() * sizeof(float)));
+    std::printf("MAX_ABS_ERR %.9g\n", max_abs);
+    std::printf("MAX_REL_ERR %.9g\n", max_rel);
+    std::printf("EQUAL_WITHIN_FP16 %s\n", max_rel <= 1e-3 ? "PASS" : "FAIL");
+    ggml_comm_report(&g_comm);
+
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(b2);
+    ggml_free(ctx);
+    ggml_free(rctx);
+    ggml_backend_free(acc);
+    ggml_backend_free(cpu);
+    return max_rel <= 1e-3 ? 0 : 1;
+}
+
+// --- survive: the op layer under a physical rail pull ------------------------
+//
+// R2's second gap. One allreduce node, executed --iters times, each iteration
+// checked against the value two ranks must produce (2*base + 1). The rail is
+// pulled by an external process (e3/scripts/r11_op_failover.sh), so this binary
+// only has to be honest about what happened: iteration progress, rails_up,
+// the shared ops_retries() counter, and whether every checked value was right.
+int run_survive_mode(const Args & a) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    if (!cpu) return 1;
+
+    const size_t bytes = (size_t) a.bench_mib * 1024u * 1024u;
+    const size_t n = bytes / sizeof(float);
+    ggml_context * ctx = nullptr;
+    if (!make_ctx(&ctx, ggml_tensor_overhead() * 8 + ggml_graph_overhead())) return 1;
+    ggml_tensor * a0 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) n);
+    ggml_tensor * y  = ggml_comm_allreduce_tagged(ctx, a0, &g_comm, "survive.allreduce");
+    ggml_cgraph * g  = ggml_new_graph(ctx);
+    ggml_build_forward_expand(g, y);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+    if (!buf) {
+        std::printf("SURVIVE_ALLOC_FAIL\n");
+        return 1;
+    }
+
+    const int rank = g_comm.rs ? g_comm.rs->rank : 0;
+    std::vector<float> base(n), mine(n);
+    fill_lcg(base.data(), n, 77u);
+    for (size_t i = 0; i < n; ++i) mine[i] = base[i] + (float) rank;
+    ggml_backend_tensor_set(a0, mine.data(), 0, ggml_nbytes(a0));
+
+    // No warm-up call: the first iteration is part of the contract (a rail can
+    // fail on the first op too), and its cost is visible in max_ms.
+    roce::ops_reset_retries();
+    std::vector<float> got(n, 0.0f);
+    int fails = 0, checked = 0;
+    double sum_ms = 0.0, max_ms = 0.0;
+    int it = 0;
+    for (; it < a.iters; ++it) {
+        const int64_t t0 = ggml_time_us();
+        const ggml_status st = ggml_backend_graph_compute(cpu, g);
+        ggml_backend_synchronize(cpu);
+        const double dt = (double) (ggml_time_us() - t0) / 1000.0;
+        sum_ms += dt;
+        max_ms = std::fmax(max_ms, dt);
+        if (st != GGML_STATUS_SUCCESS) {
+            std::printf("SURVIVE_COMPUTE_FAIL iter=%d st=%d us=%.1f\n", it, (int) st, dt * 1000.0);
+            ++fails;
+            break;
+        }
+        if (it % a.check_every == 0 || it + 1 == a.iters) {
+            ggml_backend_tensor_get(y, got.data(), 0, ggml_nbytes(y));
+            ++checked;
+            bool ok = true;
+            size_t first_bad = 0;
+            const double want0 = (double) base[0] * 2.0 + 1.0;
+            for (size_t i = 0; i < n; ++i) {
+                const double want = (double) base[i] * 2.0 + 1.0;
+                if (std::fabs((double) got[i] - want) > 1e-4 * std::fmax(1.0, want)) {
+                    ok = false;
+                    first_bad = i;
+                    break;
+                }
+            }
+            if (!ok) {
+                std::printf("SURVIVE_BAD iter=%zu idx=%zu got=%.6f want=%.6f want0=%.6f\n", (size_t) it,
+                            first_bad, (double) got[first_bad], (double) base[first_bad] * 2.0 + 1.0,
+                            want0);
+                ++fails;
+                break;
+            }
+        }
+        if (it % a.report_every == 0) {
+            std::printf("SURVIVE_ITER %d rails_up=%d retries=%d avg_ms=%.3f us_last=%.1f\n", it,
+                        g_comm.rs ? g_comm.rs->rails_up() : 0, roce::ops_retries(),
+                        sum_ms / (double) (it + 1), dt * 1000.0);
+            std::fflush(stdout);
+        }
+    }
+
+    std::printf("SURVIVE result=%s iters_done=%d checked=%d fails=%d avg_ms=%.3f max_ms=%.3f "
+                "retries=%d rails_up=%d\n",
+                fails == 0 ? "PASS" : "FAIL", it, checked, fails,
+                it > 0 ? sum_ms / (double) it : 0.0, max_ms, roce::ops_retries(),
+                g_comm.rs ? g_comm.rs->rails_up() : 0);
+    ggml_comm_report(&g_comm);
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(cpu);
+    return fails == 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -469,6 +829,8 @@ int main(int argc, char ** argv) {
     else if (a.mode == "bench") rc = run_bench_mode(a);
     else if (a.mode == "alltoall") rc = run_alltoall_mode(a);
     else if (a.mode == "d2h") rc = run_d2h_mode(a);
+    else if (a.mode == "sched") rc = run_sched_mode(a);
+    else if (a.mode == "survive") rc = run_survive_mode(a);
     else if (a.mode == "idle") std::printf("MODE idle OK\n");
     else { std::printf("MODE unknown %s\n", a.mode.c_str()); rc = 2; }
 

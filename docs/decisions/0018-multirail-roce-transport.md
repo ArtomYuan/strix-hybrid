@@ -349,3 +349,44 @@ nothing to do" against the deployed file: the block anchors are idempotent, so t
 reach a box by rebuilding from this tree, not by re-running the applier. The revised criterion has been
 re-measured once (1 MiB 1.76x and 85.4% of line rate; 8 MiB 1.39x and 87.7%) — see
 `e3/artifacts/transport-criterion.md`, private notes tree.
+
+## Addendum 7 — where the collective lives in a scheduled graph, and what a rail pull costs it (2026-11-30, round 11)
+
+Three constraints for the self-hosted runner (M2), measured rather than assumed. Full numbers in
+`e3/artifacts/runner-r2b.md`; nothing here changes a default.
+
+**1. `ggml_backend_sched` puts the collective on the CPU, and does not move back.** Registering
+`{ROCm0, CPU}` and assigning nothing by hand, the matmul before the allreduce lands on ROCm0, the
+collective on the CPU, and **the matmul after it also stays on the CPU** (`n_splits=2, copies=1`).
+The scheduler guarantees "it runs"; it does not optimise "it comes back". So a graph that wants the
+GPU on both sides of a collective has to say so with `ggml_backend_sched_set_tensor_backend()`. That
+is a rule for the R3 patches, not a defect.
+
+**2. The copies are not the cost; the split machinery is.** At a 1 KiB payload the D2H/H2D round trip
+is 18 µs and the two copies are 0.5% of the graph; at 8 KiB it is 21 µs / 0.8%. The same graph takes
+2.5–3.5 ms under the scheduler against 7 µs (1 KiB) / 1.4 ms (8 KiB) on the CPU alone, and 56–297 µs
+with the whole graph on the accelerator. Reading those three numbers together leaves roughly **1 ms
+of size-independent scheduler overhead per graph**, on top of one collective (1.4–2.0 ms). Per-layer
+tensors in a transformer are KB-sized, so this fixed cost — not bandwidth — is what an R3 design has
+to amortise (batch the layer's collectives, or keep the layer graph on one backend).
+
+**3. An error-driven rail pull costs one 2 s stall, and then the stream continues.** A graph containing
+one allreduce node, run 20 000 times while `enp101s0` (the data rail; control stayed on `enp101s0d1`)
+was physically pulled: `retries=1`, `rails_up=1`, every one of 401 full-payload checks correct, process
+rc=0, and the single worst op took **2002–2003 ms** — exactly `kPollSlice` (2 s) in `rail.cpp`, the
+completion timeout that turns "no completion" into `TransportError`, which `with_failover()` converts
+into `mark_down()` plus a retry on the remaining rail. No second stall followed. The same holds with
+the link left down for the rest of the run, so a link flap during the test is not what produced it.
+
+**Consequence worth writing down before R3:** 2 s is a fine bound for a gate and an impossible one for
+a decode loop. The poll slice is the thing to revisit (and to make per-operation configurable) before
+TP/EP put a collective inside every layer. The `retries`/`rails_up` counters printed by
+`comm_op`/`comm_pair` are the evidence channel for that work — a run that shows `retries=0` proves
+nothing about failover, which is why `e3/scripts/r2_gate.py survive` fails a run where nothing was
+marked down.
+
+**Not proven:** the per-op time of the same 1 MiB collective averaged 0.75, 1.00 and 1.24 ms across
+three identical runs; individual ops print 0.43–0.52 ms and the mean is dragged by 2.0–2.8 ms outliers
+whose frequency varies. The accounting keeps only avg/max, so "post-failover is slower" and "this run
+had more outliers" cannot be separated yet. No claim is made either way; a p50/p99 histogram in
+`comm_op` is the missing instrument.

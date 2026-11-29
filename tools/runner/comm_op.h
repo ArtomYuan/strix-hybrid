@@ -14,13 +14,38 @@
 // Design choice recorded for ADR-0018: the collective is *explicit* in the
 // graph. There is no hidden peer call: whatever the graph says, that is what
 // goes on the wire, which is what makes the later TP/EP patches auditable.
+//
+// Accounting: every op carries a caller-supplied tag, and the times/bytes are
+// kept per tag. R3 needs per-layer volumes ("which layer's allreduce costs
+// what"), and the wall clock of a whole model is not a substitute: it cannot
+// say *where* the time went. The tag is a string literal owned by the caller,
+// so it has to outlive the graph — literals do.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <vector>
 
 #include "ggml.h"
 #include "ops.h"  // tools/roce: allreduce / alltoallv_i64
+
+// One row of per-tag accounting.
+struct ggml_comm_stat {
+    const char * tag = nullptr;
+    uint64_t calls = 0;
+    uint64_t bytes = 0;    // payload handed to the transport (send direction)
+    int64_t total_us = 0;  // in-callback time: copy + collective, no queueing
+    int64_t max_us = 0;
+};
+
+// One op's userdata, one per graph node. Lives in ggml_comm::args so the pointer
+// stays valid for as long as the graph can execute (map_custom keeps it raw).
+// `idx` is a row in ggml_comm::stats, interned when the node is created.
+struct ggml_comm_arg {
+    struct ggml_comm * comm = nullptr;
+    int idx = -1;
+};
 
 // One comm context per rank. `active == false` turns every op into a pure local
 // copy, which is how the single-machine reference is built from the exact same
@@ -31,12 +56,23 @@ struct ggml_comm {
     uint64_t calls = 0;
     uint64_t bytes = 0;
     bool verbose = false;
+    std::vector<ggml_comm_stat> stats;              // by tag, in first-use order
+    std::vector<std::unique_ptr<ggml_comm_arg>> args;  // op userdata, stable addresses
+
+    int stat_index(const char * tag);  // intern a tag; -1 only for nullptr
 };
 
 // AllReduce(SUM) over the tensor, in float32. Result has the same shape.
 struct ggml_tensor * ggml_comm_allreduce(struct ggml_context * ctx,
                                          struct ggml_tensor * a,
                                          struct ggml_comm * comm);
+
+// Same, with a tag for the accounting table (e.g. "blk.3.attn"). `tag` must be
+// a string literal or otherwise outlive the graph.
+struct ggml_tensor * ggml_comm_allreduce_tagged(struct ggml_context * ctx,
+                                                struct ggml_tensor * a,
+                                                struct ggml_comm * comm,
+                                                const char * tag);
 
 // AllToAllV with per-rank counts, int64 payload. map_custom duplicates the input
 // shape, so the result is sized like `snd`; the consumer reads the first
@@ -46,9 +82,14 @@ struct ggml_comm_a2av {
     struct ggml_comm * comm = nullptr;
     size_t sendcounts[2] = {0, 0};
     size_t recvcounts[2] = {0, 0};
+    const char * tag = "alltoallv";
 };
 
 struct ggml_tensor * ggml_comm_alltoallv_i64(struct ggml_context * ctx,
                                              struct ggml_tensor * snd,
                                              struct ggml_tensor * guard,
                                              struct ggml_comm_a2av * cfg);
+
+// Print the per-tag table (COMM_STAT lines) plus the COMM_OPS total. Safe to
+// call with an empty table. Returns the number of rows printed.
+int ggml_comm_report(const struct ggml_comm * comm);

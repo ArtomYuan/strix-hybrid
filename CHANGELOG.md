@@ -7,6 +7,20 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- `tools/runner/`：给集合算子加**按 tag 的通信账**，并把 R2 的两条遗留缺口各做成一个闸门。
+  `ggml_comm_allreduce_tagged()` / `ggml_comm_report()` 让每个图节点带 tag，回调里记 calls/bytes/avg_us/max_us，
+  退出时打 `COMM_STAT` 行；`comm_pair --mode sched` 把同一张图交给 `ggml_backend_sched(ROCm0, CPU)` 并读回
+  布局/split/copy 数，`--mode survive` 反复执行一个 allreduce 节点并逐次校验；`e3/scripts/r2_gate.py` 新增
+  `sched` / `survive` 两个 action 与 `--swap-rails`、`--tag-suffix`，`e3/scripts/r11_op_failover.sh` 在拔
+  `enp101s0` 的同时跑客户端（按 PID 收尾，不按进程名）。
+- 实测（R2 缺口①，双机）：sched 把集合算子前的 `mul_mat` 放 ROCm0、集合算子与**其后的** `mul_mat` 放 CPU
+  （`n_splits=2 copies=1`），与单机参考相对误差 `1.09e-7`（payload 1 KiB）/`1.16e-7`（8 KiB）；D2H+H2D 往返
+  18 µs（占整图 0.5%）/21 µs（0.8%）；同一张图 sched 2.5–3.5 ms，纯 CPU 7 µs（1 KiB）/1.4 ms（8 KiB），
+  整图留加速器 56–297 µs —— 约 1 ms 是与尺寸无关的调度开销。调度器不会把 CPU 节点之后的节点搬回加速器。
+- 实测（R2 缺口②，双机）：一个 allreduce 节点连跑 20000 次、中途真拔 `enp101s0`（控制面留在 `enp101s0d1`），
+  `retries=1 rails_up=1`、401 次全量抽查零错、rc=0；单次最差 **2002–2003 ms**，正好是 `rail.cpp` 的
+  `kPollSlice`（2 s 完成超时），此后不再停顿。链路全程不回接的对照组同样 PASS。同一算子三次总均值
+  0.749/1.004/1.238 ms、逐次样本 0.43–0.52 ms，现有账只有 avg/max → **不宣称拔线后降速**，需要 p50/p99。
 - `tools/runner/`：M2 自研 runner 的头两片（R1 单机等价、R2 通信进图）。
   `runner.cpp` 直接链 `libllama`/`libggml` 自建 batch（`llama_batch_ext_*` + `llama_process`，与 fork 的 CLI
   走同一套新 API，不用已废弃的 `llama_decode`），`comm_op.{h,cpp}` 用 `ggml_map_custom1/2` 把 allreduce 与

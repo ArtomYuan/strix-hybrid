@@ -7,6 +7,27 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- `tools/runner/`: per-tag accounting for the collective operators, plus one gate for each of R2's two
+  remaining gaps. `ggml_comm_allreduce_tagged()` / `ggml_comm_report()` give every graph node a tag and record
+  calls/bytes/avg_us/max_us inside the callback, printed as `COMM_STAT` lines; `comm_pair --mode sched` hands the
+  same graph to `ggml_backend_sched(ROCm0, CPU)` and reads back the layout, split and copy counts, while
+  `--mode survive` executes one allreduce node over and over and checks every result; `e3/scripts/r2_gate.py`
+  gained `sched` and `survive` actions plus `--swap-rails` and `--tag-suffix`, and
+  `e3/scripts/r11_op_failover.sh` runs the client while pulling `enp101s0` (everything closed by PID, never by
+  process name).
+- Measured (R2 gap 1, two machines): the scheduler places the `mul_mat` before the collective on ROCm0 and the
+  collective *and the `mul_mat` after it* on the CPU (`n_splits=2, copies=1`), matching the single-machine
+  reference to `1.09e-7` (1 KiB payload) / `1.16e-7` (8 KiB); the D2H+H2D round trip is 18 µs (0.5% of the graph)
+  / 21 µs (0.8%); the same graph costs 2.5–3.5 ms under the scheduler against 7 µs (1 KiB) / 1.4 ms (8 KiB) on the
+  CPU alone and 56–297 µs with the whole graph on the accelerator — roughly 1 ms of size-independent scheduling
+  overhead. The scheduler does not move work back to the accelerator after a CPU-only node.
+- Measured (R2 gap 2, two machines): one allreduce node executed 20000 times while `enp101s0` was physically
+  pulled (control plane stayed on `enp101s0d1`) — `retries=1 rails_up=1`, 401 full-payload checks with zero
+  mismatches, rc=0, and the single worst op took **2002–2003 ms**, which is exactly `kPollSlice` (the 2 s
+  completion timeout in `rail.cpp`); no further stall followed. A control run that left the link down for the rest
+  of the test passed identically. The same operator averaged 0.749/1.004/1.238 ms overall across three runs with
+  individual samples at 0.43–0.52 ms; the accounting only keeps avg/max, so **no claim is made that a pulled rail
+  slows things down** — that needs a p50/p99 histogram.
 - `tools/runner/`: the first two slices of M2 (R1 single-machine equivalence, R2 collectives as graph nodes).
   `runner.cpp` links `libllama`/`libggml` and builds the batch itself (`llama_batch_ext_*` + `llama_process`, the
   same new API the fork's own CLI uses, not the deprecated `llama_decode`); `comm_op.{h,cpp}` turns allreduce and
