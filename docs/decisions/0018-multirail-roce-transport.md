@@ -341,6 +341,11 @@ wire. The criterion is now **≥1.5× TCP *and* ≥85% of line rate**, where lin
 halves must be reported together — a TCP leg that is slow for unrelated reasons would otherwise
 "pass" the ratio while the RDMA leg is equally slow.
 
-**Not proven:** no measurement in this addendum. It is a decision record plus two document fixes; the
-striped default has not run on the boxes yet, and the revised criterion has not been re-applied to a
-fresh pair of legs.
+**Not proven:** the striped default has not run on the boxes. What was checked is that the edited
+`transport.cpp` compiles: copied to 395-B and built with `g++ -std=c++17 -O2 -c` against the fork's
+ggml headers → a 24,096-byte object, zero errors. That proves the lambda-initialised default is valid
+C++, not that striping behaves. Note also that `apply_rpc_multirail.py` reports "already patched,
+nothing to do" against the deployed file: the block anchors are idempotent, so the new default can only
+reach a box by rebuilding from this tree, not by re-running the applier. The revised criterion has been
+re-measured once (1 MiB 1.76x and 85.4% of line rate; 8 MiB 1.39x and 87.7%) — see
+`e3/artifacts/transport-criterion.md`, private notes tree.
