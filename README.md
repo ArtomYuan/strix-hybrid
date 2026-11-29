@@ -54,6 +54,6 @@ python3 -m engine.cli.scan_gguf 你的.gguf --vram 24 --ram 96 --json plan.json
 pre-push hook 跑 gitleaks 增量扫描（全历史扫描用 `gitleaks-check.sh -full`）。
 本库历史已做过一次全量脱敏，但**脱敏只保护历史**——新提交仍然要扫，别把内网地址写回来。
 
-更新记录见 [CHANGELOG.md](CHANGELOG.md)。许可证见 [LICENSE](LICENSE)（Apache-2.0）。
+更新记录见 [CHANGELOG.md](CHANGELOG.md)。许可证见 [LICENSE](LICENSE)（Apache-2.0），著作权人见 [NOTICE](NOTICE)。
 
 **协作规则**：仓库根目录 [AGENTS.md](AGENTS.md)（人与 Agent 共用边界；含不可逆操作审批清单与 `make security-scan` 硬门禁）。交接快照模板见 [docs/HANDOFF.template.md](docs/HANDOFF.template.md)。
