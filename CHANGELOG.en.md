@@ -24,6 +24,7 @@
 - Notice: the rules mother repository moved to `ArtomYuan/agent-governance` (private); this repository's `AGENTS.md` is a derived instance, and mother changes propagate through its §9.
 - CHANGELOG discipline takes effect: new entries go only into `[Unreleased]`; published sections are frozen (this entry is the first demonstration; v0.2.0-v0.4.0 sections were written directly under the old practice and are frozen from today).
 - Commit identity rule: author = owner, committer = agent identity, agent participation recorded via an `Assisted-by:` trailer (not `Co-authored-by`).
+- `AGENTS.md`: five sections added per `agent-ready-repo-spec` 3.1.0 — language conventions (§10), commands (§11), commit conventions (§12), protected boundaries (§13), untrusted inputs (§14), covering `R042` / `R031` / `R041` / `R032` / `R045`; the stale `docs/decisions/0014` reference in §3.4 is fixed (`R037`). Sections are appended only; existing numbering (§3.2 / §5.1 / §5.3 / §9) stays valid.
 
 ## [v0.4.0](https://github.com/ArtomYuan/strix-hybrid/compare/v0.3.0...v0.4.0) (2026-11-12)
 

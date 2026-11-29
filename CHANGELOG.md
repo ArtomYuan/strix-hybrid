@@ -24,6 +24,7 @@
 - 知会：协作规则母本已移至 `ArtomYuan/agent-governance`（private）；本库 `AGENTS.md` 为母本派生实例，母本变更经其 §9 流程传导。
 - CHANGELOG 纪律正式生效：新条目只进 `[Unreleased]`，已发布段落冻结（本条即首条示范；此前 v0.2.0–v0.4.0 段落为当时直接落版，自本日起冻结）。
 - 提交身份规则：author=所有者，committer=Agent 身份，Agent 参与以 `Assisted-by:` trailer 记录（不用 Co-authored-by）。
+- `AGENTS.md`：按 `agent-ready-repo-spec` 3.1.0 增补五节——语言约定（§10）、命令（§11）、提交约定（§12）、禁区（§13）、不可信输入（§14），对应 `R042` / `R031` / `R041` / `R032` / `R045`；同时修正 §3.4 里失效的 `docs/decisions/0014` 引用（`R037`）。新节只追加、不重排旧编号，§3.2 / §5.1 / §5.3 / §9 的既有引用全部有效。
 
 ## [v0.4.0](https://github.com/ArtomYuan/strix-hybrid/compare/v0.3.0...v0.4.0) (2026-11-12)
 
