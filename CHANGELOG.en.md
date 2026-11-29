@@ -12,6 +12,7 @@
 - `.tasks/TASK-001.md`: E3A real-trace capture task card (done_when/evidence/subcards 001a-c; status=blocked pending owner go).
 - 7 more tests added (34 total): strict protocol validation, measured→unit-uid mapping, measured hotness flowing through plan/cache, adapter boundary discipline (read the count from `make engine-test`).
 - `AGENTS.md`: shared working rules for humans and agents (startup/close-out order, edit boundaries, irreversible-operation approval list, identity and attribution, security baseline, definition of done, handoff contract, gate location, meta-rules).
+- Collaboration entry points: `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/ISSUE_TEMPLATE/{bug,feature}.yml` plus `config.yml`, `SECURITY.md`, `CONTRIBUTING.md` (R011 / R012 / R013 / R020 / R010); two entries added to the governance section of `docs/INDEX.md`. The PR template carries the agent-participation line and a rollback section (R048 / R049).
 - `docs/HANDOFF.template.md`: field template for handoff snapshots (instances live in the intranet docs tree, never in the public repo).
 - `tools/security/scan_identifiers.py` + `make security-scan`: hard pre-push gate (identifier and credential scan, placeholder namespace whitelisted, masked output).
 

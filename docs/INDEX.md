@@ -19,6 +19,8 @@
 | [`adoption.md`](adoption.md) | `agent-ready-repo-spec` 3.0.0 采用记录：目标档位、未采用项与理由、平台设置（含"谁能改"）、复审日期 |
 | [`ARCHIVE.md`](../ARCHIVE.md) | 实验记录外移的去处、锚点对照、历史重写与脱敏做了什么 |
 | [`ROADMAP.md`](../ROADMAP.md) | 引擎阶段 E0–E4 与各阶段闸门 |
+| [`CONTRIBUTING.md`](../CONTRIBUTING.md) | 贡献流程：分支模型、提交格式、PR 流程、评审响应时间 |
+| [`SECURITY.md`](../SECURITY.md) | 支持版本、私密漏洞上报、响应时限、影响分级 |
 
 ## 我想知道这台机器的硬件到底什么样
 

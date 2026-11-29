@@ -1,0 +1,47 @@
+name: Bug 报告
+description: 引擎、工具或文档的行为与预期不符（安全问题请不要开公开 issue，见 SECURITY.md）
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        贴输出前请先过一遍 `AGENTS.md` §5：**不要带内网地址、主机名、家目录与令牌**；
+        已批准的占位是 `10.0.0.x`、`host-a` / `host-b`、`/home/user`。
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望 vs 实际
+      description: 一句话说清哪个行为不对，附最小复现命令
+      placeholder: |
+        期望：make engine-gate 在 6 个真实件上 PASS
+        实际：第 3 个文件报 offset 越界
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: 环境
+      description: 机器与后端（用占位名）、Python 版本、GGUF / GSQ-RCO 件类型、提交 SHA
+      placeholder: |
+        提交：<sha>
+        机器：host-a（10.0.0.1）
+        Python：3.12
+        文件：<路径或类型>
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 证据
+      description: 贴命令与真实输出；没有输出的结论按「未验证」处理（AGENTS.md §6）
+      placeholder: |
+        $ make engine-test
+        ...
+  - type: checkboxes
+    id: hygiene
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 输出里没有内网地址、主机名、家目录或令牌
+          required: true
+        - label: 这不是安全漏洞（若是，请走 SECURITY.md 的私密通道）
+          required: true
