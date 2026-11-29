@@ -145,3 +145,58 @@ working; the default (two rails up, payload on the arrival rail) is what is veri
 Evidence: `e3/artifacts/rpc-multirail.md` §9; `e3/state/r6-mr2-a.txt` (ENOMEM), `r6-mr2-b.txt`,
 `r6-a-srv-dual.txt`, `r6-3rounds-dual-fixed.txt`, `r6-strace.txt`, `r6-srv-strace-slow.txt`,
 `r6-3rounds-stripe.txt`, `r6-3rounds-stripe2.txt`.
+
+## Addendum 3 — striping works; the give-up bound was one frame too small (2026-11-30, round 7)
+
+Addendum 2 ended with "still broken: striping". That is now wrong, and its proposed cause was wrong too.
+
+**First, reproducibility.** The round-6 binary (same source, rebuilt) still fails 3/3 on the 80.60 MiB
+`SET_TENSOR` today, so the failures were not environment drift.
+
+**The cause is the reorder window, not the RNR budget.** Two single-variable A/Bs settled it:
+
+- RNR window: setting `min_rnr_timer` back from 14 to 1 (round-6 value) while keeping everything else
+  → 3/3 runs pass. So "an exhausted RNR budget killed the rail" was not the mechanism.
+- Reorder capacity: with the new staging path but capacity pushed back to 7 → 3/3 runs fail, and the
+  receiver says exactly what it said in round 6, one line further: `RDMA park pool exhausted on rail 0:
+  seq=26, expected 11, 7 parked`. Capacity 8 → 3/3 pass.
+
+The old give-up condition was `rx_parked_n >= RDMA_RX_DEPTH - 1`, i.e. 7, while an 80.60 MiB push
+(322 alternating 256 KiB chunks) needs a window of exactly 8: the leading rail has 8 receive slots, and
+all eight can be waiting for the single frame on the other rail. The `7 parked (giving up, the stream
+cannot be resynchronised)` line was therefore not a desync at all — it was a capacity limit one frame
+short. Concurrently, parked frames now have their bytes copied into an ordinary heap staging block and
+the receive slot is posted back immediately, so parking cannot consume the sender's credits; the
+capacity is 16 (2× the measured requirement) and costs heap, not `RLIMIT_MEMLOCK`.
+
+**Second change: a dead rail must degrade, not abort.** With striping on, a real
+`ip link set <rail1> down` mid-push flushes that QP's receives; the sender correctly fails over and
+re-posts the chunk on the primary rail, but the receiving side used to treat the flushed completion as
+fatal and killed the connection right after the sender had healed it (abort, exit code 134). Non-primary
+rails now log the flush and are marked down while the stream continues on rail 0. Measured after the
+change: the same link-down run finishes with exit code 0.
+
+**Third change: read async events.** The transport never called `ibv_get_async_event`, so a fatal QP/CQ
+event was invisible. It is now drained on every idle poll and on every failed completion; it reports
+`port error` / `GID table change` with the rail, and marks that rail down.
+
+`min_rnr_timer` stays at 14 (1.28 ms; ~9 ms of "peer has no receive slot" tolerance instead of ~70 µs)
+as a safety margin, explicitly *not* as the fix, and `timeout` goes 14 → 12 (67 ms → 16.8 ms per ack
+retry); the latter is not independently A/B'd and is only justified by the failover run.
+
+**Verified after the change** (13 connections per run, both ends `RDMA(2 rails)`): striped 3/3 runs pass
+with zero error lines, unstriped 3/3 pass, a mid-push rail loss finishes with rc=0 (wall 6.90 s vs 2.5 s
+normal, ~3.9 s of it spent discovering the dead rail), and a rail that is already down at connect time
+degrades to a single-rail run. Per-rail counters confirm the payload really is split across both rails
+(+551.1 MB / +551.0 MB on one leg).
+
+**Not proven:** no byte-for-byte check of a tensor that crossed a rail failover — "exits 0 and the
+command succeeds" is not "lossless". The staging high-water mark is bounded by construction, not measured
+per frame: 8 is inferred from the 7-fails/8-passes boundary. Striping stays opt-in; making it the default
+needs a longer run matrix plus a data check.
+
+Evidence: `e3/artifacts/rpc-multirail.md` §10; `e3/state/r7-r6variant-3rounds.txt` (round-6 binary still
+fails), `r7-ab-3rounds.txt` (RNR A/B), `r7-d7-3rounds.txt` + `r7-park-evidence.txt` (capacity 7),
+`r7-d8-3rounds.txt` (capacity 8), `r7-final-3rounds-stripe.txt`, `r7-final-3rounds-nostripe.txt`,
+`r7-failover2.txt` (abort before), `r7-failover-final.txt` (rc=0 after), `r7-ctr-*-{before,after}.txt`,
+`r7-verify-patch.txt` (patch set reproduces the deployed file byte for byte).

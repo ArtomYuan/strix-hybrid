@@ -389,7 +389,11 @@ bool socket_t::impl::rdma_activate(rdma_conn * c, uint32_t remote_qpn, uint32_t 
         a.dest_qp_num        = remote_qpn;
         a.rq_psn             = remote_psn;
         a.max_dest_rd_atomic = 1;
-        a.min_rnr_timer      = 1;
+        // 14 = 1.28 ms per RNR retry, rnr_retry=7 below: about 9 ms of "the peer has no receive
+        // slot yet" is survivable. The old value (1 = 0.01 ms) gave ~70 us, which a busy receiver
+        // cannot honour, and an exhausted RNR budget is not a retry -- it is a QP in error state,
+        // i.e. the rail is gone for the rest of the connection (rpc-multirail.md §10).
+        a.min_rnr_timer      = 14;
         a.ah_attr.is_global  = 1;
         memcpy(&a.ah_attr.grh.dgid, remote_gid, RDMA_GID_SIZE);
         a.ah_attr.grh.hop_limit  = 1;
@@ -407,7 +411,10 @@ bool socket_t::impl::rdma_activate(rdma_conn * c, uint32_t remote_qpn, uint32_t 
     {
         struct ibv_qp_attr a = {};
         a.qp_state      = IBV_QPS_RTS;
-        a.timeout       = 14;
+        // Timeout 12 = 16.8 ms per local-ack retry (4.096 us << 12), retry_cnt 7 -> ~2 s worst
+        // case, which is what a mid-stream rail loss costs before the send reports failure. The
+        // old 14 (67 ms, ~8 s) made a failed rail look like a hang.
+        a.timeout       = 12;
         a.retry_cnt     = 7;
         a.rnr_retry     = 7;
         a.sq_psn        = (uint32_t) (c->qp->qp_num & 0xffffff);
@@ -457,6 +464,75 @@ bool socket_t::impl::rdma_wait_event(rdma_conn * c) {
     return true;
 }
 
+// Drain the context's asynchronous events. Nothing in this transport used to read them, so a QP
+// that died mid-stream (RNR budget exhausted, retry exceeded, link reset) went silent instead of
+// being reported. The fd is non-blocking, but poll() first so a driver that leaves it blocking
+// cannot wedge the data path.
+void socket_t::impl::rdma_drain_async(rdma_conn * c) {
+    if (!c || !c->ctx) return;
+    for (int i = 0; i < 8; i++) {
+        struct pollfd pfd = { c->ctx->async_fd, POLLIN, 0 };
+        if (poll(&pfd, 1, 0) <= 0) return;
+        struct ibv_async_event ev = {};
+        if (ibv_get_async_event(c->ctx, &ev) != 0) return;
+
+        bool fatal = false;
+        int  rail  = -1;
+        switch (ev.event_type) {
+            case IBV_EVENT_QP_FATAL:
+            case IBV_EVENT_QP_REQ_ERR:
+            case IBV_EVENT_QP_ACCESS_ERR:
+            case IBV_EVENT_PATH_MIG_ERR:
+            case IBV_EVENT_CQ_ERR:
+                fatal = true;
+                break;
+            default:
+                break;
+        }
+        bool qp_event = false;
+        switch (ev.event_type) {
+            case IBV_EVENT_QP_FATAL:
+            case IBV_EVENT_QP_REQ_ERR:
+            case IBV_EVENT_QP_ACCESS_ERR:
+            case IBV_EVENT_COMM_EST:
+            case IBV_EVENT_SQ_DRAINED:
+            case IBV_EVENT_PATH_MIG:
+            case IBV_EVENT_PATH_MIG_ERR:
+            case IBV_EVENT_QP_LAST_WQE_REACHED:
+                qp_event = true;
+                break;
+            default:
+                break;
+        }
+        if (qp_event) {
+            if (ev.element.qp == c->qp) {
+                rail = c->rail;
+            } else if (rdma2 && ev.element.qp == rdma2->qp) {
+                rail = 1;
+            } else if (rdma && ev.element.qp == rdma->qp) {
+                rail = 0;
+            }
+        }
+        ibv_ack_async_event(&ev);
+
+        if (rail >= 0) {
+            if (fatal) {
+                rdma_conn * r = (rail == 1) ? rdma2.get() : rdma.get();
+                r->up = false;
+                LOG_ERROR("RDMA async event on rail %d: %s -- this rail is dead for the rest of "
+                          "the connection\n", rail, ibv_event_type_str(ev.event_type));
+            } else {
+                LOG_WARN("RDMA async event on rail %d: %s\n", rail,
+                         ibv_event_type_str(ev.event_type));
+            }
+        } else if (fatal) {
+            LOG_ERROR("RDMA async event (no rail match): %s\n", ibv_event_type_str(ev.event_type));
+        } else {
+            LOG_DBG("RDMA async event: %s\n", ibv_event_type_str(ev.event_type));
+        }
+    }
+}
+
 bool socket_t::impl::rdma_poll(rdma_conn * c, struct ibv_cq * cq, struct ibv_wc * wc) {
     bool armed = false;
     for (uint64_t s = 1; ; s++) {
@@ -464,8 +540,11 @@ bool socket_t::impl::rdma_poll(rdma_conn * c, struct ibv_cq * cq, struct ibv_wc 
         if (n > 0) {
             c->last_active = std::chrono::steady_clock::now();
             if (wc->status != IBV_WC_SUCCESS) {
-                LOG_ERROR("RDMA CQ wc error: status=%d (%s) vendor_err=0x%x\n",
-                    wc->status, ibv_wc_status_str(wc->status), wc->vendor_err);
+                rdma_drain_async(c);
+                LOG_ERROR("RDMA CQ wc error: rail=%d status=%d (%s) opcode=%d wr_id=%llu "
+                          "vendor_err=0x%x\n",
+                    c->rail, wc->status, ibv_wc_status_str(wc->status), wc->opcode,
+                    (unsigned long long) wc->wr_id, wc->vendor_err);
             }
             return wc->status == IBV_WC_SUCCESS;
         }
@@ -481,6 +560,7 @@ bool socket_t::impl::rdma_poll(rdma_conn * c, struct ibv_cq * cq, struct ibv_wc 
         // spin while the connection is busy, arm the CQ once it has been idle for RDMA_SPIN_TIME
         // a completion that arrives before arming raises no event, so poll once more after arming
         if (c->ch && (s & 0x3FF) == 0 && std::chrono::steady_clock::now() - c->last_active > RDMA_SPIN_TIME) {
+            rdma_drain_async(c);
             if (ibv_req_notify_cq(cq, 0) != 0) {
                 return false;
             }
@@ -504,13 +584,28 @@ bool socket_t::impl::rdma_poll_any(rdma_conn ** out, struct ibv_wc * wc) {
     for (uint64_t s = 1; ; s++) {
         for (int i = 0; i < nrails; i++) {
             rdma_conn * c = rails[i];
-            if (!c || !c->rcq) continue;
+            if (!c || !c->rcq || !c->up) continue;
             int n = ibv_poll_cq(c->rcq, 1, wc);
             if (n > 0) {
                 c->last_active = std::chrono::steady_clock::now();
                 if (wc->status != IBV_WC_SUCCESS) {
-                    LOG_ERROR("RDMA CQ wc error on rail %d: status=%d (%s) vendor_err=0x%x\n",
-                              c->rail, wc->status, ibv_wc_status_str(wc->status), wc->vendor_err);
+                    rdma_drain_async(c);
+                    LOG_ERROR("RDMA CQ wc error on rail %d: status=%d (%s) opcode=%d wr_id=%llu "
+                              "vendor_err=0x%x\n",
+                              c->rail, wc->status, ibv_wc_status_str(wc->status), wc->opcode,
+                              (unsigned long long) wc->wr_id, wc->vendor_err);
+                    // A dead second rail must not kill the stream. Everything that was in flight on
+                    // it is lost, but the sender learns the same thing from its own failed send and
+                    // re-posts that chunk on rail 0, so consuming rail 0 in seq order still works.
+                    // Measured before this change: a mid-stream `ip link set enp101s0d1 down` did
+                    // exactly this flush on rail 1 and the abort came from here, two lines below
+                    // the successful "marking rail 1 down" on the other side (r7-failover2.txt).
+                    if (c->rail != 0 && rdma && rdma->up) {
+                        LOG_WARN("rail %d is unusable (flush/retry error), continuing on rail 0\n",
+                                 c->rail);
+                        c->up = false;
+                        continue;
+                    }
                     return false;
                 }
                 *out = c;
@@ -536,7 +631,9 @@ bool socket_t::impl::rdma_poll_any(rdma_conn ** out, struct ibv_wc * wc) {
             if (idle) {
                 bool ok = true;
                 for (int i = 0; i < nrails; i++) {
-                    if (rails[i] && rails[i]->rcq && ibv_req_notify_cq(rails[i]->rcq, 0) != 0) {
+                    if (!rails[i] || !rails[i]->up) continue;
+                    rdma_drain_async(rails[i]);
+                    if (rails[i]->rcq && ibv_req_notify_cq(rails[i]->rcq, 0) != 0) {
                         LOG_ERROR("RDMA ibv_req_notify_cq failed on rail %d\n", rails[i]->rail);
                         ok = false;
                     }
@@ -720,21 +817,27 @@ bool socket_t::impl::framed_send(const void * data, size_t size) {
 // measured with GGML_RPC_STRIPE=1, a 80.60 MiB SET_TENSOR desyncs and a GET_DEVICE_MEMORY
 // response size comes back as 128693673984 instead of 16 (e3/state/r6-3rounds-stripe.txt).
 //
-// A frame that is early is parked (its slot stays un-reposted, which is what holds the sender
-// back) and the expected one is polled for next. The sender never has more than RDMA_RX_DEPTH
-// messages outstanding, so the expected frame is always already on the wire.
+// A frame that is early is parked and the expected one is polled for next.
+//
+// The parked bytes are copied out of the recv slot and the slot is posted back immediately. Holding
+// the slot instead -- which is what this did first -- turns a mild skew between the rails into a
+// deadlock: the parked frames consume the sender's receive credits, the rail that is behind
+// eventually gets an RNR, and with a 70 us RNR budget that is not a retry but a QP in error state.
+// Measured with GGML_RPC_STRIPE=1: a 80.60 MiB SET_TENSOR died at seq 13 with 7 frames parked
+// (e3/state/r6-3rounds-stripe2.txt, r7-b-x1-err.txt), i.e. exactly at the ring boundary.
 bool socket_t::impl::rx_next_frame() {
     for (;;) {
         for (int i = 0; i < rx_parked_n; i++) {
             if (rx_parked[i].seq != rx_seq_next) continue;
-            rdma_conn * c    = rx_parked[i].c;
-            const int   slot = rx_parked[i].slot;
-            const size_t len = rx_parked[i].len;
+            rdma_conn *  c     = rx_parked[i].c;
+            const size_t len   = rx_parked[i].len;
+            uint8_t *    stage = rx_parked[i].stage;
             rx_parked[i] = rx_parked[--rx_parked_n];
-            c->rx_cur = slot;
+            c->rx_cur = -1;          // the bytes are in the staging copy, no slot is held
             c->rx_off = RDMA_HDR;
             c->rx_len = RDMA_HDR + len;
             rx_active = c;
+            rx_active_stage = stage;
             return true;
         }
 
@@ -756,19 +859,39 @@ bool socket_t::impl::rx_next_frame() {
             c->rx_off = RDMA_HDR;
             c->rx_len = RDMA_HDR + h.len;
             rx_active = c;
+            rx_active_stage = nullptr;
             return true;
         }
-        if (h.seq < rx_seq_next || rx_parked_n >= RDMA_RX_DEPTH - 1) {
+        if (h.seq < rx_seq_next) {
             LOG_ERROR("RDMA frame out of sequence on rail %d: seq=%u, expected %u, %d parked "
+                      "(already consumed, the stream cannot be resynchronised)\n",
+                      c->rail, h.seq, rx_seq_next, rx_parked_n);
+            return false;
+        }
+        uint8_t * stage = rx_park.acquire();
+        if (!stage) {
+            LOG_ERROR("RDMA park pool exhausted on rail %d: seq=%u, expected %u, %d parked "
                       "(giving up, the stream cannot be resynchronised)\n",
                       c->rail, h.seq, rx_seq_next, rx_parked_n);
             return false;
         }
-        rx_parked[rx_parked_n].c    = c;
-        rx_parked[rx_parked_n].slot = slot;
-        rx_parked[rx_parked_n].len  = h.len;
-        rx_parked[rx_parked_n].seq  = h.seq;
-        rx_parked_n++;
+        memcpy(stage, c->rx_slot(slot), RDMA_HDR + h.len);
+        if (!c->post_rx(slot)) {
+            rx_park.release(stage);
+            return false;
+        }
+        rx_frame_ref & ref = rx_parked[rx_parked_n++];
+        ref = rx_frame_ref{};
+        ref.c     = c;
+        ref.len   = h.len;
+        ref.seq   = h.seq;
+        ref.stage = stage;
+        // proves the reorder path is exercised (and shows the skew) without logging every frame
+        if (rx_parked_total == 0 || (rx_parked_total & 0xff) == 0) {
+            LOG_DBG("[%s] parked seq=%u from rail %d, waiting for seq %u (%u B, parked=%d)\n",
+                    __func__, h.seq, c->rail, rx_seq_next, (unsigned) h.len, rx_parked_n);
+        }
+        rx_parked_total++;
     }
 }
 
@@ -780,12 +903,18 @@ bool socket_t::impl::framed_recv(void * data, size_t size) {
             if (!rx_next_frame()) return false;
         }
 
+        const uint8_t * base = rx_active_stage ? rx_active_stage : rx_active->rx_slot(rx_active->rx_cur);
         size_t got = std::min(rem, rx_active->rx_len - rx_active->rx_off);
-        memcpy(dst, rx_active->rx_slot(rx_active->rx_cur) + rx_active->rx_off, got);
+        memcpy(dst, base + rx_active->rx_off, got);
         rx_active->rx_off += got;
 
         if (rx_active->rx_off == rx_active->rx_len) {
-            if (!rx_active->post_rx(rx_active->rx_cur)) return false;
+            if (rx_active_stage) {
+                rx_park.release(rx_active_stage);   // the slot was already posted back when parked
+                rx_active_stage = nullptr;
+            } else if (!rx_active->post_rx(rx_active->rx_cur)) {
+                return false;
+            }
             rx_active->rx_cur = -1;
             rx_active = nullptr;
             rx_seq_next++;

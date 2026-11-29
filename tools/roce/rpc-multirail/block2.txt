@@ -21,12 +21,14 @@
     bool rdma_poll(rdma_conn * c, struct ibv_cq * cq, struct ibv_wc * wc);
     bool rdma_poll_any(rdma_conn ** out, struct ibv_wc * wc);
     bool rdma_wait_event(rdma_conn * c);
+    void rdma_drain_async(rdma_conn * c);
 
     std::unique_ptr<rdma_conn> rdma;   // rail 0, always present once probed
     std::unique_ptr<rdma_conn> rdma2;  // rail 1, optional (probed best effort)
     rdma_local_info            rdma_local  = {};
     rdma_local_info            rdma_local2 = {};
     rdma_conn *                rx_active = nullptr; // rail holding the partly consumed frame
+    uint8_t *                  rx_active_stage = nullptr; // set when that frame was parked (heap copy)
     bool     framed    = false;   // both sides speak the header+payload framing
     bool     use_rail2 = false;   // rail 1 activated and usable
     uint32_t send_seq  = 0;       // chunk counter, also drives the rail alternation
@@ -34,13 +36,16 @@
     // Two rails are two completion queues polled in a fixed order, so a frame can be polled out of
     // sequence; frames are parked here until their seq comes up (see rx_next_frame()).
     struct rx_frame_ref {
-        rdma_conn * c    = nullptr;
-        int         slot = -1;
-        size_t      len  = 0;   // payload bytes, header excluded
-        uint32_t    seq  = 0;
+        rdma_conn * c     = nullptr;
+        int         slot  = -1;   // recv slot, already re-posted when stage is set
+        size_t      len   = 0;    // payload bytes, header excluded
+        uint32_t    seq   = 0;
+        uint8_t *   stage = nullptr;
     };
-    rx_frame_ref rx_parked[RDMA_RX_DEPTH];
+    rx_frame_ref rx_parked[RDMA_PARK_DEPTH];
     int          rx_parked_n = 0;
+    uint64_t     rx_parked_total = 0;  // diagnostics: how often the reorder path was taken
     uint32_t     rx_seq_next = 0;  // seq this socket expects next
+    rdma_park_pool rx_park;
 #  endif
 #endif // GGML_RPC_RDMA

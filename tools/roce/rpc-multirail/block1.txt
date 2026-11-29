@@ -18,6 +18,10 @@ static constexpr size_t RDMA_SLOT       = RDMA_CHUNK + RDMA_HDR;
 // registration with ENOMEM. Measured on 395-A: depth 8 -> both rails fit (4.7 MB), depth 24 ->
 // "no second rail found on this device" on every connection (r6-mr2-a.txt).
 static constexpr int    RDMA_RX_DEPTH   = 8;             // pre-posted recv slots per rail (2.1 MiB)
+// How many out-of-order frames one socket may hold while the stream waits for the frame on the
+// other rail. These are ordinary heap copies, not registered memory, and bounded on purpose: an
+// unbounded park would hide a dead rail instead of failing over to it.
+static constexpr int    RDMA_PARK_DEPTH = 16;
 static constexpr uint32_t RDMA_FRAME_MAGIC = 0x524d4131u; // "RMA1"
 // keep polling the CQ for this long after the last activity, then sleep until the next completion
 static constexpr auto   RDMA_SPIN_TIME  = std::chrono::milliseconds(100);
@@ -44,6 +48,37 @@ struct rdma_rail2_desc {
     uint8_t  gid[RDMA_GID_SIZE];
 };
 static_assert(sizeof(rdma_rail2_desc) == 24, "rail2 descriptor is a fixed 24-byte message");
+
+// Staging copies of early frames. A frame that arrives out of order is memcpy'd out of its recv
+// slot and the slot is posted back to the sender right away, so the parked bytes cost heap instead
+// of receive credits; holding the slot instead is what turned a mild skew between the two rails
+// into an RNR that killed the QP (e3/artifacts/rpc-multirail.md §10).
+struct rdma_park_pool {
+    struct entry {
+        uint8_t * p    = nullptr;
+        bool      busy = false;
+    };
+    entry slot[RDMA_PARK_DEPTH];
+
+    ~rdma_park_pool() { for (auto & e : slot) free(e.p); }
+
+    uint8_t * acquire() {
+        for (auto & e : slot) {
+            if (e.busy) continue;
+            if (!e.p) e.p = static_cast<uint8_t *>(aligned_alloc(4096, RDMA_SLOT));
+            if (!e.p) return nullptr;
+            e.busy = true;
+            return e.p;
+        }
+        return nullptr;
+    }
+
+    void release(uint8_t * p) {
+        for (auto & e : slot) {
+            if (e.p == p) { e.busy = false; return; }
+        }
+    }
+};
 
 struct rdma_conn {
     struct ibv_context * ctx = nullptr;

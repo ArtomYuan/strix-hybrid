@@ -36,6 +36,18 @@
 - `tools/security/scan_identifiers.py` + `make security-scan`: hard pre-push gate (identifier and credential scan, placeholder namespace whitelisted, masked output).
 
 ### Fixed
+- `tools/roce/rpc-multirail/`: **striping (`GGML_RPC_STRIPE`) works now** — the cause was a reorder window
+  one frame too small: the old give-up bound was `rx_parked_n >= RDMA_RX_DEPTH - 1` (= 7), while one 80.60 MiB
+  push (322 alternating chunks) needs exactly 8 (single-variable A/B: capacity 7 → 3/3 runs fail, 8 → 3/3
+  pass; the round-6 line `seq=28, expected 13, 7 parked (giving up)` was a capacity limit, not a desync).
+  Early frames are now copied into a heap staging block and the receive slot is posted back immediately
+  (capacity 16 = 2× the measured requirement, costs heap instead of `RLIMIT_MEMLOCK`), completion errors on a
+  non-primary rail only take that rail down (a real mid-push link drop used to abort with rc=134 after the
+  sender had already failed over; now the run completes rc=0), and `ibv_get_async_event` is finally drained
+  (it was never read, so a fatal QP event was invisible). Measured: striped 3/3 and unstriped 3/3, all runs
+  13/13 dual rail with zero error lines; a rail dropped mid-push still exits 0 (wall 6.90 s vs 2.5 s normal,
+  ~3.9 s of it spent discovering the dead rail). **Striping stays opt-in**, and "exits 0" is not "lossless":
+  no byte-for-byte check was done.
 - `tools/roce/rpc-multirail/`: **the second rail had never come up on the server side** — one rail registers
   6.55 MB, two need 13.1 MB, which exceeds the default 8 MiB `RLIMIT_MEMLOCK`, so the second `ibv_reg_mr`
   returned ENOMEM and `continue` swallowed the failure (leaving "no second rail found", which reads like the
@@ -52,6 +64,10 @@
   128693673984).
 
 ### Changed
+- ADR-0018 gains a third addendum (2026-11-30, round 7): it retracts both "striping is broken" and "the RNR
+  budget is the cause", records the real capacity bound (7 → 8), the per-rail degrade rule, the async-event
+  drain and the link-drop measurement; `timeout` 14 → 12 and `min_rnr_timer` 1 → 14 are marked as safety
+  margins, not as the fix.
 - ADR-0018 gains a second addendum (2026-11-30, round 6): the memlock root cause, the TCP control plane, the
   `seq` reassembly, and a correction to the previous addendum's "both rails active on 9/9 connections on both
   machines" — that held for the client only. Striping is still marked unusable.

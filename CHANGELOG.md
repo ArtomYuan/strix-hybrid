@@ -29,6 +29,14 @@
 - `tools/security/scan_identifiers.py` + `make security-scan`：推送前硬门禁（标识与凭据扫描，占位命名空间白名单，输出脱敏）。
 
 ### 修复
+- `tools/roce/rpc-multirail/`：**分条（`GGML_RPC_STRIPE`）修好了**——根因是乱序暂存窗口比需要的少一帧：
+  旧放弃条件是 `rx_parked_n >= RDMA_RX_DEPTH - 1`（= 7），而一次 80.60 MiB 推送（322 个交替 chunk）恰好需要
+  8 帧（单变量 A/B：容量 7 → 3/3 失败、8 → 3/3 通过；round 6 那条 `seq=28, expected 13, 7 parked (giving up)`
+  其实是容量上限，不是失步）。暂存改成「复制到堆暂存块 + 立刻把接收槽还回去」（容量 16 = 2× 余量，不占
+  `RLIMIT_MEMLOCK`），非主 rail 的完成错误只降级该 rail（中途真拔掉一条 rail 时旧代码在发送端已经切走之后
+  仍以 rc=134 abort，现在跑完 rc=0），并补上 `ibv_get_async_event` 轮询（此前一次都没读，QP fatal 全隐形）。
+  实测：分条 3/3、不分条 3/3，全部 13/13 双 rail、0 错误行；拔 rail 后 rc=0（墙钟 6.90 s vs 正常 2.5 s，
+  其中约 3.9 s 用于发现坏 rail）。**分条仍是 opt-in**，且「跑通」不等于「无损」——没有做逐字节对照。
 - `tools/roce/rpc-multirail/`：**第二条 rail 在 server 侧从来没起来过**——一条 rail 注册 6.55 MB，两条 13.1 MB
   超过默认 8 MiB `RLIMIT_MEMLOCK`，第二次 `ibv_reg_mr` 回 ENOMEM 且失败被 `continue` 吞掉（只剩一句
   「no second rail found」，看起来像硬件没有第二个 port）。接收槽从 24 降到 8（两条 rail 4.72 MB），
@@ -41,6 +49,9 @@
   128693673984）。
 
 ### 变更
+- ADR-0018 追加第三条 addendum（2026-11-30 round 7）：推翻「分条不可用」与「RNR 预算耗尽」两条旧判断，
+  记录真正的容量边界（7 → 8）、非主 rail 降级、async event 轮询与拔 rail 实测；`timeout` 14 → 12、
+  `min_rnr_timer` 1 → 14 标明为安全垫，不是根因。
 - ADR-0018 追加第二条 addendum（2026-11-30 round 6）：memlock 根因、控制面走 TCP、按 `seq` 重排，
   以及修正前一条 addendum 里「两端 9/9 双 rail」的结论——那条只对 client 成立。分条仍标明不可用。
 - ADR-0018 追加「RPC wiring」小节（2026-11-30）：记录 `ib_port = 1` 的缺口、扩容而不改 wire 格式的协商方式，
