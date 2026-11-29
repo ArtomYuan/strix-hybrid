@@ -10,17 +10,17 @@
 - `docs/adoption.md`: adoption record for `agent-ready-repo-spec` **3.0.0** — target level L2, a landing point for every decision, non-adopted items with reasons, scheduled gaps, a platform-settings table (including "who can change"), and a review date. Covers `adoption/record` (formerly `R063`) and puts written reasons on the record for deviating from R005/R043/R061.
 - E3-min offline pieces: `engine/backend/trace.py` (JSONL routing-trace protocol v0: validation/profile/hotness sidecar, ADR-0015 Annex A), `engine/backend/adapter.py` (runner contract: command composition only, never claims execution), `engine/cli/trace_stats.py`.
 - `.tasks/TASK-001.md`: E3A real-trace capture task card (done_when/evidence/subcards 001a-c; status=blocked pending owner go).
-- 7 more tests added (34 total): strict protocol validation, measured→unit-uid mapping, measured hotness flowing through plan/cache, adapter boundary discipline (read the count from `make engine-test`).
+- 7 more tests added: strict protocol validation, measured→unit-uid mapping, measured hotness flowing through plan/cache, adapter boundary discipline (read the count from `make engine-test`).
 - `AGENTS.md`: shared working rules for humans and agents (startup/close-out order, edit boundaries, irreversible-operation approval list, identity and attribution, security baseline, definition of done, handoff contract, gate location, meta-rules).
-- Collaboration entry points: `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/ISSUE_TEMPLATE/{bug,feature}.yml` plus `config.yml`, `SECURITY.md`, `CONTRIBUTING.md` (R011 / R012 / R013 / R020 / R010); two entries added to the governance section of `docs/INDEX.md`. The PR template carries the agent-participation line and a rollback section (R048 / R049).
+- Collaboration entry points: `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/ISSUE_TEMPLATE/{bug,feature}.yml` plus `config.yml`, `SECURITY.md`, `CONTRIBUTING.md` (R011 / R012 / R013 / R020 / R010); two entries added to the governance section of `docs/index.md`. The PR template carries the agent-participation line and a rollback section (R048 / R049).
 - Root files: `.editorconfig` (utf-8 / LF / final newline / no trailing-whitespace trim in Markdown) and `.gitattributes` (`* text=auto eol=lf` plus binary detection), covering `R015` / `R016`. Blobs were already LF (114 files), so this declares the state without renormalising history.
 - `NOTICE`: the Apache-2.0 copyright attribution (`Copyright (c) 2026 ArtomYuan`) — the LICENSE body is the license text and does not name the holder (`R027`); the licence pointers in both READMEs now point at it.
 - `docs/HANDOFF.template.md`: field template for handoff snapshots (instances live in the intranet docs tree, never in the public repo).
 - `tools/security/scan_identifiers.py` + `make security-scan`: hard pre-push gate (identifier and credential scan, placeholder namespace whitelisted, masked output).
 
 ### Changed
-- `docs/INDEX.md`: added a "how this repository is managed" section pointing at `AGENTS.md`, `docs/adoption.md`, `ARCHIVE.md` and `ROADMAP.md` — governance docs previously had no entry in the index.
-- The stale count in this very `[Unreleased]` section is corrected: E3-min added **7 tests (34 total)**, higher than previously recorded; the count now defers to `make engine-test` output (`release/no-stale-numbers`, formerly `R066`).
+- `docs/index.md`: added a "how this repository is managed" section pointing at `AGENTS.md`, `docs/adoption.md`, `ARCHIVE.md` and `ROADMAP.md` — governance docs previously had no entry in the index.
+- The test count in this `[Unreleased]` section is no longer hard-coded: E3-min added **7 tests**; read the total from `make engine-test` output (`release/no-stale-numbers`, formerly `R066`).
 - `README.md` / `README.en.md`: three volatile counts now point at a **single source of truth** — the test count at `make engine-test` output, the ADR range at the `docs/decisions/README.md` index. Per `release/no-stale-numbers` (formerly `R066`): such counts stop being true after the next PR, so hard-coding them in outward-facing docs rots.
 - ADR-0015 (backend selection and trace extraction) drafted into the repo (status=proposed; finalized when TASK-001 starts).
 - `.gitignore`: 9 personal agent-configuration patterns appended (`.claude/settings.local*.json`, `CLAUDE.local.md`, `*.local.md`, `.dsh/*.local.*`, `.env`, `.env.*`, `.venv/`), per `layout/ignore-agent-personal` (formerly `R036`, must) — see PR #1.
@@ -28,6 +28,7 @@
 - CHANGELOG discipline takes effect: new entries go only into `[Unreleased]`; published sections are frozen (this entry is the first demonstration; v0.2.0-v0.4.0 sections were written directly under the old practice and are frozen from today).
 - Commit identity rule: author = owner, committer = agent identity, agent participation recorded via an `Assisted-by:` trailer (not `Co-authored-by`).
 - `AGENTS.md`: five sections added per `agent-ready-repo-spec` 3.1.0 — language conventions (§10), commands (§11), commit conventions (§12), protected boundaries (§13), untrusted inputs (§14), covering `R042` / `R031` / `R041` / `R032` / `R045`; the stale `docs/decisions/0014` reference in §3.4 is fixed (`R037`). Sections are appended only; existing numbering (§3.2 / §5.1 / §5.3 / §9) stays valid.
+- Documentation ledger fixes: `docs/INDEX.md` → `docs/index.md` (case, `R022`); `[Unreleased]` no longer hard-codes the test count (`R066`); the `tools/` line in both READMEs now describes the directory instead of counting it (the old "39" included `security/scan_identifiers.py`); `docs/decisions/README.md` gains the 0015 row and `ARCHIVE.md` marks `v0.1-lab` as Superseded (`R068`).
 
 ## [v0.4.0](https://github.com/ArtomYuan/strix-hybrid/compare/v0.3.0...v0.4.0) (2026-11-12)
 
