@@ -411,9 +411,11 @@ bool socket_t::impl::rdma_activate(rdma_conn * c, uint32_t remote_qpn, uint32_t 
     {
         struct ibv_qp_attr a = {};
         a.qp_state      = IBV_QPS_RTS;
-        // Timeout 12 = 16.8 ms per local-ack retry (4.096 us << 12), retry_cnt 7 -> ~2 s worst
-        // case, which is what a mid-stream rail loss costs before the send reports failure. The
-        // old 14 (67 ms, ~8 s) made a failed rail look like a hang.
+        // Timeout 12 = 16.8 ms per local-ack retry, retry_cnt 7. Round 8 tried 10 (4.2 ms) to make
+        // a pulled cable surface faster: the failover detection did not move (4.19-4.25 s vs
+        // 4.36 s), and ibv_query_qp on this driver reports timeout=16 no matter what is requested
+        // (e3/state/r8-f4-run.txt), so the requested value is not what the hardware arms. Back to
+        // 12: the number that was actually in the round-7 build, no behaviour change without gain.
         a.timeout       = 12;
         a.retry_cnt     = 7;
         a.rnr_retry     = 7;
@@ -423,6 +425,20 @@ bool socket_t::impl::rdma_activate(rdma_conn * c, uint32_t remote_qpn, uint32_t 
                 IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY |
                 IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC) != 0) {
             return false;
+        }
+        // read back what the driver applied: an A/B on `timeout` means nothing if the value is
+        // clamped silently (round 8 measured no change in failover detection after 12 -> 10)
+        struct ibv_qp_attr eff = {};
+        struct ibv_qp_init_attr eff_init = {};
+        if (ibv_query_qp(c->qp, &eff, IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY,
+                         &eff_init) != 0) {
+            LOG_ERROR("RDMA query_qp failed on rail %d: errno=%d\n", c->rail, errno);
+        } else if (eff.timeout != a.timeout) {
+            LOG_WARN("RDMA rail %d: asked for timeout=%d, driver reports %d\n",
+                     c->rail, a.timeout, eff.timeout);
+        } else {
+            LOG_INFO("RDMA rail %d: effective timeout=%d retry_cnt=%d rnr_retry=%d\n",
+                     c->rail, eff.timeout, eff.retry_cnt, eff.rnr_retry);
         }
     }
 

@@ -740,7 +740,7 @@
                  IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
                  IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) != 0) {
              return false;
-@@ -392,44 +720,53 @@
+@@ -392,44 +720,69 @@
      // RTR -> RTS
      {
          struct ibv_qp_attr a = {};
@@ -750,9 +750,11 @@
 -        a.rnr_retry    = 7;
 -        a.sq_psn       = rdma_local.psn;
 +        a.qp_state      = IBV_QPS_RTS;
-+        // Timeout 12 = 16.8 ms per local-ack retry (4.096 us << 12), retry_cnt 7 -> ~2 s worst
-+        // case, which is what a mid-stream rail loss costs before the send reports failure. The
-+        // old 14 (67 ms, ~8 s) made a failed rail look like a hang.
++        // Timeout 12 = 16.8 ms per local-ack retry, retry_cnt 7. Round 8 tried 10 (4.2 ms) to make
++        // a pulled cable surface faster: the failover detection did not move (4.19-4.25 s vs
++        // 4.36 s), and ibv_query_qp on this driver reports timeout=16 no matter what is requested
++        // (e3/state/r8-f4-run.txt), so the requested value is not what the hardware arms. Back to
++        // 12: the number that was actually in the round-7 build, no behaviour change without gain.
 +        a.timeout       = 12;
 +        a.retry_cnt     = 7;
 +        a.rnr_retry     = 7;
@@ -764,12 +766,28 @@
                  IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC) != 0) {
              return false;
          }
-     }
- 
+-    }
+-
 -    rdma->last_active = std::chrono::steady_clock::now();
 -
 -    LOG_INFO("RDMA activated: qpn=%u->%u mtu=%d rx_depth=%d\n",
 -                  rdma_local.qpn, remote_qpn, 128 << rdma_local.path_mtu, RDMA_RX_DEPTH);
++        // read back what the driver applied: an A/B on `timeout` means nothing if the value is
++        // clamped silently (round 8 measured no change in failover detection after 12 -> 10)
++        struct ibv_qp_attr eff = {};
++        struct ibv_qp_init_attr eff_init = {};
++        if (ibv_query_qp(c->qp, &eff, IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY,
++                         &eff_init) != 0) {
++            LOG_ERROR("RDMA query_qp failed on rail %d: errno=%d\n", c->rail, errno);
++        } else if (eff.timeout != a.timeout) {
++            LOG_WARN("RDMA rail %d: asked for timeout=%d, driver reports %d\n",
++                     c->rail, a.timeout, eff.timeout);
++        } else {
++            LOG_INFO("RDMA rail %d: effective timeout=%d retry_cnt=%d rnr_retry=%d\n",
++                     c->rail, eff.timeout, eff.retry_cnt, eff.rnr_retry);
++        }
++    }
++
 +    c->last_active = std::chrono::steady_clock::now();
 +
 +    LOG_INFO("RDMA activated: rail=%d qpn=%u->%u mtu=%d rx_depth=%d\n",
@@ -811,7 +829,7 @@
              return false;
          }
          ibv_ack_cq_events(ev_cq, 1);
-@@ -437,23 +774,94 @@
+@@ -437,23 +790,94 @@
      return true;
  }
  
@@ -911,7 +929,7 @@
                  return false;
              }
              armed = false;
-@@ -462,6 +870,7 @@
+@@ -462,6 +886,7 @@
          // spin while the connection is busy, arm the CQ once it has been idle for RDMA_SPIN_TIME
          // a completion that arrives before arming raises no event, so poll once more after arming
          if (c->ch && (s & 0x3FF) == 0 && std::chrono::steady_clock::now() - c->last_active > RDMA_SPIN_TIME) {
@@ -919,7 +937,7 @@
              if (ibv_req_notify_cq(cq, 0) != 0) {
                  return false;
              }
-@@ -476,8 +885,86 @@
+@@ -476,8 +901,86 @@
      }
  }
  
@@ -1008,7 +1026,7 @@
      const uint8_t * src = (const uint8_t *)data;
      size_t rem = size;
      while (rem > 0) {
-@@ -504,7 +991,7 @@
+@@ -504,7 +1007,7 @@
          if (ibv_post_send(c->qp, &wr, &bad) != 0) return false;
          c->last_active = std::chrono::steady_clock::now();
          struct ibv_wc wc;
@@ -1017,7 +1035,7 @@
  
          src += chunk;
          rem -= chunk;
-@@ -512,14 +999,13 @@
+@@ -512,14 +1015,13 @@
      return true;
  }
  
@@ -1034,7 +1052,7 @@
  
              c->rx_cur = (int)wc.wr_id;
              c->rx_off = 0;
-@@ -534,6 +1020,214 @@
+@@ -534,6 +1036,214 @@
          if (c->rx_off == c->rx_len) {
              if (!c->post_rx(c->rx_cur)) return false;
              c->rx_cur = -1;
@@ -1249,7 +1267,7 @@
          }
  
          dst += got;
-@@ -554,7 +1248,7 @@
+@@ -554,7 +1264,7 @@
      }
  #elif defined(GGML_RPC_RDMA)
      if (use_rdma) {
@@ -1258,7 +1276,7 @@
      }
  #endif
      size_t bytes_sent = 0;
-@@ -579,7 +1273,7 @@
+@@ -579,7 +1289,7 @@
      }
  #elif defined(GGML_RPC_RDMA)
      if (use_rdma) {
@@ -1267,7 +1285,7 @@
      }
  #endif
      size_t bytes_recv = 0;
-@@ -617,13 +1311,16 @@
+@@ -617,13 +1327,16 @@
  #  else
      rdma_local = {};
      if (rdma_probe()) {
@@ -1285,7 +1303,7 @@
          LOG_DBG2("[%s] RDMA probe failed, continuing with TCP\n", __func__);
      }
  #  endif
-@@ -643,21 +1340,66 @@
+@@ -643,21 +1356,66 @@
              LOG_WARN("[%s] peer does not support RDMA, continuing with TCP\n", __func__);
          }
          rdma.reset();
@@ -1357,7 +1375,7 @@
  #else
      (void)remote_caps;
  #endif // GGML_RPC_RDMA
-@@ -699,7 +1441,12 @@
+@@ -699,7 +1457,12 @@
  }
  
  const char * socket_t::transport_name() const {

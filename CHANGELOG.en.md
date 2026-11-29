@@ -7,6 +7,14 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- `tools/roce/rpc-multirail/apply_rpc_tensorhash.py` + `ggml-rpc-tensorhash.diff`: an end-to-end hash gate for
+  `SET_TENSOR` payloads — both ends print an FNV-1a hash of the same payload (the server continues the hash
+  across its own 16 MiB receive chunks, which equals hashing the payload in one go), so comparing the two logs
+  *is* a byte comparison. Observation only; it must use `fprintf(stderr, …)` rather than `LOG_INFO`, because the
+  multi-threaded log glues the tail of one line onto the next and makes identical payload sets look different.
+- `tools/roce/rpc-multirail/`: `transport.cpp` reads `timeout` / `retry_cnt` back with `ibv_query_qp` after the QP
+  reaches RTS and prints them — `ibv_modify_qp` returning 0 does not mean the value took effect (measured: both
+  10 and 12 are reported as 16 by this driver). Logging only.
 - `tools/roce/rpc-multirail/`: plugs the dual-rail transport into `--rpc` (the `Transport` seam of `ggml-rpc`)
   — the probe walks every port, the second rail borrows the first rail's context/PD/completion channel, the
   multirail capability rides in the unused high byte of the 24-byte caps blob (`psn` is 24 bits) so the wire
@@ -36,6 +44,16 @@
 - `tools/security/scan_identifiers.py` + `make security-scan`: hard pre-push gate (identifier and credential scan, placeholder namespace whitelisted, masked output).
 
 ### Fixed
+- `tools/roce/rpc-multirail/`: striping is now **lossless on evidence**, not just "exit code 0" — 30 runs over
+  390 connections, every run exit code 0 with 13/13 connections on both rails and zero error lines, and in every
+  run the payload set handed to the transport is **byte-identical** to what the server received (1,480 payloads /
+  20,770,907,980 B, digests equal on both ends); the run that really pulled a rail mid-payload also ends with exit
+  code 0 and the same byte-identical set (296 payloads / 4,154,181,596 B). Striping stays opt-in — making it the
+  default is a behaviour change for the owner.
+- `tools/roce/rpc-multirail/`: the `timeout` 12 -> 10 A/B is a **negative result** — the time to notice a pulled
+  rail was 4,138 / 4,190 / 4,246 / 4,362 ms regardless of the requested value, and reading the attribute back
+  shows this driver reports 16 for both 10 and 12, so the retransmission budget does not come from it. Reverted to
+  12 rather than keep a behaviour change with no gain; the read-back line stays as evidence.
 - `tools/roce/rpc-multirail/`: **striping (`GGML_RPC_STRIPE`) works now** — the cause was a reorder window
   one frame too small: the old give-up bound was `rx_parked_n >= RDMA_RX_DEPTH - 1` (= 7), while one 80.60 MiB
   push (322 alternating chunks) needs exactly 8 (single-variable A/B: capacity 7 → 3/3 runs fail, 8 → 3/3

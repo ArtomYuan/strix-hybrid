@@ -35,9 +35,12 @@ a real distributed run instead of only in `roce-bench`.
   per rail, not 24. At 24 the second rail's `ibv_reg_mr` fails with ENOMEM and the rail disappears
   silently — which is exactly what had happened on one of the two hosts;
 - `GGML_RPC_NO_RAIL2=1` — single rail, for testing the negotiation downgrade;
-- `GGML_RPC_STRIPE=1` — spread payload chunks over both rails. **Opt-in and still broken**: a
-  striped 80 MiB tensor transfer desyncs (see `e3/artifacts/rpc-multirail.md` §9). The default keeps
+- `GGML_RPC_STRIPE=1` — spread payload chunks over both rails. **Opt-in**: the default keeps
   payloads on the rail the connection arrived on while still bringing up and monitoring both.
+  Striping itself is no longer broken (the give-up bound was one frame too small — see ADR-0018
+  addendum 3) and 30 striped legs over 390 connections ran with zero failures and byte-identical
+  payloads on both ends (addendum 4), but turning it on by default is a behaviour change that needs
+  an owner decision.
 
 ## Applying it
 
@@ -50,12 +53,22 @@ Two equivalent routes; both were used.
 # B. idempotent block splice against the pristine file
 python3 apply_rpc_multirail.py path/to/ggml/src/ggml-rpc/transport.cpp
 python3 apply_rpc_sizecheck.py path/to/ggml/src/ggml-rpc/ggml-rpc.cpp
+python3 apply_rpc_tensorhash.py path/to/ggml/src/ggml-rpc/ggml-rpc.cpp
 ```
 
 `transport-multirail.diff` is the reviewable form against the fork's file.
 `apply_rpc_sizecheck.py` is not about multirail: it adds the missing log lines at the three
 `return false` sites in `send_rpc_cmd`, which otherwise surface only as
 `Remote RPC server crashed or returned malformed response`.
+`apply_rpc_tensorhash.py` / `ggml-rpc-tensorhash.diff` are observation only: both ends print
+`TENSORHASH side=… name=… off=… n=… fnv=…` for every `SET_TENSOR` payload so the two logs can be
+compared as multisets. It has to write with `fprintf(stderr, …)`, not `LOG_INFO` — ggml writes the
+log prefix and the message separately, and 13 connection threads then glue the tail of one line
+onto another, which makes two identical payload sets look different.
+
+Note on reproducibility of `ggml-rpc.cpp`: this tree's `git HEAD` is upstream, so the post-image is
+the fork's working-tree file plus `apply_rpc_sizecheck.py` plus `apply_rpc_tensorhash.py`. Only the
+last diff is meaningful in isolation; the appliers are idempotent and anchored.
 
 Rebuild both ends from the same tree — the caps byte layout is shared, so a mixed pair is not
 supported:
@@ -74,8 +87,15 @@ after the descriptor moved to TCP; single-rail framing carries the whole workloa
 2.3–2.7 s wall); `avg_sync` 0.43 ms versus 0.49 ms for TCP at equal throughput (~900 MB/s, PCIe x4
 bound).
 
-Not verified: striping (opt-in, a striped 80 MiB tensor transfer desyncs — the receiver now says so
-instead of silently corrupting), and rail failover in the RPC path.
+Striping: 30 runs over 390 connections, every run exit code 0, 13/13 connections on both rails, zero
+error lines, and the payload set the client handed to the transport is byte-identical to what the
+server received (296 payloads / 4,154,181,596 B per run, compared as a hash multiset). A rail pulled
+mid-run also ends with exit code 0 and the same byte-identical payload set.
 
-Details, raw numbers and the open bug: `e3/artifacts/rpc-multirail.md` in the workspace state
-(`e3/` is not part of this repository), and ADR-0018 §"Addendum — RPC wiring".
+Not verified: striping as the *default* (it is opt-in and changing that needs an owner decision); a
+byte check of the response direction (`GET_TENSOR` carried nothing in these runs); and the ~4 s it
+still takes to notice a pulled rail — the local-ack `timeout` is not the knob it looks like, because
+the driver reports 16 regardless of the value requested.
+
+Details, raw numbers and the open items: `e3/artifacts/rpc-multirail.md` in the workspace state
+(`e3/` is not part of this repository), and ADR-0018 §"Addendum — RPC wiring" / §"Addendum 4".

@@ -200,3 +200,54 @@ fails), `r7-ab-3rounds.txt` (RNR A/B), `r7-d7-3rounds.txt` + `r7-park-evidence.t
 `r7-d8-3rounds.txt` (capacity 8), `r7-final-3rounds-stripe.txt`, `r7-final-3rounds-nostripe.txt`,
 `r7-failover2.txt` (abort before), `r7-failover-final.txt` (rc=0 after), `r7-ctr-*-{before,after}.txt`,
 `r7-verify-patch.txt` (patch set reproduces the deployed file byte for byte).
+
+## Addendum 4 — striping is lossless, and `timeout` is not a knob (2026-11-30, round 8)
+
+Addendum 3 ended with two open items: "no byte-for-byte check of a tensor that crossed a rail
+failover" and "striping stays opt-in; making it the default needs a longer run matrix plus a data
+check". Both are now answered, and one of addendum 3's own changes turns out to be inert.
+
+**1. Payload integrity, measured on both ends.** An observation-only patch
+(`apply_rpc_tensorhash.py`) prints an FNV-1a hash of every `SET_TENSOR` payload on the client and of
+what the server actually received. The server continues the same hash across its 16 MiB receive
+chunks, so one line covers one payload on both sides and the two logs can be compared as a
+multiset of `(name, offset, size, hash)`. It writes with `fprintf(stderr, …)`: `LOG_INFO` emits the
+prefix and the message in two writes, and with 13 connection threads a line can carry the tail of
+another one, which makes identical payload sets look different.
+
+Result: 6 blocks × 5 runs × 13 connections = **30 runs over 390 connections**, `GGML_RPC_STRIPE=1`,
+every run exit code 0, 13/13 connections on both rails, zero error lines, and for every block the
+client's payload set equals the server's **byte for byte** (1,480 payloads, 20,770,907,980 B,
+digest identical). A run with rail 1 pulled mid-payload (the trigger is "the client has handed over
+its 100th payload", not a wall-clock delay) also ends with exit code 0 and an identical payload set:
+296 payloads, 4,154,181,596 B.
+
+**2. Failover detection is ~4.1–4.4 s and the ack `timeout` does not change it.** Addendum 3 moved
+`timeout` 14 → 12 and justified it only by the failover run. Round 8 tried 10 (a 4.2 ms retry base
+instead of 16.8 ms) and measured no improvement: 4,362 / 4,190 / 4,246 / 4,138 ms across four
+configurations (12, 10, 10, 12). Reading the attribute back with `ibv_query_qp` explains it — the
+driver reports `timeout = 16` whether 10 or 12 was requested, on both hosts, so the retransmission
+budget is not derived from the requested value. The deployed value is back to 12 (no behaviour
+change without a gain) and the read-back line stays in the patch so this A/B is not repeated.
+
+Getting below 1 s would need either a smaller `retry_cnt` (trading away loss tolerance) or forcing
+the QP into error state as soon as an async `port error` arrives. The latter is *not* a safe
+one-liner: a payload may already have landed on the peer with its ACK lost in the link failure, and
+re-sending it under the same `seq` is exactly the desync addendum 3 fixed.
+
+**3. Caliber erratum.** Earlier rounds quoted the `RPCDBG2 … | SET=` field as a byte count. It is
+milliseconds (`g_rpc_send_us[6]/1000`); `RPCDBG3 calls SET=281 | avg_us SET=17286.5` is the same
+number divided by the call count. The SET byte total now has a trustworthy source — the observation
+patch — and it is 4,154,181,596 B per run, 98.59 % of the 4,213,511,776 B model file.
+
+**Not proven:** the observation covers `SET_TENSOR` only (`SET_TENSOR_2D`, `GET_TENSOR` and the
+response direction carried nothing in these runs); matching hashes prove the transport does not
+alter bytes, not that llama.cpp computes the right thing (no golden logits); the matrix does not
+pull a rail on every run; and the observer costs ~4 s per run (hashing at ~1 GB/s), so no wall-clock
+or token-rate number from these runs is quoted. Striping remains opt-in — turning it on by default
+is a behaviour change for the owner to decide.
+
+Evidence: `e3/artifacts/rpc-multirail.md` §11; `e3/state/r8-block{1..6}-{srv,cli}dig.txt`,
+`r8-f5-run.txt` + `r8-f{2,5}-{srv,cli}dig.txt` (failover, identical payload digests),
+`r8-f{2,3,4,5}-run.txt` (detection times), `r8-f4-run.txt` (driver reports 16 for a requested 10),
+`r8-{a,b}-build5.txt` (both ends on the same source shas, 0 build errors).

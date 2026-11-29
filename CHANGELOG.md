@@ -7,6 +7,12 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- `tools/roce/rpc-multirail/apply_rpc_tensorhash.py` + `ggml-rpc-tensorhash.diff`：给 `SET_TENSOR` 载荷加端到端
+  哈希闸门——两端对同一笔载荷打 FNV-1a（服务端按自己的 16 MiB 接收分块续算，等价于整笔一次算完），日志比对
+  就是逐字节比对。只观测、不改分支；必须用 `fprintf(stderr, …)` 而不是 `LOG_INFO`，否则多线程日志会把上一条的
+  尾巴拼到同一物理行，两端看起来「不相等」。
+- `tools/roce/rpc-multirail/`：`transport.cpp` 在 QP 到 RTS 之后用 `ibv_query_qp` 读回 `timeout` / `retry_cnt`
+  并打印——`ibv_modify_qp` 返回 0 不等于值真的生效（实测请求 10 与 12 都被驱动报成 16）。只加日志。
 - `tools/roce/rpc-multirail/`：把双 rail 传输接到 `--rpc`（`ggml-rpc` 的 `Transport` seam）——probe 遍历所有 port、
   第二 rail 借用第一 rail 的 context/PD/完成通道、多 rail 能力藏在 24 B caps 的 `psn` 高 8 位（不改 wire 格式，
   旧对端仍走单 QP 字节流）、`GGML_RPC_NO_RAIL2` / `GGML_RPC_STRIPE` 两个开关。
@@ -29,6 +35,13 @@
 - `tools/security/scan_identifiers.py` + `make security-scan`：推送前硬门禁（标识与凭据扫描，占位命名空间白名单，输出脱敏）。
 
 ### 修复
+- `tools/roce/rpc-multirail/`：分条现在是**有据的无损**，不再只有「rc=0」——30 轮 / 390 连接全部 rc=0、
+  每轮 13/13 双 rail、0 错误行，且每轮客户端交给传输的载荷集与服务端收到的**逐字节相同**
+  （1,480 笔 / 20,770,907,980 B，两端摘要相等）；中途真拔掉一条 rail 的那一轮同样 rc=0 且载荷集相同
+  （296 笔 / 4,154,181,596 B）。分条仍 opt-in，改默认是行为变更，等所有者决定。
+- `tools/roce/rpc-multirail/`：`timeout` 12 → 10 的 A/B 是**负结果**——拔 rail 的发现耗时
+  4,138 / 4,190 / 4,246 / 4,362 ms 与请求值无关；读回显示本驱动把 10 和 12 都报成 16，重传预算不是由它决定的。
+  已回到 12，不保留没有收益的行为变更，读回日志留作证据。
 - `tools/roce/rpc-multirail/`：**分条（`GGML_RPC_STRIPE`）修好了**——根因是乱序暂存窗口比需要的少一帧：
   旧放弃条件是 `rx_parked_n >= RDMA_RX_DEPTH - 1`（= 7），而一次 80.60 MiB 推送（322 个交替 chunk）恰好需要
   8 帧（单变量 A/B：容量 7 → 3/3 失败、8 → 3/3 通过；round 6 那条 `seq=28, expected 13, 7 parked (giving up)`
