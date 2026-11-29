@@ -1,0 +1,470 @@
+// tools/roce/rail.cpp
+#include "rail.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+namespace roce {
+namespace {
+
+constexpr int kCqe = 4096;
+constexpr int kMaxWr = 1024;
+constexpr uint32_t kMagic = 0x524f4345u;  // 'ROCE'
+constexpr uint32_t kVersion = 1;
+constexpr uint64_t kPollSlice = 2000000000ull;  // 2 s per completion by default
+
+struct __attribute__((packed)) Hdr {
+    uint32_t magic;
+    uint32_t version;
+    int32_t rank;
+    int32_t size;
+    uint64_t buf_len;
+    uint32_t nrails;
+    uint32_t pad;
+};
+
+struct __attribute__((packed)) RailEx {
+    char netdev[32];
+    QpInfo qp;
+    MrInfo mr;
+    uint32_t up;
+    uint32_t pad;
+};
+
+std::string wc_name(ibv_wc_status st) {
+    const char* s = ibv_wc_status_str(st);
+    return s != nullptr ? std::string(s) : std::string("unknown");
+}
+
+void check_wc(const Rail& r, const ibv_wc& wc, const char* what) {
+    if (wc.status == IBV_WC_SUCCESS) return;
+    throw TransportError(r.idx, wc.status,
+                         std::string(what) + " failed on rail " + r.netdev + " (idx " +
+                             std::to_string(r.idx) + "): " + wc_name(wc.status));
+}
+
+void set_timeouts(int fd) {
+    timeval tv{};
+    tv.tv_sec = 120;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+}
+
+}  // namespace
+
+void send_all(int fd, const void* p, size_t n) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    size_t off = 0;
+    while (off < n) {
+        const ssize_t w = ::send(fd, b + off, n - off, 0);
+        if (w <= 0) {
+            if (errno == EINTR) continue;
+            fail(std::string("control-plane send: ") + std::strerror(errno));
+        }
+        off += static_cast<size_t>(w);
+    }
+}
+
+void recv_all(int fd, void* p, size_t n) {
+    auto* b = static_cast<uint8_t*>(p);
+    size_t off = 0;
+    while (off < n) {
+        const ssize_t r = ::recv(fd, b + off, n - off, 0);
+        if (r <= 0) {
+            if (errno == EINTR) continue;
+            fail(std::string("control-plane recv: ") + std::strerror(errno));
+        }
+        off += static_cast<size_t>(r);
+    }
+}
+
+// ---------------------------------------------------------------- Rail ------
+
+void Rail::open(int index, const std::string& nd, size_t buf_len) {
+    idx = index;
+    netdev = nd;
+    dev.open(nd);
+    cq = dev.create_cq(kCqe);
+    qp = dev.create_rc_qp(cq, kMaxWr);
+    buf = alloc_buffer(dev.pd, buf_len);
+    self = dev.qp_info(qp);
+    up = true;
+}
+
+void Rail::rebuild_qp() {
+    if (qp != nullptr) ibv_destroy_qp(qp);
+    // A link flap re-registers the RoCE GID under a new index; refresh before
+    // reusing the port binding, otherwise RTR fails with ENODATA.
+    const bool refreshed = dev.refresh_binding();
+    if (std::getenv("ROCE_DEBUG") != nullptr) {
+        std::fprintf(stderr, "INFO rebuild_qp netdev=%s refreshed=%d gid_index=%d port=%u\n",
+                     netdev.c_str(), refreshed ? 1 : 0, dev.port.gid_index,
+                     dev.port.port_num);
+    }
+    qp = dev.create_rc_qp(cq, kMaxWr);
+    self = dev.qp_info(qp);
+    up = true;
+}
+
+void Rail::close() {
+    if (qp != nullptr) {
+        ibv_destroy_qp(qp);
+        qp = nullptr;
+    }
+    if (cq != nullptr) {
+        ibv_destroy_cq(cq);
+        cq = nullptr;
+    }
+    free_buffer(buf);
+    dev.close();
+}
+
+// ------------------------------------------------------------ primitives -----
+
+void post_send(Rail& r, ibv_wr_opcode op, ibv_mr* mr, size_t off, size_t len, uint64_t raddr,
+               uint32_t rkey, uint32_t imm, bool signaled) {
+    ibv_sge sge{};
+    sge.addr = reinterpret_cast<uintptr_t>(mr->addr) + off;
+    sge.length = static_cast<uint32_t>(len);
+    sge.lkey = mr->lkey;
+
+    ibv_send_wr wr{};
+    wr.wr_id = static_cast<uint64_t>(off);
+    wr.sg_list = &sge;
+    wr.num_sge = 1;
+    wr.opcode = op;
+    wr.send_flags = signaled ? IBV_SEND_SIGNALED : 0;
+    if (op == IBV_WR_RDMA_WRITE || op == IBV_WR_RDMA_WRITE_WITH_IMM || op == IBV_WR_RDMA_READ) {
+        wr.wr.rdma.remote_addr = raddr;
+        wr.wr.rdma.rkey = rkey;
+    }
+    if (op == IBV_WR_RDMA_WRITE_WITH_IMM || op == IBV_WR_SEND_WITH_IMM) {
+        wr.imm_data = htonl(imm);
+    }
+    ibv_send_wr* bad = nullptr;
+    if (ibv_post_send(r.qp, &wr, &bad) != 0) {
+        throw TransportError(r.idx, IBV_WC_GENERAL_ERR,
+                             "ibv_post_send failed on rail " + r.netdev + ": " +
+                                 std::strerror(errno));
+    }
+}
+
+void post_recv(Rail& r, ibv_mr* mr, size_t off, size_t len) {
+    ibv_sge sge{};
+    sge.addr = reinterpret_cast<uintptr_t>(mr->addr) + off;
+    sge.length = static_cast<uint32_t>(len);
+    sge.lkey = mr->lkey;
+
+    ibv_recv_wr wr{};
+    wr.wr_id = static_cast<uint64_t>(off);
+    wr.sg_list = &sge;
+    wr.num_sge = 1;
+    ibv_recv_wr* bad = nullptr;
+    if (ibv_post_recv(r.qp, &wr, &bad) != 0) {
+        throw TransportError(r.idx, IBV_WC_GENERAL_ERR,
+                             "ibv_post_recv failed on rail " + r.netdev + ": " +
+                                 std::strerror(errno));
+    }
+}
+
+int poll_one(Rail& r, ibv_wc* wc, uint64_t deadline_ns) {
+    const uint64_t start = now_ns();
+    uint64_t spins = 0;
+    for (;;) {
+        const int n = ibv_poll_cq(r.cq, 1, wc);
+        if (n < 0) {
+            throw TransportError(r.idx, IBV_WC_GENERAL_ERR,
+                                 "ibv_poll_cq failed on rail " + r.netdev);
+        }
+        if (n == 1) return 1;
+        const uint64_t now = now_ns();
+        if (now >= deadline_ns) return 0;
+        ++spins;
+        // Spin hot first: a 1 us nanosleep really costs 1-2 ms of timer slack on
+        // these boxes, which would dominate every small-message measurement.
+        if (now - start > 200000ull && spins % 4096 == 0) sleep_us(50);
+    }
+}
+
+void wait_one(Rail& r, ibv_wc* wc, uint64_t timeout_ns) {
+    const uint64_t deadline = now_ns() + (timeout_ns == 0 ? kPollSlice : timeout_ns);
+    if (poll_one(r, wc, deadline) == 0) {
+        throw TransportError(r.idx, IBV_WC_GENERAL_ERR,
+                             "completion timeout on rail " + r.netdev);
+    }
+    check_wc(r, *wc, "wait_one");
+}
+
+// ------------------------------------------------------------ RailSet --------
+
+void RailSet::open(const std::vector<std::string>& netdevs, size_t blen) {
+    buf_len = (blen + 4095) & ~static_cast<size_t>(4095);
+    rails.clear();
+    for (size_t i = 0; i < netdevs.size(); ++i) {
+        auto rail = std::make_unique<Rail>();
+        rail->open(static_cast<int>(i), netdevs[i], buf_len);
+        rails.push_back(std::move(rail));
+    }
+    bytes_.assign(rails.size(), 0);
+    size = static_cast<int>(rails.size());
+}
+
+void RailSet::close() {
+    close_ctrl();
+    for (auto& r : rails) r->close();
+    rails.clear();
+}
+
+void RailSet::close_ctrl() {
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
+    if (listen_fd_ >= 0) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+    }
+}
+
+void RailSet::listen_and_accept(int ctrl_rail) {
+    ctrl_rail_ = ctrl_rail;
+    const uint32_t ip = rails[static_cast<size_t>(ctrl_rail)]->dev.netdev_ipv4();
+    if (ip == 0) fail("control rail has no IPv4 address");
+
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd_ < 0) fail(std::string("socket: ") + std::strerror(errno));
+    int one = 1;
+    setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(ctrl_port);
+    sa.sin_addr.s_addr = htonl(ip);
+    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0) {
+        fail(std::string("bind: ") + std::strerror(errno));
+    }
+    if (::listen(listen_fd_, 2) != 0) fail(std::string("listen: ") + std::strerror(errno));
+
+    sockaddr_in peer{};
+    socklen_t plen = sizeof(peer);
+    fd_ = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&peer), &plen);
+    if (fd_ < 0) fail(std::string("accept: ") + std::strerror(errno));
+    set_timeouts(fd_);
+    rank = 1;
+    size = 2;
+}
+
+void RailSet::dial(const std::string& peer_ip, int ctrl_rail) {
+    ctrl_rail_ = ctrl_rail;
+    const uint32_t local_ip = rails[static_cast<size_t>(ctrl_rail)]->dev.netdev_ipv4();
+    if (local_ip == 0) fail("control rail has no IPv4 address");
+
+    for (int attempt = 0; attempt < 60; ++attempt) {
+        fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd_ < 0) fail(std::string("socket: ") + std::strerror(errno));
+        int one = 1;
+        setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in la{};
+        la.sin_family = AF_INET;
+        la.sin_port = 0;
+        la.sin_addr.s_addr = htonl(local_ip);
+        if (::bind(fd_, reinterpret_cast<sockaddr*>(&la), sizeof(la)) != 0) {
+            fail(std::string("bind(control src): ") + std::strerror(errno));
+        }
+        sockaddr_in sa{};
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(ctrl_port);
+        sa.sin_addr.s_addr = inet_addr(peer_ip.c_str());
+        if (::connect(fd_, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0) {
+            set_timeouts(fd_);
+            rank = 0;
+            size = 2;
+            return;
+        }
+        ::close(fd_);
+        fd_ = -1;
+        sleep_us(250000);
+    }
+    fail("control-plane connect to " + peer_ip + " timed out");
+}
+
+void RailSet::exchange_tables() {
+    Hdr mine{};
+    mine.magic = kMagic;
+    mine.version = kVersion;
+    mine.rank = rank;
+    mine.size = size;
+    mine.buf_len = buf_len;
+    mine.nrails = static_cast<uint32_t>(rails.size());
+    send(&mine, sizeof(mine), "hdr");
+
+    Hdr theirs{};
+    recv(&theirs, sizeof(theirs), "hdr");
+    if (theirs.magic != kMagic || theirs.version != kVersion) fail("control-plane handshake mismatch");
+    if (theirs.nrails != mine.nrails) fail("rail count mismatch");
+    if (theirs.buf_len != buf_len) fail("staging buffer size mismatch");
+
+    std::vector<RailEx> out(rails.size());
+    for (size_t i = 0; i < rails.size(); ++i) {
+        std::memset(&out[i], 0, sizeof(RailEx));
+        std::snprintf(out[i].netdev, sizeof(out[i].netdev), "%s", rails[i]->netdev.c_str());
+        out[i].qp = rails[i]->self;
+        out[i].mr.addr = reinterpret_cast<uint64_t>(rails[i]->buf.mr->addr);
+        out[i].mr.rkey = rails[i]->buf.mr->rkey;
+        out[i].mr.lkey = rails[i]->buf.mr->lkey;
+        out[i].mr.len = rails[i]->buf.len;
+        out[i].up = rails[i]->up ? 1u : 0u;
+    }
+    send(out.data(), out.size() * sizeof(RailEx), "rails");
+
+    std::vector<RailEx> in(rails.size());
+    recv(in.data(), in.size() * sizeof(RailEx), "rails");
+    for (size_t i = 0; i < rails.size(); ++i) {
+        const std::string peer_name(in[i].netdev, strnlen(in[i].netdev, sizeof(in[i].netdev)));
+        if (peer_name != rails[i]->netdev) {
+            fail("rail " + std::to_string(i) + " netdev mismatch: peer has '" + peer_name +
+                 "', local has '" + rails[i]->netdev + "'");
+        }
+        if (in[i].mr.len < buf_len) fail("peer staging buffer smaller than local");
+        rails[i]->peer_mr = in[i].mr;
+        rails[i]->peer = in[i].qp;
+        connect_rail(i, in[i].up != 0);
+    }
+}
+
+void RailSet::connect_rail(size_t i, bool peer_up) {
+    Rail& r = *rails[i];
+    if (!r.up || !peer_up) {
+        r.up = false;
+        return;
+    }
+    // After a link flap the netdev is IFF_UP long before the verbs port reaches
+    // ACTIVE; connecting RTR against a down port fails with ENODATA.
+    const bool active = r.dev.wait_port_active(5000);
+    std::string last;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        try {
+            r.dev.reset_qp(r.qp);
+            r.self = r.dev.qp_info(r.qp);
+            r.dev.connect_qp(r.qp, r.self.psn, r.peer);
+            return;
+        } catch (const std::exception& e) {
+            last = e.what();
+            r.dev.refresh_binding();
+            r.dev.wait_port_active(500);
+            sleep_us(200000);
+        }
+    }
+    ibv_port_attr pa{};
+    ibv_query_port(r.dev.ctx, r.dev.port.port_num, &pa);
+    fail("rail " + r.netdev + " reconnect failed: " + last + " (port_state=" +
+         std::to_string(static_cast<int>(pa.state)) + " gid_index=" +
+         std::to_string(r.dev.port.gid_index) + " active_wait=" +
+         (active ? "ok" : "timeout") + ")");
+}
+
+void RailSet::handshake() { exchange_tables(); }
+
+void RailSet::send(void* p, size_t n, const char* what) {
+    try {
+        send_all(fd_, p, n);
+    } catch (const std::exception& e) {
+        fail(std::string("control-plane send ") + what + ": " + e.what());
+    }
+}
+
+void RailSet::recv(void* p, size_t n, const char* what) {
+    try {
+        recv_all(fd_, p, n);
+    } catch (const std::exception& e) {
+        fail(std::string("control-plane recv ") + what + ": " + e.what());
+    }
+}
+
+void RailSet::sync_point(const char* what) {
+    uint32_t token = 0x53594e43u;  // 'SYNC'
+    send(&token, sizeof(token), what);
+    uint32_t got = 0;
+    recv(&got, sizeof(got), what);
+    if (got != token) fail("phase sync mismatch");
+}
+
+int RailSet::rails_up() const {
+    int n = 0;
+    for (const auto& r : rails) n += r->up ? 1 : 0;
+    return n;
+}
+
+void RailSet::mark_down(int idx) { rails[static_cast<size_t>(idx)]->up = false; }
+
+void RailSet::recover() {
+    bool any = false;
+    for (auto& r : rails) {
+        if (!r->up && netdev_up(r->netdev)) {
+            r->rebuild_qp();
+            any = true;
+        }
+    }
+    (void)any;
+    sync_point("recover");
+    exchange_tables();
+}
+
+int RailSet::pick() const {
+    for (const auto& r : rails) {
+        if (r->up) return r->idx;
+    }
+    fail("no rail is up");
+}
+
+Rail& RailSet::staging() { return *rails[static_cast<size_t>(pick())]; }
+
+int RailSet::exchange(size_t off_send, size_t off_recv, size_t len) {
+    return exchange2(off_send, len, off_recv, len);
+}
+
+int RailSet::exchange2(size_t off_send, size_t send_len, size_t off_recv, size_t recv_len) {
+    const int idx = pick();
+    Rail& r = *rails[static_cast<size_t>(idx)];
+    ibv_wc wc_s{}, wc_r{};
+    post_recv(r, r.buf.mr, off_recv, recv_len);
+    post_send(r, IBV_WR_SEND, r.buf.mr, off_send, send_len, 0, 0, 0, true);
+    wait_one(r, &wc_s, 0);
+    wait_one(r, &wc_r, 0);
+    bytes_[static_cast<size_t>(idx)] += send_len + recv_len;
+    return idx;
+}
+
+void RailSet::ctrl_bytes(void* p, size_t n) {
+    send(p, n, "ctrl");
+    recv(p, n, "ctrl");
+}
+
+int RailSet::write(size_t off, size_t len) {
+    const int idx = pick();
+    Rail& r = *rails[static_cast<size_t>(idx)];
+    return write_to(off, len, r.peer_mr.addr + off, r.peer_mr.rkey);
+}
+
+int RailSet::write_to(size_t off, size_t len, uint64_t raddr, uint32_t rkey) {
+    const int idx = pick();
+    Rail& r = *rails[static_cast<size_t>(idx)];
+    ibv_wc wc{};
+    post_send(r, IBV_WR_RDMA_WRITE, r.buf.mr, off, len, raddr, rkey, 0, true);
+    wait_one(r, &wc, 0);
+    bytes_[static_cast<size_t>(idx)] += len;
+    return idx;
+}
+
+}  // namespace roce

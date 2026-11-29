@@ -7,6 +7,13 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- `tools/roce/`：双 rail RoCE v2 自研传输与集合通信（M1/T1+T2）——`verbs`/`mem`/`rail`/`ops` 四个模块、
+  `test.cpp` 正确性闸门、`bench.cpp` 延迟/带宽/TCP 对照腿，自带 `Makefile` 与 `CMakeLists.txt`；
+  仓库根新增 `make roce-test` / `make roce-bench`（转发到 `tools/roce`）。
+  闸门实测：10 GiB/方向逐块校验一致、拔掉一条 rail 后 allreduce 仍完成并能重连、ASAN 全绿；
+  数字口径与未达标项（1 MiB 仅 1.77× TCP）写在 `e3/artifacts/roce-lib.md`（内网笔记树，不进库）。
+- ADR-0018：双 rail RoCE v2 + multirail 传输的取舍——两条独立 /31、控制面 TCP 走 rail1、
+  数据面 RDMA、按地址选 GID、单 rail 失效降级；**明确不承诺带宽加总**（实测 27.58 双 vs 27.76 单 Gb/s）。
 - `docs/adoption.md`：`agent-ready-repo-spec` **3.0.0** 采用记录——目标档位 L2、每项决定的落点、未采用项与理由、已排期缺口、平台设置表（含"谁能改"）、复审日期。对应 `adoption/record`（旧 `R063`）；同时为 R005/R043/R061 的偏离留下书面理由。
 - E3-min 离线件：`engine/backend/trace.py`（JSONL 路由 trace 协议 v0：校验/画像/hotness 侧车，ADR-0015 附件 A）、`engine/backend/adapter.py`（runner 契约，只组命令不谎称执行）、`engine/cli/trace_stats.py`。
 - `.tasks/TASK-001.md`：E3A 真 trace 捕获任务卡（done_when/evidence/子卡 001a-c；status=blocked 待指令）。

@@ -7,6 +7,16 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- `tools/roce/`: a self-built dual-rail RoCE v2 transport and collective layer (M1/T1+T2) — the
+  `verbs`/`mem`/`rail`/`ops` modules, a `test.cpp` correctness gate and a `bench.cpp` latency/bandwidth/TCP
+  comparison leg, with its own `Makefile` and `CMakeLists.txt`; the repository root gains
+  `make roce-test` / `make roce-bench`, which forward to `tools/roce`. Gates measured: 10 GiB per direction
+  byte-verified chunk by chunk, allreduce still completes after a rail is physically pulled and reconnects
+  afterwards, ASAN clean; calibers and the gate that is *not* met (1 MiB is only 1.77x TCP) live in
+  `e3/artifacts/roce-lib.md` (intranet notes tree, not in this repo).
+- ADR-0018: dual-rail RoCE v2 + multirail transport trade-offs — two independent /31 links, TCP control
+  plane on rail1, RDMA data plane, GID chosen by address, single-rail failover; **no bandwidth-aggregation
+  claim** (measured 27.58 Gb/s dual vs 27.76 single).
 - `docs/adoption.md`: adoption record for `agent-ready-repo-spec` **3.0.0** — target level L2, a landing point for every decision, non-adopted items with reasons, scheduled gaps, a platform-settings table (including "who can change"), and a review date. Covers `adoption/record` (formerly `R063`) and puts written reasons on the record for deviating from R005/R043/R061.
 - E3-min offline pieces: `engine/backend/trace.py` (JSONL routing-trace protocol v0: validation/profile/hotness sidecar, ADR-0015 Annex A), `engine/backend/adapter.py` (runner contract: command composition only, never claims execution), `engine/cli/trace_stats.py`.
 - `.tasks/TASK-001.md`: E3A real-trace capture task card (done_when/evidence/subcards 001a-c; status=blocked pending owner go).

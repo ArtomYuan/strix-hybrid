@@ -150,4 +150,18 @@ security-scan:
 engine-trace:
 	$(ENGINE_PY) -m engine.cli.trace_stats $(TRACE) $(MODEL) --md trace_profile.md
 
-.PHONY: engine-test engine-gate engine-plan engine-sim engine-trace security-scan
+# ---- tools/roce/ (M1): self-contained C++ transport, needs libibverbs ----
+# Building here proves the target exists; running the pair needs two machines
+# with RoCE ports (see e3/scripts/roce_run.py in the private notes tree).
+roce-test:
+	$(MAKE) -C tools/roce roce-test
+	$(MAKE) -C tools/roce roce-test-asan
+
+roce-bench:
+	$(MAKE) -C tools/roce roce-bench
+
+roce-clean:
+	$(MAKE) -C tools/roce clean
+
+.PHONY: engine-test engine-gate engine-plan engine-sim engine-trace security-scan \
+	roce-test roce-bench roce-clean

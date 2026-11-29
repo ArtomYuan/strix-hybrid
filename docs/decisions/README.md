@@ -32,6 +32,7 @@ Revisit trigger
 | [0012](0012-two-box-ep-zero-comm-sharding.md) | Two-machine EP begins as zero-communication sharding with local-first routing | accepted |
 | [0013](0013-not-on-strata.md) | Do not bolt multi-machine support onto Strata; own the scheduler, delegate kernels | accepted |
 | [0014](0014-repo-governance-experiment-split.md) | Split the experiment record into a private archive; rewrite and redact history in one pass | accepted |
+| [0018](0018-multirail-roce-transport.md) | Two independent RoCE v2 rails + a self-built multirail transport; no bandwidth-aggregation claim | accepted |
 
 **Reading order for the first version of the engine:** 0009 → 0010 → 0011 → 0012 → 0013, then 0014 for why
 the history looks the way it does. 0001-0008 are lab-era records kept because their measurements and
