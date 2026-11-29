@@ -60,8 +60,12 @@ struct Args {
     int check_every = 50;
     int report_every = 200;
     bool verbose = false;
-    // Data-plane completion deadline, ms. 0 = transport default (2 s). This is
+    // Data-plane completion deadline, ms. 0 = the runner default below. This is
     // the cost of a dead rail, so R3 needs it tunable; see RailSet::poll_slice_ns.
+    // The tools/roce library keeps its own 2 s (gates, one-off bench runs); the
+    // runner's default is 100 ms because that is 37x the measured p99 of an
+    // idle-link collective (2.7 ms) and turns a rail pull into a 100 ms hole
+    // instead of a 2 s one.
     int poll_ms = 0;
     // sched mode only: pin the second matmul (and its weight) back to the accel
     // backend. Without it the scheduler leaves everything after the CPU-only
@@ -79,7 +83,8 @@ void usage(const char * p) {
         "usage: %s [--role server|client] [--mode graph|bench|alltoall|d2h|sched|survive|idle]\n"
         "          [--peer IP] [--port N] [--devs a,b] [--staging-mib N]\n"
         "          [--no-comm] [--iters N] [--bench-mib N] [--K N] [--M N] [--L N]\n"
-        "          [--check-every N] [--report-every N] [--poll-ms N] [--pin-accel] [--verbose]\n",
+        "          [--check-every N] [--report-every N] [--poll-ms N] [--pin-accel] [--verbose]\n"
+        "        (--poll-ms defaults to 100; 2000 restores the old 2 s behaviour)\n",
         p);
 }
 
@@ -845,9 +850,10 @@ int main(int argc, char ** argv) {
         rs.ctrl_port = (uint16_t) a.port;
         try {
             rs.open(a.devs, a.staging_mib << 20);
-            if (a.poll_ms > 0) {
-                rs.poll_slice_ns = (uint64_t) a.poll_ms * 1000000ull;
-            }
+            // Runner default (see Args::poll_ms). --poll-ms overrides it, and
+            // --poll-ms 2000 reproduces the pre-round-12 behaviour exactly.
+            rs.poll_slice_ns = a.poll_ms > 0 ? (uint64_t) a.poll_ms * 1000000ull
+                                             : 100000000ull;
             if (a.role == "server") {
                 rs.listen_and_accept(1);
             } else {

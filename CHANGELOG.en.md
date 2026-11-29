@@ -154,6 +154,15 @@
   128693673984).
 
 ### Changed
+- `comm_pair`'s completion deadline default drops from 2 s to **100 ms** (`--poll-ms 2000` reproduces the old
+  behaviour exactly, so historical data stays comparable); the `tools/roce` library keeps 2 s because it also
+  serves one-off bench and bring-up paths where a slow peer is not a dead rail. Basis: the linear
+  2 s/200 ms/50 ms → 2002/202/52 ms relation on the rail-pull gate, plus a no-toggle control at 20 000 calls with
+  `retries=0` and p99 2.7 ms (100 ms keeps a 37× margin). At the new default `graph`
+  (`Z_FNV64 1fcce799edeede7a`, rel `1.09441352e-07`), `alltoall` (`A2AV_VERIFY PASS`) and `survive`
+  (`max_ms=103.046/103.089`, `retries=1`) all PASS. In that survive run `avg_ms` climbed monotonically from
+  0.622 to 1.134 while `p50_us=480` and `p99_us=2873` did not move — the outlier rate rose, not the typical
+  call, which is exactly why p50/p99 were added.
 - The collective accounting's units are now stated and enlarged: every `COMM_STAT` is **in-callback wall clock**
   (includes the local copy, excludes graph scheduling); with a symmetric exchange, when the two ranks disagree the
   slow rank is **waiting**, so a per-layer volume has to be read from both ends. With p50/p99 and `COMM_ALL` in

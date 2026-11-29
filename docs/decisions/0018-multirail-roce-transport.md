@@ -411,7 +411,16 @@ a field, fed by `ROCE_POLL_SLICE_US` (clamped to 50 µs–60 s) or by `comm_pair
 All three PASS (401/401 full-payload checks, rc=0). Slope 1, intercept ≈2 ms: **a dead rail costs the
 slice, plus one healthy exchange.** The control that makes 50 ms defensible: the identical loop with no
 link toggle, 20 000 calls, `retries=0`, worst call 3.2 ms, p99 2.7 ms — a 15× margin, zero spurious
-failovers. So the R3 default is 50–100 ms; 2 s stays only in hand-run gates.
+failovers. The runner therefore defaults to **100 ms** (`comm_pair --poll-ms 2000` reproduces the old
+behaviour exactly, for comparing against round-11 data), while the `tools/roce` library keeps 2 s: it also
+serves one-off bench and bring-up paths where a slow peer is not a dead rail. Re-running `graph`,
+`alltoall` and `survive` at the new default: `Z_FNV64 1fcce799edeede7a`, `MAX_REL_ERR 1.09441352e-07`,
+`A2AV_VERIFY PASS`, and `max_ms=103.046/103.089` with `retries=1` — i.e. the pull now costs 100 ms, not 2 s.
+
+One trap the same run demonstrated: with the new default the survive loop's `avg_ms` climbed monotonically
+from 0.622 to 1.134 ms while p50 stayed at 480 µs and p99 at 2873 µs — the outlier *rate* rose, the typical
+call did not. Read through avg, that looks like "it gets slower after a rail was pulled"; the quantiles say
+it does not. That is the whole reason addendum 7's missing instrument was worth building.
 
 The reason it is a knob rather than just a smaller constant: `with_failover()` assumes *both* ranks see
 the same failure. A slice short enough that one rank times out while the other's completion still lands
