@@ -1,0 +1,99 @@
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -991,8 +991,28 @@
+                               rpc_log_format_size(msg_ptr->input_size).c_str(),
+                               rpc_log_format_size(msg_ptr->output_size).c_str(),
+                               sock->transport_name());
+                 }
++                if (status && msg_ptr->output_size > 0 &&
++                        (msg_ptr->cmd == RPC_CMD_GET_TENSOR || msg_ptr->cmd == RPC_CMD_GET_TENSOR_2D)) {
++                    // TENSORHASH2: hash what the transport actually delivered into the caller buffer
++                    const char * th_dir = "get";
++                    const char * th_nm  = "?";
++                    uint64_t     th_off = 0;
++                    if (msg_ptr->cmd == RPC_CMD_GET_TENSOR && msg_ptr->input_size >= sizeof(rpc_msg_get_tensor_req)) {
++                        const rpc_msg_get_tensor_req * th_rq = (const rpc_msg_get_tensor_req *) msg_ptr->input.get();
++                        th_nm  = th_rq->tensor.name;
++                        th_off = th_rq->offset;
++                    } else if (msg_ptr->cmd == RPC_CMD_GET_TENSOR_2D && msg_ptr->input_size >= sizeof(rpc_msg_tensor_2d_req)) {
++                        const rpc_msg_tensor_2d_req * th_rq = (const rpc_msg_tensor_2d_req *) msg_ptr->input.get();
++                        th_nm  = th_rq->tensor.name;
++                        th_off = th_rq->offset;
++                        th_dir = "get2d";
++                    }
++                    fprintf(stderr, "TENSORHASH side=client dir=%s via=disp name=%s off=%" PRIu64 " n=%zu fnv=%016" PRIx64 "\n",
++                            th_dir, th_nm, th_off, msg_ptr->output_size,
++                            fnv_hash((const uint8_t *) msg_ptr->output, msg_ptr->output_size));
++                }
+                 RPC_STATUS_ASSERT(status);
+             } else {
+                 bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
+                 if (!status) {
+@@ -1170,9 +1190,9 @@
+         return;
+     }
+     // | rpc_msg_set_tensor_req | data (size bytes) |
+     if (data && size > 0) {
+-        fprintf(stderr, "TENSORHASH side=client name=%s off=%zu n=%zu fnv=%016" PRIx64 "\n",
++        fprintf(stderr, "TENSORHASH side=client dir=set via=sync name=%s off=%zu n=%zu fnv=%016" PRIx64 "\n",
+                 tensor->name, offset, size, fnv_hash((const uint8_t *) data, size));
+     }
+     auto request = std::make_shared<rpc_msg_set_tensor_req>(rpc_msg_set_tensor_req{ wire, cache_flag, offset });
+     ctx->dispatcher->send(RPC_CMD_SET_TENSOR, request, sizeof(*request), data, size, nullptr, 0);
+@@ -1446,9 +1466,9 @@
+         return;
+     }
+     // the caller may reuse data once this returns, so it is copied into the request
+     if (data && size > 0) {
+-        fprintf(stderr, "TENSORHASH side=client name=%s off=%zu n=%zu fnv=%016" PRIx64 "\n",
++        fprintf(stderr, "TENSORHASH side=client dir=set via=async name=%s off=%zu n=%zu fnv=%016" PRIx64 "\n",
+                 tensor->name, offset, size, fnv_hash((const uint8_t *) data, size));
+     }
+     rpc_writer writer(sizeof(rpc_msg_set_tensor_req) + size);
+     writer.write(rpc_msg_set_tensor_req{ wire, cache_flag, offset });
+@@ -2130,9 +2150,9 @@
+         if (!sock->recv_data(data.data(), size)) {
+             return false;
+         }
+         uint64_t hash = fnv_hash(data.data(), size);
+-        fprintf(stderr, "TENSORHASH side=server name=%s off=%" PRIu64 " n=%zu fnv=%016" PRIx64 "\n",
++        fprintf(stderr, "TENSORHASH side=server dir=set name=%s off=%" PRIu64 " n=%zu fnv=%016" PRIx64 "\n",
+                 tensor->name, offset, size, hash);
+         char hash_str[17];
+         snprintf(hash_str, sizeof(hash_str), "%016" PRIx64, hash);
+         // save to cache_dir/hash_str
+@@ -2158,9 +2178,9 @@
+         th_hash = fnv_hash(set_tensor_buf.data(), n, th_hash);
+         ggml_backend_tensor_set(tensor, set_tensor_buf.data(), offset + done, n);
+         done += n;
+     }
+-    fprintf(stderr, "TENSORHASH side=server name=%s off=%" PRIu64 " n=%zu fnv=%016" PRIx64 "\n",
++    fprintf(stderr, "TENSORHASH side=server dir=set name=%s off=%" PRIu64 " n=%zu fnv=%016" PRIx64 "\n",
+             tensor->name, offset, size, th_hash);
+     return true;
+ }
+ 
+@@ -2298,8 +2318,11 @@
+              rpc_log_format_size(request.size).c_str());
+ 
+     response.resize(request.size, 0);
+     ggml_backend_tensor_get(tensor, response.data(), request.offset, request.size);
++    fprintf(stderr, "TENSORHASH side=server dir=get name=%s off=%" PRIu64 " n=%zu fnv=%016" PRIx64 "\n",
++            tensor->name, request.offset, request.size,
++            fnv_hash(response.data(), request.size));
+     const auto _gt2 = std::chrono::steady_clock::now();
+     g_gt_add(tensor->name, request.size,
+              (double) std::chrono::duration_cast<std::chrono::microseconds>(_gt1 - _gt0).count(),
+              (double) std::chrono::duration_cast<std::chrono::microseconds>(_gt2 - _gt1).count());
+@@ -2317,8 +2340,11 @@
+             rpc_log_format_size(request.size).c_str(), request.n_copies, request.stride);
+ 
+     response.resize(request.size * request.n_copies, 0);
+     ggml_backend_tensor_get_2d(tensor, response.data(), request.offset, request.size, request.n_copies, request.stride, request.size);
++    fprintf(stderr, "TENSORHASH side=server dir=get2d name=%s off=%" PRIu64 " n=%zu fnv=%016" PRIx64 "\n",
++            tensor->name, request.offset, request.size * request.n_copies,
++            fnv_hash(response.data(), request.size * request.n_copies));
+     return true;
+ }
+ 
+ bool rpc_server::copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_copy_tensor_rsp & response) {

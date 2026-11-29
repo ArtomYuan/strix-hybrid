@@ -54,6 +54,7 @@ Two equivalent routes; both were used.
 python3 apply_rpc_multirail.py path/to/ggml/src/ggml-rpc/transport.cpp
 python3 apply_rpc_sizecheck.py path/to/ggml/src/ggml-rpc/ggml-rpc.cpp
 python3 apply_rpc_tensorhash.py path/to/ggml/src/ggml-rpc/ggml-rpc.cpp
+python3 apply_rpc_tensorhash2.py path/to/ggml/src/ggml-rpc/ggml-rpc.cpp
 ```
 
 `transport-multirail.diff` is the reviewable form against the fork's file.
@@ -65,10 +66,17 @@ python3 apply_rpc_tensorhash.py path/to/ggml/src/ggml-rpc/ggml-rpc.cpp
 compared as multisets. It has to write with `fprintf(stderr, …)`, not `LOG_INFO` — ggml writes the
 log prefix and the message separately, and 13 connection threads then glue the tail of one line
 onto another, which makes two identical payload sets look different.
+`apply_rpc_tensorhash2.py` / `ggml-rpc-tensorhash2.diff` extend the same gate to the **response**
+direction and tag every line with `dir=set|get|get2d` (plus `via=sync|async` on the client's SET
+lines): the client hashes the buffer a `GET_TENSOR`/`GET_TENSOR_2D` response landed in, inside the
+dispatcher, which covers the synchronous callback and `get_tensor_async` with one insertion, and the
+server hashes the response vector it is about to put on the wire. Compare per `dir` — a mixed
+multiset would let a missing response payload hide behind a request one.
 
 Note on reproducibility of `ggml-rpc.cpp`: this tree's `git HEAD` is upstream, so the post-image is
-the fork's working-tree file plus `apply_rpc_sizecheck.py` plus `apply_rpc_tensorhash.py`. Only the
-last diff is meaningful in isolation; the appliers are idempotent and anchored.
+the fork's working-tree file plus `apply_rpc_sizecheck.py` plus `apply_rpc_tensorhash.py` plus
+`apply_rpc_tensorhash2.py`. Only the last diff is meaningful in isolation; the appliers are
+idempotent and anchored, in that order.
 
 Rebuild both ends from the same tree — the caps byte layout is shared, so a mixed pair is not
 supported:
@@ -92,10 +100,18 @@ error lines, and the payload set the client handed to the transport is byte-iden
 server received (296 payloads / 4,154,181,596 B per run, compared as a hash multiset). A rail pulled
 mid-run also ends with exit code 0 and the same byte-identical payload set.
 
+Response direction: every `GET_TENSOR` response is now gated too — 17 responses / 3,420,672 B per
+run, identical digest on both ends, and identical again with striping off. In the run where the
+pulled rail was held down past the end of the client (link back 18.3 s after the pull, client gone
+after 14.3 s) the whole logits phase crossed the surviving rail with exit code 0 and a
+byte-identical response set. A three-run block that pulls the rail on **every** run (waiting for
+`LOWER_UP` in between) also ends 3/3 clean with the same two digests.
+
 Not verified: striping as the *default* (it is opt-in and changing that needs an owner decision); a
-byte check of the response direction (`GET_TENSOR` carried nothing in these runs); and the ~4 s it
-still takes to notice a pulled rail — the local-ack `timeout` is not the knob it looks like, because
-the driver reports 16 regardless of the value requested.
+`GET_TENSOR_2D` / `SET_TENSOR_2D` gate (llama.cpp uses the 1-D calls, so the 2-D observers have no
+measured line behind them); and the ~4 s it still takes to notice a pulled rail — the local-ack
+`timeout` is not the knob it looks like, because the driver reports 16 regardless of the value
+requested.
 
 Details, raw numbers and the open items: `e3/artifacts/rpc-multirail.md` in the workspace state
 (`e3/` is not part of this repository), and ADR-0018 §"Addendum — RPC wiring" / §"Addendum 4".

@@ -251,3 +251,57 @@ Evidence: `e3/artifacts/rpc-multirail.md` §11; `e3/state/r8-block{1..6}-{srv,cl
 `r8-f5-run.txt` + `r8-f{2,5}-{srv,cli}dig.txt` (failover, identical payload digests),
 `r8-f{2,3,4,5}-run.txt` (detection times), `r8-f4-run.txt` (driver reports 16 for a requested 10),
 `r8-{a,b}-build5.txt` (both ends on the same source shas, 0 build errors).
+
+## Addendum 5 — the response direction has a byte gate too (2026-11-30, round 9)
+
+Addendum 4 closed the request direction and listed two open items: the response direction carried no
+gate, and the observer counted 296 SET payloads while the fork's own `RPCDBG3 calls SET=` reported
+281. Both are now answered with measurements rather than arithmetic.
+
+**1. `GET_TENSOR` does happen; the counter just cannot see it.** llama.cpp reads logits with
+`ggml_backend_tensor_get_async`, which reaches the dispatcher through `send_async`;
+`g_rpc_send_n[...]` is only incremented inside `rpc_dispatcher::send`, so every asynchronously
+issued command is invisible to it. Measured on the patched build: 17 `GET_TENSOR` responses per run,
+201,216 B each (3,420,672 B), all of which appear in the new observer lines and none of which appear
+in `RPCDBG3`. The same blind spot is why `GET2D` reads 0 — there it happens to be true, because
+`llama-context` only calls the 1-D form.
+
+**2. The gate, and where it sits.** `apply_rpc_tensorhash2.py` hashes the buffer a GET/GET2D
+response landed in, inside the dispatcher right after `send_rpc_cmd` returns and before the
+completion is signalled — one insertion covers both the synchronous callback and `get_tensor_async`.
+The server hashes the `response` vector it is about to put on the wire. Lines gained `dir=` and, on
+the client's SET lines, `via=`, so the digest tool compares per direction: a mixed multiset would let
+a missing response payload hide behind a request one. Same `fprintf(stderr, …)` rule as addendum 4,
+same reason.
+
+**3. Measured.** Three runs with striping on and three with it off: 3/3 each, 13/13 connections on
+both rails, zero error lines; 888 SET payloads / 12,462,544,788 B and 51 GET responses /
+10,262,016 B, client and server digests identical in both blocks **and between them** — striping
+changes the route, not the bytes. A separate three-run block pulls the rail on **every** run (the
+loop waits for `LOWER_UP` between runs, so no run starts on a single rail): 3/3 exit code 0, 13/13
+connections on both rails, detection 4.16 / 4.29 / 4.22 s, and the same two digests for the third
+time. Rail 1 pulled after the client has handed over its 100th payload: exit code 0 both times, same
+digests. The second pull held the link down for 14 s, i.e. past the end of the client (link back
+18.3 s after the pull, client gone 14.3 s after it), so the entire logits phase crossed the surviving
+rail — still byte-identical on both ends.
+
+**4. The 296-vs-281 gap was a snapshot, not a second code path.** `rpc_dbg_report` prints only when
+`syncs % 50 == 0`, so the last `RPCDBG3` line is the state at the 200th sync, not at exit.
+Line-by-line on one run: 281 SET observer lines *before* that line, 15 SET lines *after* it, and
+those 15 are the final eval's per-token inputs (`attn_inp_kq_mask`, `attn_inp_v_idxs`, `out_ids`,
+`attn_inp_k_idxs`, `embd`, `inp_pos`). Both numbers are right, in different calibres. No asynchronous
+SET exists: `via=sync` on 296 of 296 lines — the "15 went async" hypothesis this round started from
+was refuted by its own instrumentation.
+
+**Not proven:** the 2-D observers (`SET_TENSOR_2D`, `GET_TENSOR_2D`) have no measured line behind
+them because llama.cpp never calls those; matching digests still mean "the transport does not alter
+bytes", not "the numbers are right" (no golden logits); the pull matrix is three runs that each pull
+a rail, not thirty; and striping remains opt-in, since 3+3 clean runs plus five pulls is thinner
+evidence than addendum 4's 30-run matrix. Which rail the logits actually crossed during the 14 s pull
+is inferred from the timestamps, not logged per response.
+
+Evidence: `e3/artifacts/rpc-multirail.md` §12; `e3/state/r9-{a,b}-build.txt` (both ends on the same
+source shas, 0 build errors), `r9-block{2,3}-cli.txt` + `r9-srv{2,3}.log` + `r9-k{2,3}-{1,2,3}.log`
+(per-direction digests), `r9-f{1,2}-run.txt` (both pulls), `r9-g-run.txt` + `r9-g{1,2,3}.log`
+(every run of a 3-run block pulls a rail), `r9-leg1-cli.log` (the 296/281 line-by-line
+reconciliation), `r9-tensorhash2.diff`.

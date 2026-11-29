@@ -7,6 +7,17 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- `tools/roce/rpc-multirail/apply_rpc_tensorhash2.py` + `ggml-rpc-tensorhash2.diff`: extends the end-to-end hash
+  gate to the **response** direction — the client hashes the buffer a GET/GET2D response landed in, inside the
+  dispatcher, so one insertion covers both the synchronous callback and `get_tensor_async`, and the server hashes
+  the `response` vector it is about to put on the wire. Every line gained `dir=set|get|get2d` (plus
+  `via=sync|async` on the client's SET lines) and the comparison tool groups by direction first. Measured: 17 GET
+  responses / 3,420,672 B per run, identical on both ends; two 3-run matrices (striping on and off) produce the
+  same digests in both directions; the rail-pull runs too, including a 3-run block that pulls a rail on every run (3/3 clean, both digests unchanged).
+- `tools/roce/rpc-multirail/`: `GET_TENSOR` was always running — the counter simply cannot see it. llama.cpp
+  fetches logits with `ggml_backend_tensor_get_async`, which goes through `send_async`, while
+  `g_rpc_send_n[...]` is only incremented inside `rpc_dispatcher::send()`. The same blind spot explains
+  `GET2D=0`, where the zero is real because `llama-context` only uses the 1-D call.
 - `tools/roce/rpc-multirail/apply_rpc_tensorhash.py` + `ggml-rpc-tensorhash.diff`: an end-to-end hash gate for
   `SET_TENSOR` payloads — both ends print an FNV-1a hash of the same payload (the server continues the hash
   across its own 16 MiB receive chunks, which equals hashing the payload in one go), so comparing the two logs

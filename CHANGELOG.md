@@ -7,6 +7,14 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- `tools/roce/rpc-multirail/apply_rpc_tensorhash2.py` + `ggml-rpc-tensorhash2.diff`：把端到端哈希闸门补到
+  **响应方向**——客户端在 dispatcher 里对 GET/GET2D 响应落地的 buffer 打 FNV-1a（一处覆盖同步回调与
+  `get_tensor_async` 两条路径），服务端对即将上线的 `response` 向量打同一个 hash；每行加 `dir=set|get|get2d`
+  （客户端 SET 行另有 `via=sync|async`），比对工具**按方向分组**再比。实测每腿 17 笔 GET / 3,420,672 B，
+  两端相同；分条开/关两次 3 腿矩阵的两个方向 digest 完全相同；拔 rail 的两腿同样相同，另有一组 3 腿**每腿都拔** rail（腿间等 LOWER_UP）同样 3/3 rc=0、两个方向 digest 与干净腿相同。
+- `tools/roce/rpc-multirail/`：`GET_TENSOR` 一直在跑，只是计数器看不见它——`llama.cpp` 用
+  `ggml_backend_tensor_get_async` 取 logits，走 `send_async`，而 `g_rpc_send_n[...]` 只在
+  `rpc_dispatcher::send()` 里自增。同一条盲区顺带解释了 `GET2D=0`（那里是真的 0 次，`llama-context` 只用 1D）。
 - `tools/roce/rpc-multirail/apply_rpc_tensorhash.py` + `ggml-rpc-tensorhash.diff`：给 `SET_TENSOR` 载荷加端到端
   哈希闸门——两端对同一笔载荷打 FNV-1a（服务端按自己的 16 MiB 接收分块续算，等价于整笔一次算完），日志比对
   就是逐字节比对。只观测、不改分支；必须用 `fprintf(stderr, …)` 而不是 `LOG_INFO`，否则多线程日志会把上一条的
