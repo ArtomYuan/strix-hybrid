@@ -10,12 +10,14 @@
 - `docs/adoption.md`：`agent-ready-repo-spec` **3.0.0** 采用记录——目标档位 L2、每项决定的落点、未采用项与理由、已排期缺口、平台设置表（含"谁能改"）、复审日期。对应 `adoption/record`（旧 `R063`）；同时为 R005/R043/R061 的偏离留下书面理由。
 - E3-min 离线件：`engine/backend/trace.py`（JSONL 路由 trace 协议 v0：校验/画像/hotness 侧车，ADR-0015 附件 A）、`engine/backend/adapter.py`（runner 契约，只组命令不谎称执行）、`engine/cli/trace_stats.py`。
 - `.tasks/TASK-001.md`：E3A 真 trace 捕获任务卡（done_when/evidence/子卡 001a-c；status=blocked 待指令）。
-- 测试 +4 项（共 31）：协议严格校验、measured→unit uid 映射、measured hotness 贯通 plan/cache、adapter 契约不越权。
+- 测试新增 7 项（共 34）：协议严格校验、measured→unit uid 映射、measured hotness 贯通 plan/cache、adapter 契约不越权（项数以 `make engine-test` 的输出为准）。
 - `AGENTS.md`：人与 Agent 共用的协作规则（启动/收尾顺序、修改边界、不可逆操作审批清单、身份与归属、安全基线、完成判定、交接契约、门禁位置、元规则）。
 - `docs/HANDOFF.template.md`：交接快照字段模板（实例只存内网 docs 树，不进公开库）。
 - `tools/security/scan_identifiers.py` + `make security-scan`：推送前硬门禁（标识与凭据扫描，占位命名空间白名单，输出脱敏）。
 
 ### 变更
+- `docs/INDEX.md`：新增「我想知道这个库是怎么被管理的」一节，指向 `AGENTS.md`、`docs/adoption.md`、`ARCHIVE.md`、`ROADMAP.md` —— 治理文档此前在索引里没有入口。
+- `CHANGELOG` 自身 `[Unreleased]` 的过期计数已更正：E3-min 实为测试 **+7 项（共 34）**，原记录偏低；并注明项数以 `make engine-test` 输出为准（`release/no-stale-numbers`，旧 `R066`）。
 - `README.md` / `README.en.md`：三处会过期的计数改为指向**唯一事实源**——单测项数指向 `make engine-test` 的输出，ADR 范围指向 `docs/decisions/README.md` 索引。对应 `release/no-stale-numbers`（旧 `R066`）：这类计数"在下一个 PR 之后就不成立"，写死在对外文档里必然腐烂。
 - ADR-0015（后端选型与 trace 提取）草案入库（status=proposed，随 TASK-001 开工定稿）。
 - `.gitignore` 追加 9 条个人 agent 配置模式（`.claude/settings.local*.json`、`CLAUDE.local.md`、`*.local.md`、`.dsh/*.local.*`、`.env`、`.env.*`、`.venv/`），对应 `layout/ignore-agent-personal`（旧 `R036`，must）—— 见 PR #1。
