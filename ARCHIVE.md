@@ -12,6 +12,7 @@
 | 归档库 tag `experiment-2026-10` | 完整快照，annotated，指向 `snapshot-2026-10` 头（`ba68a44…`） |
 | git bundle 原样副本 | 内网两处：Windows 工作机 `repo/strix-hybrid-pre-rewrite.bundle`、AgentServer `~/agent-workspace/archive/`（2 587 686 B，`bundle verify` 已校验） |
 | 本库当前锚点 | tag `engine-base-2026-11`（= 重写后历史头 `d66d1ca…`）、`v0.2.0`（文档重定位提交） |
+| 本库已删除的 tag | `v0.1-lab` —— **Superseded**（2026-11-10 随历史重写删除；不删则旧 ref 仍可达未脱敏历史，见 ADR-0014）。替代锚点 `engine-base-2026-11`，原 tag 见上一行归档库 |
 
 ## 本库历史重写了什么
 

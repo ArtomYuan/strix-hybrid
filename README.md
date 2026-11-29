@@ -31,7 +31,7 @@
 
 ```text
 src/ include/         2026-10 实验留下的引擎骨架（.sx 容器加载、KV、NPU 后端接口）——将被新引擎替换或复用为后端适配层
-tools/                39 个实验期工具（引擎子进程、selftest、打包与转换脚本），面向 395（HIP gfx1151 + XRT）
+tools/                实验期工具（引擎子进程、selftest、打包与转换脚本）+ `security/scan_identifiers.py`（推送前标识扫描），面向 395（HIP gfx1151 + XRT）
 Makefile              构建上述骨架；通用 GPU 路径由 ggml 适配层提供，不在这里
 engine/               E0+E1a 已落地：加载/Placement/LRU 缓存计量/字节不变性 + 命令行 + 单测（项数以 `make engine-test` 输出为准）；E3-min 离线件已铺（backend/trace 协议+统计器，见 engine/README.md）
 docs/decisions/       ADR：架构决策与依据（索引见 docs/decisions/README.md；第一版只读 0009–0014 就够）

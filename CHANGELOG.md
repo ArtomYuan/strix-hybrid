@@ -10,17 +10,17 @@
 - `docs/adoption.md`：`agent-ready-repo-spec` **3.0.0** 采用记录——目标档位 L2、每项决定的落点、未采用项与理由、已排期缺口、平台设置表（含"谁能改"）、复审日期。对应 `adoption/record`（旧 `R063`）；同时为 R005/R043/R061 的偏离留下书面理由。
 - E3-min 离线件：`engine/backend/trace.py`（JSONL 路由 trace 协议 v0：校验/画像/hotness 侧车，ADR-0015 附件 A）、`engine/backend/adapter.py`（runner 契约，只组命令不谎称执行）、`engine/cli/trace_stats.py`。
 - `.tasks/TASK-001.md`：E3A 真 trace 捕获任务卡（done_when/evidence/子卡 001a-c；status=blocked 待指令）。
-- 测试新增 7 项（共 34）：协议严格校验、measured→unit uid 映射、measured hotness 贯通 plan/cache、adapter 契约不越权（项数以 `make engine-test` 的输出为准）。
+- 测试新增 7 项：协议严格校验、measured→unit uid 映射、measured hotness 贯通 plan/cache、adapter 契约不越权（项数以 `make engine-test` 的输出为准）。
 - `AGENTS.md`：人与 Agent 共用的协作规则（启动/收尾顺序、修改边界、不可逆操作审批清单、身份与归属、安全基线、完成判定、交接契约、门禁位置、元规则）。
-- 协作入口六件：`.github/CODEOWNERS`、`.github/PULL_REQUEST_TEMPLATE.md`、`.github/ISSUE_TEMPLATE/{bug,feature}.yml` + `config.yml`、`SECURITY.md`、`CONTRIBUTING.md`，对应 `R011` / `R012` / `R013` / `R020` / `R010`；`docs/INDEX.md` 治理节补两个入口。PR 模板里含 agent 参与声明与「怎么回滚」两节（`R048` / `R049`）。
+- 协作入口六件：`.github/CODEOWNERS`、`.github/PULL_REQUEST_TEMPLATE.md`、`.github/ISSUE_TEMPLATE/{bug,feature}.yml` + `config.yml`、`SECURITY.md`、`CONTRIBUTING.md`，对应 `R011` / `R012` / `R013` / `R020` / `R010`；`docs/index.md` 治理节补两个入口。PR 模板里含 agent 参与声明与「怎么回滚」两节（`R048` / `R049`）。
 - 根文件补齐：`.editorconfig`（utf-8 / LF / 末尾换行 / Markdown 不 trim 行尾）与 `.gitattributes`（`* text=auto eol=lf` + 二进制判定），对应 `R015` / `R016`。仓库 blob 本来就是 LF（114 个文件），所以这次只声明、不重归一化。
 - `NOTICE`：Apache-2.0 的著作权人声明（`Copyright (c) 2026 ArtomYuan`）——`LICENSE` 正文是协议文本，不写具体权利人，对应 `R027`；README 中英两版的许可指针同步指向它。
 - `docs/HANDOFF.template.md`：交接快照字段模板（实例只存内网 docs 树，不进公开库）。
 - `tools/security/scan_identifiers.py` + `make security-scan`：推送前硬门禁（标识与凭据扫描，占位命名空间白名单，输出脱敏）。
 
 ### 变更
-- `docs/INDEX.md`：新增「我想知道这个库是怎么被管理的」一节，指向 `AGENTS.md`、`docs/adoption.md`、`ARCHIVE.md`、`ROADMAP.md` —— 治理文档此前在索引里没有入口。
-- `CHANGELOG` 自身 `[Unreleased]` 的过期计数已更正：E3-min 实为测试 **+7 项（共 34）**，原记录偏低；并注明项数以 `make engine-test` 输出为准（`release/no-stale-numbers`，旧 `R066`）。
+- `docs/index.md`：新增「我想知道这个库是怎么被管理的」一节，指向 `AGENTS.md`、`docs/adoption.md`、`ARCHIVE.md`、`ROADMAP.md` —— 治理文档此前在索引里没有入口。
+- `CHANGELOG` 自身 `[Unreleased]` 的测试计数改为不写死：E3-min 实为测试 **+7 项**，项数以 `make engine-test` 输出为准（`release/no-stale-numbers`，旧 `R066`）。
 - `README.md` / `README.en.md`：三处会过期的计数改为指向**唯一事实源**——单测项数指向 `make engine-test` 的输出，ADR 范围指向 `docs/decisions/README.md` 索引。对应 `release/no-stale-numbers`（旧 `R066`）：这类计数"在下一个 PR 之后就不成立"，写死在对外文档里必然腐烂。
 - ADR-0015（后端选型与 trace 提取）草案入库（status=proposed，随 TASK-001 开工定稿）。
 - `.gitignore` 追加 9 条个人 agent 配置模式（`.claude/settings.local*.json`、`CLAUDE.local.md`、`*.local.md`、`.dsh/*.local.*`、`.env`、`.env.*`、`.venv/`），对应 `layout/ignore-agent-personal`（旧 `R036`，must）—— 见 PR #1。
@@ -28,6 +28,7 @@
 - CHANGELOG 纪律正式生效：新条目只进 `[Unreleased]`，已发布段落冻结（本条即首条示范；此前 v0.2.0–v0.4.0 段落为当时直接落版，自本日起冻结）。
 - 提交身份规则：author=所有者，committer=Agent 身份，Agent 参与以 `Assisted-by:` trailer 记录（不用 Co-authored-by）。
 - `AGENTS.md`：按 `agent-ready-repo-spec` 3.1.0 增补五节——语言约定（§10）、命令（§11）、提交约定（§12）、禁区（§13）、不可信输入（§14），对应 `R042` / `R031` / `R041` / `R032` / `R045`；同时修正 §3.4 里失效的 `docs/decisions/0014` 引用（`R037`）。新节只追加、不重排旧编号，§3.2 / §5.1 / §5.3 / §9 的既有引用全部有效。
+- 文档账目修正：`docs/INDEX.md` → `docs/index.md`（大小写，`R022`）；`[Unreleased]` 不再写死测试计数（`R066`）；`README` 中英的 `tools/` 数量改成按用途描述（原「39 个」把 `security/scan_identifiers.py` 也算进去了）；`docs/decisions/README.md` 补 0015 行、`ARCHIVE.md` 给 `v0.1-lab` 标 Superseded（`R068`）。
 
 ## [v0.4.0](https://github.com/ArtomYuan/strix-hybrid/compare/v0.3.0...v0.4.0) (2026-11-12)
 
