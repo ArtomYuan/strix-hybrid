@@ -7,6 +7,37 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- **The loader now has a denominator: `weights_bytes_all` (round 37, new code in `apply_tp.py` v12)**:
+  `weights_bytes_loaded` is bumped where a *sharded* tensor is read, so it answers "what did the shard save" and
+  nothing else — `moeshard` (32 of 64 experts) and `nff` (half of every expert's intermediate dimension) both
+  reported 1,950,351,360 B, while `moe` and the single machine reported 0. v12 adds `llama_tp_weights_count()`,
+  called once per file-backed tensor inside `load_all_data()`'s per-tensor loop (mapped or copied, sharded or not
+  — it counts the tensor, not the copy), exported as `llama_tp_weights_all()`. The runner prints it on a `WEIGHTS`
+  line of its own so the single-machine reference carries it too (`TP_MOESTAT` only exists when world > 1, and the
+  denominator has to exist on the reference). Measured: ref/refcpu/`moe` **4,211,730,432 B**,
+  `moeshard`/`nff`/`nff mix8` **2,261,379,072 B**, `bytes_sharded` 1,950,351,360 (`shard_pct` 86.246) — the
+  difference is **exactly** the old counter's value, so "each end holds 53.7%, 1,859.9 MiB less" is now proved by
+  two counters instead of inferred from VmRSS. The counter is defined on tensors, not file size: the file is
+  4,213,511,776 B and the 1.78 MB gap is GGUF metadata and alignment. New `WEIGHTS_GATE` line: 1 on all 18 legs.
+  ADR-0018 addendum 34 §1.
+- **A mixed tier that moves both memories at once (round 37)**: `--ngl 8` (8 of 16 layers on the device), same
+  prompt and binary: `ref` mixed p50 6.248 / 140.2 tok/s / device **3462.2 MiB** / VmRSS after_load
+  **2,664,504 kB**; `nff` mixed (2 legs) p50 5.430/6.230 / 164.1/144.3 tok/s / device **1542.2 MiB** / VmRSS
+  **1,609,188 / 1,609,096 kB** ⇒ host **−1,055,316 kB (−1.006 GiB, −39.6%)**, device **−1920.0 MiB** on the same
+  leg, and not slower than its reference in this sample (2 legs: a direction, not a number). Addendum 34 §2.
+- **`nff` keeps both of R4's axes on the GPU backend (round 37, 3 legs per arm, `runner 0f039453c408a9bb` /
+  `libllama c4dce9ed9ad19596`, byte-identical on both ends)**: p50 ms/token (median) single machine **4.972**
+  (184.180 tok/s, 4299.2 MiB), `moe` **4.937** (176.417, 4299.2), `moeshard` **6.368** (140.861, 2439.2),
+  **`nff` 4.698** (184.599, 2439.2), CPU reference 7.656 (130.185). So: −0.274 ms (−5.5%) on p50 against the
+  single machine but only +0.2% tok/s (overlapping ranges); −0.239 ms (−4.8%)/+4.6% against `moe`; −1.670 ms
+  (−26.2%)/+30.9% against `moeshard`. ids `48ed5e045be53d2f` on all 13 correct legs (equal to both
+  single-machine references), `RANKS_AGREE=1`, `RANK_LOGITS_BITWISE=1`; the `--tp-no-comm` control still gives
+  `800dd82cc4188b83`/`cab95a059f730597` with `calls=0`.
+- **The two shard cuts produce byte-identical logits (round 37)**: `moe` (whole tensors resident, half brought into
+  the graph as a view) and `nff` (the loader read only that half) both produce `ab41e8bfe6a00d00`, on both ranks,
+  on both arms, and equal to round 36's legs of the same arms ⇒ the load-time half costs nothing numerically
+  relative to the graph-side view. `moeshard` differs (`38243a139cefdbb5`): zeroing foreign experts
+  re-associates the slot sum.
 - **One arm now holds both of R4's axes: `--tp-shard-nff` runs on the GPU backend (round 36, 3 legs per arm)**:
   the load-time half of the intermediate dimension (v8) completes for the first time. Same
   `runner d98b02a836c132e1` (172,552 B) and `libllama 767f729aef96db4a` (6,075,072 B) on both ends,
@@ -721,6 +752,16 @@
   missing shard does not exist in the publisher's manifest at all.
 
 ### Fixed
+- **Round 36's `rel=2.949e-02` column was measured against the wrong reference (corrected in round 37)**: it
+  was written up as "the v4/v8 re-association", but it is the comparison against the **CPU** reference. The gate
+  script resolved `REF=/tmp/r36-ref-ngl$NGL.logits` before the `refcpu` branch forced `NGL=0`, so the CPU leg
+  overwrote the GPU reference's file (that file holds `d808a816dde28f5f` today — round 37's CPU reference; the TP
+  logits themselves are byte-identical across the two rounds, `ab41e8bf…`, so no computation changed, only the
+  file it was compared against). Re-derived on one leg: `2.949e-02` vs the CPU reference (reproduced),
+  **`1.871e-02`** vs the GPU reference, and `3.087e-02` between the two references with no TP involved at all —
+  i.e. the TP construction costs less than the two backends differ. `e3/scripts/r37_tp_gate.sh` now resolves the
+  reference path after the `MODE` case block and names the CPU reference `/tmp/r37-refcpu.logits`, so they can no
+  longer overwrite each other. ADR-0018 addendum 34 §3.
 - **v8's null pointer was the collective hook (round 36, fixed by one line in v11)**: all three
   candidates round 35 listed (a stale `nb[]` on `ggml_dup_tensor()`, the k1 fork's post-load hooks,
   the `size_data/size_done` bookkeeping) are **wrong**. What it was: the interrupted context's

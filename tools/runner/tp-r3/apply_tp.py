@@ -115,6 +115,23 @@ localise:
          both sides through nb[], and `TP_SHARD_DBG=1` dumps the first two calls
          (two MoE layers) so the read can be inspected rather than argued about.
 
+v8-v11 (rounds 35-36) added the load-time n_ff half, the context/graph milestones
+and the null-call fix; they are documented where they are written, and in
+`docs/decisions/0018` appendices 32-33.
+
+v12 (round 37) adds the number v8 could not state:
+
+  weights_all  a loader counter over *every* file-backed tensor this rank
+         materialises, sharded or not and whatever the load mode. v6's
+         `weights_bytes_loaded` is written where a sharded tensor is read, so it
+         answers "how many bytes did sharding save me" but never "how much of the
+         4.21 GB file did this rank actually take": on `moeshard` and on `nff` it
+         reads the same 1,950,351,360 B for two different cuts, and it says
+         nothing at all about the tensors that were not sharded. Exporting the
+         total makes the ratio a measured statement ("this rank holds 2.26 of
+         4.21 GB") instead of an inference from VmRSS, which on this APU cannot
+         see device memory at all.
+
 Why a hook instead of calling the transport here: libllama must not depend on
 tools/roce (ADR-0018 §0.5: the transport is the runner's). The graph asks for a
 collective; the process supplies one. With world == 1, or no hook, the call is
@@ -1917,6 +1934,95 @@ def patch_v10_gc(text: str) -> str:
     return text
 
 
+# ── v12 (round 37): how much of the file this rank actually took ────────────
+# The instrument the memory story was missing. `weights_bytes_loaded` (v6) is
+# bumped inside the shard read, so it counts shard savings and nothing else:
+# `moeshard` (32 of 64 experts) and `nff` (half of every expert's n_ff) both
+# report 1,950,351,360 B while holding different things, and neither number says
+# what fraction of the 4,213,511,776 B file stayed in this process. Counting every
+# file-backed tensor the loader materialises answers that directly, and it works
+# for mmap/direct/none alike because it counts the tensor, not the copy.
+#
+# It is deliberately a second counter rather than a redefinition of the first: the
+# difference of the two is the shard's share, and both are printed on the same
+# line so neither can be quoted without the other.
+MARK_V12 = "E3 R4 v12"
+
+V12_STATE_OLD = "    uint64_t ffn_total = 0;  // E3 R4 v8: n_ff in the file\n"
+V12_STATE_NEW = (V12_STATE_OLD +
+                 "    uint64_t bytes_all = 0;  // E3 R4 v12: every file-backed tensor\n")
+
+V12_API_ANCHOR = """void llama_tp_shard_note_ffn(uint64_t n_ff_local, uint64_t n_ff_total) {
+    g_tp_shard.ffn_local = n_ff_local;
+    g_tp_shard.ffn_total = n_ff_total;
+}
+"""
+V12_API_ADD = """
+// E3 R4 v12: the size of this rank's model, counted once per tensor the loader
+// materialises (mapped or read, whole or sharded). Two things VmRSS cannot do on
+// the GPU backend: the weights are in device memory, and page-faulted file pages
+// are not attributable to a process that only read them once.
+void llama_tp_weights_count(uint64_t nbytes) {
+    g_tp_shard.bytes_all += nbytes;
+}
+
+uint64_t llama_tp_weights_all(void) {
+    return g_tp_shard.bytes_all;
+}
+"""
+
+V12_H_OLD = """    LLAMA_API int  llama_tp_shard_mode(void);
+    LLAMA_API void llama_tp_shard_note_ffn(uint64_t n_ff_local, uint64_t n_ff_total);
+"""
+V12_H_NEW = (V12_H_OLD +
+             """    // E3 R4 v12: total weight bytes this rank holds, next to the shard-only
+    // counter above. Read the two together: the gap is what the shard saved.
+    LLAMA_API void     llama_tp_weights_count(uint64_t nbytes);
+    LLAMA_API uint64_t llama_tp_weights_all(void);
+""")
+
+V12_LOADER_OLD = "        // E3 R4 v6: a sharded expert tensor reads its own contiguous half of the\n"
+V12_LOADER_NEW = """        // E3 R4 v12: this tensor's bytes, counted for every tensor the model owns —
+        // the shard-only counter below only sees the ones sharding touched. One add
+        // per tensor per load; nothing per token.
+        llama_tp_weights_count((uint64_t) ggml_nbytes(cur));
+""" + V12_LOADER_OLD
+
+
+def patch_v12_gc(text: str) -> str:
+    """llama-graph.cpp: the total-bytes counter and its two entry points."""
+    if MARK_V12 in text:
+        return text
+    for old, new, what in ((V12_STATE_OLD, V12_STATE_NEW, "shard state"),):
+        if text.count(old) != 1:
+            raise SystemExit("llama-graph.cpp: v12 %s anchor matched %d times"
+                             % (what, text.count(old)))
+        text = text.replace(old, new, 1)
+    if text.count(V12_API_ANCHOR) != 1:
+        raise SystemExit("llama-graph.cpp: v12 api anchor matched %d times"
+                         % text.count(V12_API_ANCHOR))
+    return text.replace(V12_API_ANCHOR, V12_API_ANCHOR + V12_API_ADD, 1)
+
+
+def patch_v12_h(text: str) -> str:
+    """llama.h: the two declarations (checked by symbol, the block has no mark)."""
+    if "llama_tp_weights_all" in text:
+        return text
+    if text.count(V12_H_OLD) != 1:
+        raise SystemExit("llama.h: v12 declaration anchor matched %d times"
+                         % text.count(V12_H_OLD))
+    return text.replace(V12_H_OLD, V12_H_NEW, 1)
+
+
+def patch_v12_loader_cpp(text: str) -> str:
+    if "llama_tp_weights_count" in text:
+        return text
+    if text.count(V12_LOADER_OLD) != 1:
+        raise SystemExit("llama-model-loader.cpp: v12 read-loop anchor matched %d times"
+                         % text.count(V12_LOADER_OLD))
+    return text.replace(V12_LOADER_OLD, V12_LOADER_NEW, 1)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=os.path.expanduser("~/src/llama-k1"))
@@ -1970,6 +2076,9 @@ def main() -> int:
               % (MARK_V9 in cxt, cxt.count("CTXSTAGE ")))
         print("src/llama-model.cpp      : v10=%s marks=%d moe=%d"
               % (MARK_V10 in mdt, mdt.count("CTXSTAGE2 "), c.count("CTXSTAGE2 moe_ffn")))
+        print("v11/v12                  : v11=%s v12=%s bytes_counter=%s weights_all=%s"
+              % (MARK_V11 in c, MARK_V12 in c,
+                 lct.count("llama_tp_weights_count"), "llama_tp_weights_all" in h))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)
@@ -2004,6 +2113,9 @@ def main() -> int:
     c1 = patch_v10_gc(c1)
     c1 = patch_v11_gc(c1)
     md1 = patch_v10_model(md0)
+    c1 = patch_v12_gc(c1)
+    h1 = patch_v12_h(h1)
+    lc1 = patch_v12_loader_cpp(lc1)
 
     pairs = (("include/llama.h", h0, h1),
              ("src/llama-graph.h", g0, g1),

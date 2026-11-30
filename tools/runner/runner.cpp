@@ -1129,9 +1129,17 @@ int main(int argc, char ** argv) {
         int st_axis = 0;
         llama_tp_memstat(&st_wload, &st_shard_t, &st_nexp, &st_nlocal,
                          &st_ffn_local, &st_ffn_total, &st_axis);
+        // Round 37: the denominator. `weights_bytes_loaded` is bumped where a sharded
+        // tensor is read, so it is the shard's saving and cannot say what share of the
+        // file this rank holds — moeshard and nff both report 1,950,351,360 B for
+        // different cuts. The VmRSS column cannot answer it either on this APU: with
+        // --ngl 99 the weights are device memory and the host sits at ~410 MB. Both
+        // numbers and their ratio are printed on one line so neither gets quoted alone.
+        const uint64_t st_wall = llama_tp_weights_all();
         std::printf("TP_MOESTAT moe_sliced=%llu moe_skipped=%llu moe_layers=%llu moe=%d "
                     "calls=%llu calls_per_graph=%.2f sharded_tensors=%llu "
-                    "weights_bytes_loaded=%llu experts_total=%llu experts_local=%llu "
+                    "weights_bytes_loaded=%llu weights_bytes_all=%llu shard_pct=%.3f "
+                    "experts_total=%llu experts_local=%llu "
                     "shard_axis=%d nff_shard=%d ffn_local=%llu ffn_total=%llu\n",
                     (unsigned long long) st_moe_sliced, (unsigned long long) st_moe_skipped,
                     (unsigned long long) (st_moe_sliced + st_moe_skipped), a.tp_moe,
@@ -1139,6 +1147,8 @@ int main(int argc, char ** argv) {
                     (step_ms.size() + 1) > 0
                         ? (double) g_comm.calls / (double) (step_ms.size() + 1) : 0.0,
                     (unsigned long long) st_shard_t, (unsigned long long) st_wload,
+                    (unsigned long long) st_wall,
+                    st_wall > 0 ? 100.0 * (double) st_wload / (double) st_wall : 0.0,
                     (unsigned long long) st_nexp, (unsigned long long) st_nlocal,
                     st_axis, a.tp_shard_nff,
                     (unsigned long long) st_ffn_local, (unsigned long long) st_ffn_total);
@@ -1148,6 +1158,25 @@ int main(int argc, char ** argv) {
         }
     }
     std::fflush(stdout);
+
+    // Round 37: the model's own weight footprint, printed on *every* arm including
+    // the single machine. TP_MOESTAT below only exists when world > 1, and the
+    // denominator of the memory claim ("this rank holds 2.26 of 4.21 GB") has to be
+    // readable on the reference as well — otherwise the ratio would be quoted from a
+    // run that cannot be checked against its own reference. `bytes_sharded` is the
+    // shard-only counter: 0 on the single machine and on `moe`, which is the correct
+    // reading and not a failure.
+    {
+        uint64_t w_all = llama_tp_weights_all();
+        uint64_t w_shard = 0, w_t = 0, w_e = 0, w_l = 0, w_fl = 0, w_ft = 0;
+        int w_axis = 0;
+        llama_tp_memstat(&w_shard, &w_t, &w_e, &w_l, &w_fl, &w_ft, &w_axis);
+        std::printf("WEIGHTS bytes_all=%llu bytes_sharded=%llu shard_pct=%.3f "
+                    "tensors_sharded=%llu\n",
+                    (unsigned long long) w_all, (unsigned long long) w_shard,
+                    w_all > 0 ? 100.0 * (double) w_shard / (double) w_all : 0.0,
+                    (unsigned long long) w_t);
+    }
 
     std::string ids_blob;
     for (size_t i = 0; i < out_ids.size(); ++i) {

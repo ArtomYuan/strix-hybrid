@@ -7,6 +7,31 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **装载账本有了分母：`weights_bytes_all`（round 37，新代码 `apply_tp.py` v12）**：`weights_bytes_loaded`
+  是在"分片张量被读"那一行累加的，所以它答的是分片省了多少——`moeshard`（32/64 专家）与 `nff`（每专家一半
+  中维）都报 1,950,351,360 B，`moe`/单机报 0。v12 新增 `llama_tp_weights_count()`，在
+  `load_all_data()` 的每张量循环里对**每个** file-backed 张量累加 `ggml_nbytes()`（mapped/拷贝、分片/整张
+  都算同一件事），由 `llama_tp_weights_all()` 导出；`runner` 用**独立的 `WEIGHTS` 行**打印它，单机参考腿
+  也有（`TP_MOESTAT` 只在 world>1 存在，而分母必须在参考上也在）。实测：ref/refcpu/`moe`
+  **4,211,730,432 B**、`moeshard`/`nff`/`nff mix8` **2,261,379,072 B**，`bytes_sharded` 1,950,351,360
+  （`shard_pct` 86.246）—— 差额**恰好等于**旧计数器 ⇒「每端只持 53.7%、少 1,859.9 MiB」由两个计数器互证，
+  不再从 VmRSS 反推。计数定义在张量上而非文件上：文件 4,213,511,776 B，差的 1.78 MB 是 GGUF 元数据与对齐。
+  gate 新增 `WEIGHTS_GATE`，18 条腿全 1。ADR-0018 附录 34 §1。
+- **混合档第一次让设备与宿主两个内存同时有数（round 37）**：`--ngl 8`（16 层里 8 层上 device），同一 prompt、
+  同一二进制：`ref` mix8 p50 6.248 / 140.2 tok/s / 设备 **3462.2 MiB** / VmRSS after_load **2,664,504 kB**；
+  `nff` mix8 两腿 p50 5.430/6.230 / 164.1/144.3 tok/s / 设备 **1542.2 MiB** / VmRSS
+  **1,609,188 / 1,609,096 kB** ⇒ 宿主 **−1,055,316 kB（−1.006 GiB，−39.6%）**、设备 **−1920.0 MiB**，
+  同一条腿上两个数都变小，而且不比它的参考慢（2 腿，方向而非数字）。ADR-0018 附录 34 §2。
+- **`nff` 在 GPU 上持住两条轴（round 37，每臂 3 腿，`runner 0f039453c408a9bb` / `libllama
+  c4dce9ed9ad19596`，两端逐字节相同）**：p50 ms/token（中位）单机 **4.972**（184.180 tok/s、4299.2 MiB）/
+  `moe` **4.937**（176.417、4299.2）/ `moeshard` **6.368**（140.861、2439.2）/ **`nff` 4.698**
+  （184.599、2439.2）、CPU 参考 7.656（130.185）。⇒ 对单机 −0.274 ms（−5.5%）但 tok/s 只 +0.2%（区间重叠）；
+  对 `moe` −0.239 ms（−4.8%）/+4.6%；对 `moeshard` −1.670 ms（−26.2%）/+30.9%。13 条正确腿 ids 全
+  `48ed5e045be53d2f`（＝单机 GPU ＝单机 CPU）、`RANKS_AGREE=1`、`RANK_LOGITS_BITWISE=1`；负向对照 2 腿
+  `800dd82cc4188b83`/`cab95a059f730597`、`calls=0`。
+- **两轴 logits 逐字节相同（round 37）**：`moe`（整张量在内存、图里取半视图）与 `nff`（装载期只读那一半）
+  产出**同一个** `ab41e8bfe6a00d00`，两 rank、两臂、且与 round 36 同名腿相同 ⇒ 装载期半张量相对图侧视图
+  **数值零代价**；`moeshard` 不同（`38243a139cefdbb5`，外部专家乘 0 改变了槽位和的结合方式）。
 - **R4 一条臂同时拿到两条轴：`--tp-shard-nff` 在 GPU 上跑通（round 36，每臂 3 腿）**：装载期按中维切一半的
   那条臂（v8）修好之后第一次跑完。同一 `runner d98b02a836c132e1`（172,552 B）、`libllama 767f729aef96db4a`
   （6,075,072 B）两端逐字节相同，`libggml-hip` 仍是 ADR-0018 附录 31 判定过的那一对（本轮不碰 `ggml-hip/`、
@@ -542,6 +567,13 @@
   以及 G12 的新证据：源侧 `SHA256SUMS`/`sizes.expected` **只有 5 片**，缺片在发布侧清单里就不存在。
 
 ### 修复
+- **round 36 的 `rel=2.949e-02` 口径是错的（round 37 更正）**：那一列记的是"v4/v8 的重结合"，实测是
+  **对着 CPU 参考**测的——gate 脚本先算 `REF=/tmp/r36-ref-ngl$NGL.logits`，`refcpu` 分支之后才把 `NGL` 置 0，
+  于是 CPU 腿把 GPU 参考的 logits 文件覆盖成自己的（今天 round 36 那份文件是 `d808a816dde28f5f`，正是 round 37
+  的 CPU 参考；两轮 TP logits 逐字节相同 `ab41e8bf…`，所以计算没变、被比较的文件变了）。同一文件三种算法：
+  对 CPU 参考 **2.949e-02**（复现）、对 GPU 参考 **1.871e-02**、GPU 参考 vs CPU 参考（无 TP）**3.087e-02**
+  ⇒ TP 自身的重组误差比两个后端之差还小。`e3/scripts/r37_tp_gate.sh` 已改成 `case` 之后再定 `REF`，CPU 参考
+  单独命名 `/tmp/r37-refcpu.logits`，两者不会再互相覆盖。ADR-0018 附录 34 §3。
 - **v8 的空指针是集合钩子（round 36，v11 一行修）**：round 35 记的三个候选（`ggml_dup_tensor()` 的旧
   `nb[]`、k1 分叉的装载后钩子、`size_data/size_done` 账）**全否**。真相：中断上下文的 `rip=(nil)` ⇒ 不是空数据读
   而是**跳到地址 0**；`STAGE model_load_ok` + `MEMSTAT after_model_load`（VmRSS 372,496 kB）证明**模型装载成功**，

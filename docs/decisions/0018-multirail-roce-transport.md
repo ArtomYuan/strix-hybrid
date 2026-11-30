@@ -2086,3 +2086,86 @@ only one of them would be picking the flattering half of the evidence.
 experts versus half of every expert's intermediate dimension). The axis field has to be read with the
 number, and a leg cannot say "this rank loaded 2.26 of 4.21 GB" without inferring it. A total-bytes
 counter in the loader is the next instrument, not a rewrite of this one.
+
+## 34. Addendum 34 - the denominator, a mixed tier, and a correction to Addendum 33's rel column (2026-11-30, round 37)
+
+**1. Addendum 33 §6 is closed: the loader now counts every tensor.** `weights_bytes_loaded` is bumped
+where a *sharded* tensor is read, which answers "what did the shard save" and nothing else — `moeshard`
+and `nff` printed the same 1,950,351,360 B for two different cuts, and the single machine and `moe`
+printed 0. v12 adds `llama_tp_weights_count()`, called once per file-backed tensor the loader
+materialises (mapped or copied, sharded or not) and exported as `llama_tp_weights_all()`. The runner
+prints it on a `WEIGHTS` line of its own so the single-machine reference carries it too, because
+`TP_MOESTAT` only exists when world > 1:
+
+    ref / refcpu / moe            bytes_all 4,211,730,432   bytes_sharded 0
+    moeshard / nff / nff mix8     bytes_all 2,261,379,072   bytes_sharded 1,950,351,360
+
+The difference is **exactly** the shard-only counter's value, so the two counters now prove each other,
+and "each rank holds 2,261,379,072 of 4,211,730,432 B (53.7%, 1,859.9 MiB less)" is read off a run
+instead of inferred from VmRSS - which on this APU cannot see device memory at all. The counter is
+defined on tensors, not on file size: the file is 4,213,511,776 B and the 1.78 MB between it and the
+tensor sum is GGUF metadata and alignment.
+
+**2. The mixed tier is the arm where both memories move.** Round 36 measured the two extremes
+(`--ngl 99`: 2439.2 MiB device / 417 MB host; `--ngl 0`: 1536.8 MiB UMA / 2,580 MB host) but never a leg
+that pays both. `--ngl 8` on olMoE (8 of 16 layers on the device), one leg per arm:
+
+| arm | p50 ms/tok | tok/s | device used | VmRSS `after_load` |
+|:--|--:|--:|--:|--:|
+| `ref` mixed | 6.248 | 140.2 | 3462.2 MiB | 2,664,504 kB |
+| `nff` mixed (2 legs) | 5.430 / 6.230 | 164.1 / 144.3 | 1542.2 MiB | 1,609,188 / 1,609,096 kB |
+
+-nff- holds **1,055,316 kB less host RSS (-1.006 GiB, -39.6%)** and **1920.0 MiB less device** at the
+same time, and is not slower than its reference in this sample. That is the first leg form in which
+R4's memory claim and R4's speed claim are not answering questions about different halves of the
+machine. Two legs are a direction, not a number.
+
+**3. A correction to Addendum 33 §4.** That section quoted `rel=2.949e-02` for every TP arm and called
+it "the same re-association v4 shows". The number is real but it was measured against the wrong
+reference: the gate script computed the reference path as `/tmp/r36-ref-ngl$NGL.logits` **before** the
+`refcpu` branch forced `NGL=0`, so the CPU reference leg overwrote the GPU reference's file. Round 36's
+`/tmp/r36-ref-ngl99.logits` holds `d808a816dde28f5f`, which is round 37's *CPU* reference, not its GPU
+reference `c957eca747f7c90d` (the value round 32 recorded for the GPU reference; the two rounds' TP
+logits are byte-identical, so no computation changed, only the file that was compared against).
+
+Re-derived on one leg against three references (`e3/state/r37-relcheck.txt`):
+
+| comparison | rel |
+|:--|--:|
+| `nff` vs CPU reference | 2.949e-02 - round 36's number, reproduced exactly |
+| `nff` vs GPU reference | **1.871e-02** - the TP re-association, correctly attributed |
+| GPU reference vs CPU reference, no TP at all | 3.087e-02 |
+
+So the construction's own cost on the GPU backend is 1.871e-02 and it is *smaller* than the difference
+between the two backends' references. The gate script now resolves the reference path after the `MODE`
+case block and names the CPU reference separately, so the two cannot overwrite each other again.
+
+**4. `libggml-hip` - no re-judgement, plus the runtime half of Addendum 31.** The pair this round ran on
+is byte-for-byte the pair Addendum 31 judged (A `85b76cd2…` 83,676,544 B, B `14f26248…` 83,676,296 B);
+nothing under `ggml/src/ggml-hip/` was touched and the build script prints the hash before and after the
+rebuild on both ends to check that rather than assert it. What is new is the runtime statement:
+`RANK_LOGITS_BITWISE=1` on all 11 TP legs means the two ends, each executing its own build of that
+library, produced bitwise-identical 804,864-float logit vectors, including the MoE arithmetic this
+round's shard changes. A 248-byte build difference that cannot perturb one bit of the result is
+functionally equivalent for this workload, which is all Addendum 31 claimed.
+
+The two variables Addendum 28/31 blamed for the pair were re-checked read-only this round:
+the compiler is the same build on both ends (`AMD clang 24.0.0git bdc35841…`, `clang++` sha
+`72967e6bb7977da4`) and the standard-library headers are still asymmetric (A resolves
+`/usr/include/c++/15` only, B has both `15` and `16`), i.e. the root cause is unchanged and
+nothing new entered the difference. Nothing under `ggml/src/ggml-hip/` was rebuilt, so the
+legs ran on the libraries Addendum 31 judged.
+
+**5. The two shard cuts are the same function, bit for bit.** `moe` (v4: whole tensors resident, the
+graph views half of each expert's `n_ff`) and `nff` (v8: the loader read only that half) produce
+identical logits - `ab41e8bfe6a00d00` on both ranks and on both arms, and identical to round 36's legs
+of the same arms. `moeshard` differs (`38243a139cefdbb5`) because zeroing foreign experts re-associates
+the slot sum. This is the check that makes "the load-time half costs nothing numerically" a fact rather
+than an expectation.
+
+**6. What is not established.** A tok/s advantage of `nff` over the single machine: p50 says -5.5%
+(4.698 vs 4.972 median of three) while tok/s says +0.2% with overlapping ranges, because `nff`'s p99 is
+not smaller than the reference's and tok/s covers all 15 steps. Pooled with round 36 (different binary,
+byte-identical logits) the p50 gap is 0.24-0.30 ms over 6 legs each and stable; the gap against `moe`
+(-0.239 ms, -4.8%) and against `moeshard` (-1.670 ms, -26.2%) is outside the leg spread. Eight legs per
+arm before either is quoted as a characteristic.
