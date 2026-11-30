@@ -7,6 +7,29 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- `tools/runner/comm_op.{h,cpp}`: a **slow-peak census** for collectives (`COMM_SLOW_US=<us>`, off by
+  default). Each tag also counts `slow_calls` / `slow_total_us` (counters, so the per-tag sample cap cannot
+  drop them), and `ggml_comm_report()` prints one `COMM_SLOW` row per tag plus one `COMM_SLOW_ALL` row
+  (`calls` / `slow` / `slow_pct` / `slow_total_us` / `threshold_us`) only when the knob is on; with it off the
+  `COMM_STAT` line is character-identical and no new row appears. This closes the gap round 17/18 left:
+  p50/p99 can say the distribution is bimodal but not how much of a layer landed in the peak, which is what
+  R3's per-layer budget needs. **Measured** (staged 512x16384x256, 65,536 B/rank, `--iters 100`, threshold
+  500 µs, both ends under the same environment): default `min_rnr_timer=12` (0.64 ms) -> **both ranks report
+  45/101 = 44.6%** (the same calls are slow on both ends — the counting form of round 18's "the peak is
+  waiting for the peer's message"), comm p50 50 µs / p99 2346·2344 / mean 1015·848 µs; `ROCE_MIN_RNR=1` ->
+  **0/101 and 1/101**, p99 286·462, mean 123·191; adding `ROCE_SPIN_US=500`/`1000` -> 2·1 / 1·0. At the
+  default tier the slow calls are essentially all of the time: 45 slow calls sum to 100,123 / 83,357 µs out
+  of 102,525 / 85,688 µs of total call time (**97.7% / 97.3%**). **The R3 profile is therefore half-adopted**:
+  `ROCE_MIN_RNR=1` with the shipping 200 µs spin. The 1 MiB hot loop's `ROCE_SPIN_US` gain (1.246 -> 2.423
+  GB/s) **does not transfer** to the pipeline — on the staged shape 500/1000 µs give mean 282·137 / 199·117 µs,
+  inside the single-point noise with no directional effect, at the cost of spinning. The compiled defaults are
+  left alone (`min_rnr_timer` stays 12): the 0.01 ms rung is only safe because this deployment has
+  `rnr_retry=7` (IBTA: retry indefinitely), so another deployment must re-verify. See
+  `e3/artifacts/r19-gates.md` sections 2-4 and ADR-0018 Addendum 15.
+- `e3/scripts/r19_{ssd,build,close,rs_srv,rs_cli,rs_stop}.sh` and `e3/state/r19-*`: the ninth read-only
+  inventory of the removable SSD (still not attached: zero non-NVMe block devices, `/mnt/e3-ssd` never
+  created, nothing mounted or formatted), the deployment and closeout checks, and the role-swapped leg pair
+  (B as client, A as server, both started and stopped by PID).
 - `tools/roce/lat.{h,cpp}`: **paired timestamps** for the collective (`ROCE_LAT_HIST=1`, off by default;
   every call records `exch_pre` / `exch_send` / `exch_recv` / `exch_all` and prints a histogram, the
   call-order sequence and the opcode order of the two completions), `ROCE_MIN_RNR` (default 12 = the previous
@@ -230,6 +253,12 @@
   missing shard does not exist in the publisher's manifest at all.
 
 ### Fixed
+- `e3/scripts/r2_gate.py --expect-fail`: the negative-control switch inverted the numerics check but not the
+  exit-code check, so a leg that failed on purpose reported `OVERALL FAIL` (`comm_pair` exits 1 when its
+  numerics fail, while the gate still looked for `RUN_RC 0`). The negative branch now requires `RUN_RC 1` and
+  real gates still require `RUN_RC 0`; re-verified with `--staged-extra=--skip-compute --expect-fail`:
+  `EQUAL_WITHIN_FP16 FAIL` + `RUN_RC 1` + both ranks reporting `Z_FNV64 c8a6259ce7a13383` + `MAX_REL_ERR 1`
+  -> `OVERALL PASS` (the third reproduction of ADR-0018 Addendum 8's trap).
 - `tools/roce/rpc-multirail/`: striping is now **lossless on evidence**, not just "exit code 0" — 30 runs over
   390 connections, every run exit code 0 with 13/13 connections on both rails and zero error lines, and in every
   run the payload set handed to the transport is **byte-identical** to what the server received (1,480 payloads /

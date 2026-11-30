@@ -51,6 +51,10 @@ struct ggml_comm_stat {
     int64_t p50_us = 0;  // filled by ggml_comm_report(), from samples
     int64_t p99_us = 0;
     uint64_t samples_dropped = 0;  // calls past the cap: counted, not timed
+    // Calls at or above ggml_comm::slow_us. A counter, not a sample, so it is
+    // never dropped by the sample cap. Only touched when slow_us > 0.
+    uint64_t slow_calls = 0;
+    int64_t slow_total_us = 0;  // sum over the slow calls: cost of the tail
     std::vector<uint32_t> samples;  // per-call us, capped (see kCommSampleCap)
 };
 
@@ -71,6 +75,16 @@ struct ggml_comm {
     uint64_t calls = 0;
     uint64_t bytes = 0;
     bool verbose = false;
+    // Slow-peak threshold in us, from COMM_SLOW_US (default 0 = off). Round 17/18
+    // established that a collective's distribution here is bimodal: a fast peak
+    // (28-60 us) and a slow peak that moves with the receiver's min_rnr_timer
+    // (1.4-2.4 ms at the default 0.64 ms step). p50/p99 say *that* it is bimodal,
+    // not *how much* of a layer's calls landed in the peak, so R3's per-layer
+    // budget cannot be read off the existing row. With the threshold set, each
+    // tag also counts calls >= threshold, and the report prints one COMM_SLOW row
+    // per tag. Off by default: with no env var the COMM_STAT line is byte-identical
+    // to the pre-round-19 one.
+    int64_t slow_us = 0;
     std::vector<ggml_comm_stat> stats;              // by tag, in first-use order
     std::vector<std::unique_ptr<ggml_comm_arg>> args;  // op userdata, stable addresses
 

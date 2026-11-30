@@ -7,6 +7,25 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- `tools/runner/comm_op.{h,cpp}`：集合算子的**慢峰计数**（`COMM_SLOW_US=<µs>` 打开，默认关）。每个 tag 多记
+  `slow_calls` / `slow_total_us`（计数器，不受样本上限影响），`ggml_comm_report()` 只在打开时多打一行
+  per-tag `COMM_SLOW` 与一行 `COMM_SLOW_ALL`（`calls` / `slow` / `slow_pct` / `slow_total_us` /
+  `threshold_us`）；关着时 `COMM_STAT` 那行一个字符没变，也不出现新行。用途是 round 17/18 留下的那条缺口：
+  p50/p99 能说"分布是双峰的"，说不出"这一层 100 次里有多少次落在慢峰"，而 R3 的每层预算要的是后者。
+  **实测（staged 512×16384×256、65,536 B/rank、`--iters 100`、阈值 500 µs、两端同一组环境变量）**：
+  默认 `min_rnr_timer=12`（0.64 ms）→ **两端都报 45/101 = 44.6%**（同一批调用两端都慢，是 round 18
+  "慢峰是在等对端那条报文"的计数形态），comm p50 50 µs / p99 2346·2344 / mean 1015·848 µs；
+  `ROCE_MIN_RNR=1` → **0/101 与 1/101**、p99 286·462、mean 123·191；再加 `ROCE_SPIN_US=500`/`1000` →
+  2·1 / 1·0。默认档的时间几乎全在慢峰里：45 次慢调用合计 100,123 / 83,357 µs，而 101 次总时间
+  102,525 / 85,688 µs（**97.7% / 97.3%**）。
+  **R3 的默认档因此定成"采纳 timer、不采纳自旋"**：`ROCE_MIN_RNR=1` + 自旋保持 200 µs。1 MiB 热循环里
+  `ROCE_SPIN_US` 的 1.246 → 2.423 GB/s **不能搬到流水线**——staged 形状上 500/1000 µs 的 mean 282·137 /
+  199·117 µs 落在离群单点噪声里、没有方向性收益，代价是空烧 CPU。编译期默认**不动**（`min_rnr_timer`
+  仍是 12）：0.01 ms 安全的前提是本部署 `rnr_retry=7`（IBTA = 无限重试），换部署要重验。
+  `e3/artifacts/r19-gates.md` §2/§3/§4、ADR-0018 附录 15。
+- `e3/scripts/r19_{ssd,build,close,rs_srv,rs_cli,rs_stop}.sh` 与 `e3/state/r19-*`：第 9 次固态只读盘点
+  （仍不在机器上：非 NVMe 块设备 0 个、`/mnt/e3-ssd` 未建、未 mount 未格式化）、部署与收盘检查，
+  以及互换角色的那对腿（B 当 client、A 当 server，全部按 PID 起停）。
 - `tools/roce/lat.{h,cpp}`：集合算子的**配对时间戳**（`ROCE_LAT_HIST=1` 打开，默认关；每次调用记
   `exch_pre` / `exch_send` / `exch_recv` / `exch_all`，并打印直方图、逐次序列与两次完成的 opcode 顺序），
   `verbs.cpp` 的 `ROCE_MIN_RNR`（默认 12 = 原常量）与 `ROCE_RNR_RETRY`（默认 7 = 原常量），
@@ -178,6 +197,11 @@
   以及 G12 的新证据：源侧 `SHA256SUMS`/`sizes.expected` **只有 5 片**，缺片在发布侧清单里就不存在。
 
 ### 修复
+- `e3/scripts/r2_gate.py --expect-fail`：负向对照只翻数值判据、不翻退出码判据，导致"按预期失败"的腿
+  报 `OVERALL FAIL`（`comm_pair` 数值不合格时以 1 退出，而闸门仍在找 `RUN_RC 0`）。现在负向分支要求
+  `RUN_RC 1`、正向分支仍要求 `RUN_RC 0`；用 `--staged-extra=--skip-compute --expect-fail` 重跑验证：
+  `EQUAL_WITHIN_FP16 FAIL` + `RUN_RC 1` + 两端 `Z_FNV64 c8a6259ce7a13383` 相同 + `MAX_REL_ERR 1`
+  → `OVERALL PASS`（第三次复现 ADR-0018 附录 8 的坑）。
 - `tools/roce/rpc-multirail/`：分条现在是**有据的无损**，不再只有「rc=0」——30 轮 / 390 连接全部 rc=0、
   每轮 13/13 双 rail、0 错误行，且每轮客户端交给传输的载荷集与服务端收到的**逐字节相同**
   （1,480 笔 / 20,770,907,980 B，两端摘要相等）；中途真拔掉一条 rail 的那一轮同样 rc=0 且载荷集相同

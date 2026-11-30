@@ -836,3 +836,58 @@ measuring that layer's host time, not 2000.
   reproduces Addenda 12/13's digests byte for byte, which is also the proof that the timestamp module changes
   nothing when it is off.
 - Defaults are unchanged: `ROCE_LAT_HIST` off, `ROCE_MIN_RNR` 12, `ROCE_RNR_RETRY` 7.
+
+## Addendum 15 — the slow peak becomes a count, and the R3 profile is half-adopted (2026-11-30, round 19)
+
+Addendum 14 left two jobs: make the slow peak readable per layer, and pick the `tools/roce` settings R3
+will run with *after* re-measuring them on the pipeline shape rather than on the 1 MiB hot loop. Both are
+done; the second one comes back with a split verdict.
+
+**1. `COMM_SLOW_US` turns the peak into a counter.** A collective's distribution here is bimodal, and the
+existing row (`calls/bytes/avg/p50/p99/max`) cannot say *how much* of a layer landed in the peak. With
+`COMM_SLOW_US=<us>` set, each tag also counts calls at or over the threshold (`slow`, `slow_total_us` — a
+counter, so it survives the sample cap) and `ggml_comm_report()` prints one `COMM_SLOW` row per tag plus
+`COMM_SLOW_ALL`. Off by default: no env var means no new row, and the `COMM_STAT` line is byte-identical to
+the previous rounds' — proven by the four-shape staged gate reproducing Round 16/17/18 digests
+(`c851900768bcad79` / `77fb377c9e8705e2` / `ff600f28960f4e6a` / `c47bda5e783771ba`) on the new binary.
+
+**2. The census tracks the timer knob exactly.** Staged 512x16384x256 (65,536 B/rank), `--iters 100`
+(= 101 calls including one untimed warm-up), threshold 500 µs, both ends under the same environment:
+
+| tier | slow / calls A | slow / calls B | comm p50 A/B | comm p99 A/B | comm mean A/B |
+|:--|:--|:--|--:|--:|--:|
+| default (timer 12 = 0.64 ms) | **45 / 101** | **45 / 101** | 50 / 50 | 2346 / 2344 | 1015 / 848 |
+| `ROCE_MIN_RNR=1` (0.01 ms) | 0 / 101 | 1 / 101 | 51 / 57 | 286 / 462 | 123 / 191 |
+| + `ROCE_SPIN_US=500` | 2 / 101 | 1 / 101 | 56 / 55 | 528 / 381 | 282 / 137 |
+| + `ROCE_SPIN_US=1000` | 1 / 101 | 0 / 101 | 49 / 42 | 324 / 343 | 199 / 117 |
+
+Both ranks report the same 45 slow calls at the default tier — the counting form of Addendum 14's "both ends
+report the same event". After the timer drops, what is left in the census is the timer-independent single
+point (6.2 ms on B, 15.1 ms on A), and `slow_total_us` makes that visible: it equals the single point itself
+rather than a sum of peak calls. The default tier is not a small penalty: 100,123 / 83,357 µs of slow calls
+out of 102,525 / 85,688 µs of total call time, i.e. 97.7 % / 97.3 % of the collective's wall time sits in
+the peak.
+
+**3. Verdict on the R3 profile: adopt `ROCE_MIN_RNR=1`, do not adopt the spin.** On the staged pipeline the
+timer is the only knob with a directional effect (44.6 % slow -> 0-1 %, comm mean 1015/848 -> 123/191 µs).
+`ROCE_SPIN_US=500/1000` moves the mean to 282/137 and 199/117 µs, which is inside the single-point noise of
+these legs and has no consistent direction: the 1 MiB hot loop's 1.246 -> 2.423 GB/s does **not** transfer to
+a pipeline whose waits are 35-60 µs. R3 therefore runs with `ROCE_MIN_RNR=1` and the shipping spin default
+of 200 µs, and that pair — plus the timer value — must be quoted in every per-layer budget.
+
+**4. The compiled default is untouched, deliberately.** `rail.cpp` still ships `min_rnr_timer = 12`. The
+0.01 ms rung is safe only because this deployment has `rnr_retry = 7` (IBTA: retry indefinitely), as
+Addendum 14 §5 says; baking a 0.01 ms default into the library would hand that risk to any deployment with a
+finite retry budget. The R3 profile is an environment pair, not a new default.
+
+**5. Two gate bugs/loopholes closed.** `r2_gate.py --expect-fail` used to invert the numerics check but not
+the exit-code check, so the negative control reported `OVERALL FAIL` for producing exactly the failure it
+asked for; it now requires `RUN_RC 1` there and `RUN_RC 0` on real gates. The negative control itself was
+re-run and reproduces Addendum 8's trap for the third time: both ranks report `Z_FNV64 c8a6259ce7a13383`,
+the numerics are `MAX_REL_ERR 1`. Two R2 gaps from round 11 were also re-run: `--swap-rails` (data over
+`enp101s0d1`) and a role swap (B is client/rank 0, A is server/rank 1) both return `ff600f28960f4e6a` with
+`2.32604985e-07`, identical to the default leg.
+
+**6. One open corner.** The census counts the warm-up call, so in R3 each layer's *first* call will look
+worse than the layer's steady state. Round 20 has to decide explicitly: skip the first call per layer, or
+report it as a separate row. Mixing them silently is the kind of number this repository does not accept.
