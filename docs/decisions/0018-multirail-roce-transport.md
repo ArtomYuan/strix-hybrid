@@ -1002,3 +1002,74 @@ are still untouched; G12 still waits on a human answer about whether a sixth sha
 produces Chinese" cannot even reach the load. The mobile SSD the owner mentioned is, for the eleventh
 read-only pass, not attached to 395-A: no non-NVMe block device, no USB storage in `lsusb`, no dmesg hit —
 nothing was mounted, nothing formatted, no byte on that disk was touched.
+
+## Addendum 18 — the TP slice is exact per layer, and the ids still diverge (2026-11-30, round 22)
+
+R3 finally has code: the fork's graph builds `build_attn_out_tp()` in place of the attention *output*
+projection, and the runner drives it. This addendum records the design and the first end-to-end numbers,
+including the part that does not pass.
+
+**1. Where the collective sits.** The split is by head, but not by touching Q/K/V: `wo` has one row per
+input channel, and the input channels are exactly heads × head_dim, so rank `r` takes rows
+`[r·n/world, (r+1)·n/world)` of `wo` and the same head range of the attention output, multiplies, and the
+AllReduce(SUM) after it is the projection. This keeps the attention math itself untouched (still full heads
+on every rank), which is what makes the slice auditable: a wrong slice shows up as a wrong projection, not as
+a plausible-looking attention with the wrong number of heads. `n_local % n_embd_head == 0` is checked per
+layer, and a split that is not a whole number of heads is refused rather than fudged.
+
+The graph must not depend on `tools/roce` (`§0.5`: the transport belongs to the runner), so libllama exposes
+`llama_tp_configure(world, rank, no_comm, fn, user)` and calls the caller's callback to get its AllReduce.
+With `world <= 1`, or no callback, `build_attn_out_tp()` is literally `build_lora_mm()` — the single-machine
+reference runs the same binary and the same code path, so "TP vs reference" is one program compared with
+itself. Tag lifetime is a per-layer heap string (`blk.N.attn_tp`), not a `std::vector<std::string>`: the
+collective holds that pointer for as long as the graph can execute, and a growing vector moves SSO buffers.
+
+**2. Measured, first end-to-end run.** olMoE `q4_k_m` on both boxes at the same path, `--ngl 0`,
+`ROCE_MIN_RNR=1`, `-n 16`, greedy, one leg each; both ends' `runner` and `libllama` are byte-identical
+(`e9e939c9…` / `6ee9a205…`).
+
+| leg | ids FNV64 | tok/s | p50 / p99 ms | collectives |
+|:--|:--|--:|--:|:--|
+| reference, world=1 | `48ed5e045be53d2f` | 125.4 | 7.640 / 9.349 | none |
+| TP=2, sliced + AllReduce | `81adc6af9ac83e56` | 118.2 | 8.122 / 10.464 | 256 calls / 2,621,440 B |
+| TP=2, `--tp-no-comm` | A `d6cb76aad2e0eadf`, B `612f4095add227f6` | 125.2 / 128.8 | 7.718 / 9.001 | none |
+
+The byte count is checkable: 16 layers × (40,960 B for the 5-token prompt + 15 × 8,192 B) = 2,621,440 B
+exactly. Both ranks report the same ids and the same `TEXT_FNV64` (the AllReduce result is bit-identical on
+both), and the negative control is not vacuous: with the collective off, the two ranks do not even agree with
+each other. p99 on 15 samples is the maximum and is read as such.
+
+**3. The part that does not pass: ids agree for 9 of 16 tokens.** The 10th token flips at a near tie —
+the reference's step 9 top-1 is 2077 at 16.753103 and top-2 is 11491 at 16.687700, a margin of 0.0654. But
+the per-layer measuring stick (`TP_DEBUG=1` builds the *unsliced* projection into the same graph and compares
+it with the AllReduced split at execution time) says the slice itself is not the problem:
+
+| quantity (256 = 16 layers × 16 graph executions) | value |
+|:--|:--|
+| relative gap, split+AllReduce vs unsliced projection | 4.4e-09 … 4.8e-07 |
+| fp16 tolerance for comparison | 4.9e-04 |
+
+So every layer's split reproduces the unsliced projection to fp32 reduction order — three orders of
+magnitude below fp16. The end-to-end logits, however, move by a **median** of 3.9e-02 at step 0 (scale 13.7;
+49,645 of 50,304 logits above 1e-3). Both can only be true if something *discrete* is flipped by a 1e-7
+perturbation, and MoE routing argmax is the obvious candidate; that inference is **not yet proven**. A
+`MOE_TRACE` comparison (316 shared decisions, 132 differing, first at layer 0 / token_pos 14 with a 0.0189
+weight gap that a 1e-7 nudge cannot explain) is **not admissible as evidence**: `token_pos` restarts every
+graph execution, so `(layer, token_pos)` collides across steps and the comparison mixes different steps. The
+fix is to key the trace by step (`-n 1` for a single decode) and re-run it; that is the first experiment of
+round 23.
+
+**4. Consequence for the criterion.** "Ids equal" is currently unattainable by a TP=2 that is mathematically
+correct to 1e-7, if a router tie flips. Either the criterion becomes "logits within fp16 tolerance" (with the
+per-layer stick in the gate), or the split must make routing decisions *bit-identical* between ranks — e.g.
+exchange router logits before the top-k, or break near ties deterministically. Both are round-23 decisions;
+until then this addendum records the numbers, not a pass.
+
+**5. Phase 0 in the same round.** Both boxes rebuilt `git archive HEAD` + the moe-trace patch at the same
+absolute path with the same flags: `libllama`, `libggml`, `libggml-base`, `libggml-cpu`, `libggml-rpc` and
+`llama-completion` come out byte-identical, while `libggml-hip` still differs by 256 B and `llama-cli` by
+179,616 B. Same-machine rebuilds reproduce each machine's hash exactly, so the residual delta is
+machine-bound, not build history — the round-21 question ("which build made this") now has an answer for
+every library except the HIP one, which stays open with its section-level deltas recorded
+(`e3/state/r22-phase0-hashes.txt`).
+

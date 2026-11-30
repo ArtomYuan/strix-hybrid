@@ -7,6 +7,48 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- **R3 lands on the graph side**: `build_attn_out_tp()` replaces the attention **output projection** in all
+  seven `build_attn` variants — rank `r` takes rows `[r·n/w, (r+1)·n/w)` of `wo` (on olMoE that is 1024 rows =
+  8 heads), multiplies, and the **AllReduce(SUM)** after the attention output is the projection. libllama does
+  not depend on `tools/roce`: `llama_tp_configure(world, rank, no_comm, fn, user)` hands the collective to the
+  caller, and with `world <= 1` or no hook the function is **literally** `build_lora_mm()`, so the
+  single-machine reference and the TP run are one binary on one code path. Patch tool:
+  `tools/runner/tp-r3/apply_tp.py` (anchored, idempotent, `check/revert/diff`).
+- `tools/runner/runner.cpp`: `--tp-world/--tp-rank/--tp-role/--tp-peer/--tp-port/--tp-devs/
+  --tp-staging-mib/--tp-poll-ms/--tp-no-comm` bring up the RailSet, install the hook, then decode as usual;
+  both ranks sample their own logits because the AllReduce result is bit-identical on both, so no token
+  broadcast is needed. Also `--logits-out` (n_vocab f32 per step) and `--timing` (per-step
+  `top1/top2/margin` plus a `PIPE` line), both off by default so R1's stdout is unchanged. `TP_DEBUG=1` builds
+  the **unsliced** projection into the same graph and compares it during execution, printing `TP_DIFF`.
+- **Measured (same `runner` `e9e939c9…` and same `libllama` `6ee9a205…` on both ends, olMoE `q4_k_m`,
+  `--ngl 0`, `ROCE_MIN_RNR=1`, `-n 16` greedy)**: single machine `48ed5e045be53d2f`, 125.4 tok/s,
+  p50/p99 7.640/9.349 ms; TP=2 `81adc6af9ac83e56`, 118.2 tok/s, 8.122/10.464 ms, **256 collectives /
+  2,621,440 B** (= 16 layers × (40,960 B for the 5-token prompt + 15 × 8,192 B), exact); both ranks report the
+  same ids and the same `TEXT_FNV64`. **Negative control** (`--tp-no-comm`) gives `d6cb76aa…` on rank 0 and
+  `612f4095…` on rank 1 — different from the reference and from each other. **The criterion does not pass**:
+  ids agree for the first 9 of 16 and flip on a 0.0654 near tie.
+- **The per-layer numbers are sound**: across the 256 `TP_DEBUG` rows (16 layers × 16 graph executions) the
+  split+AllReduce differs from the unsliced projection by **4.4e-09 – 4.8e-07** relative, three orders of
+  magnitude below the fp16 tolerance (4.9e-04), while the end-to-end logits differ by a **median of 3.9e-02**
+  at step 0 (49,645 of 50,304 logits above 1e-3). Both can only hold if some **discrete** step is flipped by a
+  1e-7 perturbation (MoE router argmax is the obvious candidate), but that inference is **not proven**: the
+  `MOE_TRACE` comparison (132 of 316 shared decisions differ, first at layer 0 / token_pos 14 with a 0.0189
+  weight gap) is **inadmissible**, because `token_pos` restarts every graph execution and the
+  `(layer, token_pos)` key collides across steps. Round 23's first job is to key it by step (`-n 1`, one
+  decode). `e3/artifacts/r22-gates.md`, ADR-0018 Addendum 18.
+- **Phase 0 closed in one round**: both ends rebuilt `git archive HEAD` (`79c69f4b…`) into
+  `~/src/tp-clean` + the moe-trace patch at the same absolute path with the same flags, and `libllama`
+  (`922da328…`), `libggml` (`10188c27…`), `libggml-base` (`9cfc6845…`), `libggml-cpu` (`4e3c2ed7…`),
+  `libggml-rpc` (`125eb046…`) and `llama-completion` (`f9b1ed32…`) are **byte-identical across the two ends**;
+  `libggml-hip` still differs by **256 B** (83,676,560 vs 83,676,304) and `llama-cli` by 179,616 B.
+  **New evidence**: rebuilding twice on one machine (touch a `.cu` and recompile / relink twice) is
+  **byte-stable**, and the clean builds reproduce round 21's deployed sizes (1,362,584 / 1,542,200) — so the
+  residual delta is **machine-bound**, not build history. Its distribution is
+  `.dynstr −126 / .rodata −240 / .text −112 / .gcc_except_table −16 / .eh_frame −8`, with `.hip_fatbin` the
+  same size, the same 20644 symbols, the same `.comment`, and no hostname string; cause still not located. One
+  patch-kit gap recorded: `apply_moe_trace.py` does not install the `src/llama-moe-trace.h` it `#include`s, so
+  the first clean build died with `fatal error: llama-moe-trace.h: No such file or directory`.
+  `e3/state/r22-phase0-hashes.txt`.
 - ADR-0018 **Addendum 17** turns R3's start line from five scattered sentences into a checkable list, and in
   the process measures the ground it stands on: **the CPU side of the two boxes is one build, the accelerator
   side is not**. `libllama` / `libggml` / `libggml-base` / `libggml-cpu` and R1's oracle `llama-completion`

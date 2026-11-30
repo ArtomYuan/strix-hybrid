@@ -1,4 +1,5 @@
-// tools/runner/runner.cpp — R1 of the M2 line (self-hosted runner, no ggml-rpc).
+// tools/runner/runner.cpp — R1 (single-machine loop) and R3 (TP slicing) of the
+// M2 line (self-hosted runner, no ggml-rpc).
 //
 // What this is: a minimal standalone inference loop built directly on libllama.
 // It exists so the distributed work (R2 comm ops, R3 TP slicing, R4 expert
@@ -8,6 +9,17 @@
 // no sampling beyond greedy. Deliberately: every knob that could make the token
 // stream differ from `llama-cli` is pinned on both sides and compared byte for
 // byte (see e3/scripts/r1_gate.sh).
+//
+// R3 (added this round): with --tp-world N the runner brings up the tools/roce
+// transport, hands libllama an AllReduce callback (llama_tp_configure), and then
+// runs the *same* decode loop as the reference. The graph slices the attention
+// output projection by head range per rank and AllReduces the partial sums; both
+// ranks hold the full weights, so both can sample their own (identical) logits
+// and neither needs a token broadcast. --tp-no-comm keeps the slice and drops the
+// collective: that is the negative control, and its token ids MUST differ.
+//
+// Every run prints the ids it sampled, so "TP == single machine" is a comparison
+// of two runs of one binary, not two builds of two programs.
 //
 // API note: the fork at ~/src/llama-k1 is newer than the classic llama.cpp
 // batch API — `llama_batch_init`/`llama_decode` are deprecated there in favour
@@ -20,6 +32,12 @@
 
 #include "llama.h"
 
+#include "comm_op.h"
+#include "rail.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -41,8 +59,25 @@ struct Args {
     int n_threads_batch = 16;
     std::string ids_out;
     std::string text_out;
+    // Raw f32 logits, one block of n_vocab per generated step. R3's gate compares
+    // two runs of this binary, so the comparison has to be a number, not "the text
+    // looks similar": the ids can only be equal if the logits agree.
+    std::string logits_out;
     bool verbose = false;
     bool show_help = false;
+    // Print the per-token wall clock. Off by default so the R1 gate's output
+    // stays byte-comparable with the pre-R3 binary.
+    bool timing = false;
+    // ── R3: tensor parallel ──
+    int tp_world = 1;                 // 1 = single machine, the reference
+    int tp_rank = 0;
+    std::string tp_role = "server";   // server listens, client dials (control plane)
+    std::string tp_peer;
+    int tp_port = 18516;
+    std::vector<std::string> tp_devs = {"enp101s0", "enp101s0d1"};
+    size_t tp_staging_mib = 1;        // 1 MiB/rail x 2 rails << A's 8 MiB non-root cap
+    int tp_poll_ms = 100;             // runner default (round 12): rail pull = 100 ms
+    bool tp_no_comm = false;          // negative control
 };
 
 void usage(const char * argv0) {
@@ -60,7 +95,20 @@ void usage(const char * argv0) {
         "  --threads-batch N   n_threads_batch (default 16)\n"
         "  --ids-out FILE      write sampled token ids, one per line\n"
         "  --text-out FILE     write the detokenised generation, no trailing newline\n"
+        "  --logits-out FILE   write raw f32 logits per generated step (n_vocab each)\n"
+        "  --timing            print prompt/token wall clock (PIPE line)\n"
         "  --verbose           let llama.cpp INFO logs through to stderr\n"
+        "\n"
+        "R3 tensor parallel (all default off; --tp-world 1 is the reference):\n"
+        "  --tp-world N        ranks (2 = two machines, each holding the whole model)\n"
+        "  --tp-rank N         0-based rank\n"
+        "  --tp-role S|C       server | client, control plane only\n"
+        "  --tp-peer IP        peer address (client)\n"
+        "  --tp-port N         control port (default 18516)\n"
+        "  --tp-devs a,b       rails, comma separated\n"
+        "  --tp-staging-mib N  per-rail staging MiB (default 1)\n"
+        "  --tp-poll-ms N      dead-rail deadline in ms (default 100)\n"
+        "  --tp-no-comm        negative control: slice, do not communicate\n"
         "  -h, --help\n"
         "\n"
         "stdout: 'IDS: a,b,c' then 'TEXT_SHA256: <hex of the generation>'.\n",
@@ -73,6 +121,18 @@ bool need_value(int i, int argc, const char * argv0) {
         return false;
     }
     return true;
+}
+
+std::vector<std::string> split_devs(const std::string & v) {
+    std::vector<std::string> out;
+    size_t s = 0;
+    while (s <= v.size()) {
+        const size_t c = v.find(',', s);
+        out.push_back(v.substr(s, c == std::string::npos ? std::string::npos : c - s));
+        if (c == std::string::npos) break;
+        s = c + 1;
+    }
+    return out;
 }
 
 Args parse(int argc, char ** argv) {
@@ -91,7 +151,18 @@ Args parse(int argc, char ** argv) {
         else if (k == "--threads-batch" && need_value(i, argc, argv[0])) { a.n_threads_batch = std::stoi(next()); }
         else if (k == "--ids-out" && need_value(i, argc, argv[0])) { a.ids_out = next(); }
         else if (k == "--text-out" && need_value(i, argc, argv[0])) { a.text_out = next(); }
+        else if (k == "--logits-out" && need_value(i, argc, argv[0])) { a.logits_out = next(); }
+        else if (k == "--timing") { a.timing = true; }
         else if (k == "--verbose") { a.verbose = true; }
+        else if (k == "--tp-world" && need_value(i, argc, argv[0])) { a.tp_world = std::stoi(next()); }
+        else if (k == "--tp-rank" && need_value(i, argc, argv[0])) { a.tp_rank = std::stoi(next()); }
+        else if (k == "--tp-role" && need_value(i, argc, argv[0])) { a.tp_role = next(); }
+        else if (k == "--tp-peer" && need_value(i, argc, argv[0])) { a.tp_peer = next(); }
+        else if (k == "--tp-port" && need_value(i, argc, argv[0])) { a.tp_port = std::stoi(next()); }
+        else if (k == "--tp-devs" && need_value(i, argc, argv[0])) { a.tp_devs = split_devs(next()); }
+        else if (k == "--tp-staging-mib" && need_value(i, argc, argv[0])) { a.tp_staging_mib = (size_t) std::stoul(next()); }
+        else if (k == "--tp-poll-ms" && need_value(i, argc, argv[0])) { a.tp_poll_ms = std::stoi(next()); }
+        else if (k == "--tp-no-comm") { a.tp_no_comm = true; }
         else if (k == "-h" || k == "--help") { a.show_help = true; }
         else {
             std::fprintf(stderr, "%s: unknown option %s\n", argv[0], k.c_str());
@@ -149,6 +220,37 @@ bool write_file(const std::string & path, const void * data, size_t n) {
     return ok;
 }
 
+// One comm context for the process. Inactive (world == 1) it turns the collective
+// into a local copy, which is how the single-machine reference can run the very
+// same graph — see ggml_comm in comm_op.h.
+ggml_comm g_comm;
+
+ggml_tensor * tp_allreduce(ggml_context * ctx, ggml_tensor * a, const char * tag, void * user) {
+    return ggml_comm_allreduce_tagged(ctx, a, static_cast<ggml_comm *>(user), tag);
+}
+
+int64_t env_i64(const char * name, int64_t def) {
+    const char * s = std::getenv(name);
+    if (s == nullptr || *s == '\0') {
+        return def;
+    }
+    return (int64_t) std::strtoll(s, nullptr, 10);
+}
+
+double pct(std::vector<double> v, double q) {
+    if (v.empty()) {
+        return 0.0;
+    }
+    std::sort(v.begin(), v.end());
+    const size_t i = (size_t) std::ceil(q * (double) v.size()) - 1;
+    return v[std::min(i, v.size() - 1)];
+}
+
+int64_t now_ms_us() {
+    using namespace std::chrono;
+    return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -165,6 +267,44 @@ int main(int argc, char ** argv) {
     static bool g_verbose = false;
     g_verbose = a.verbose;
     llama_log_set(log_sink, &g_verbose);
+
+    // ── R3: transport first, so a broken rail fails before a 4 GB model load ──
+    roce::RailSet rs;
+    const bool tp_on = a.tp_world > 1;
+    if (tp_on) {
+        rs.ctrl_port = (uint16_t) a.tp_port;
+        try {
+            rs.open(a.tp_devs, a.tp_staging_mib << 20);
+            rs.poll_slice_ns = a.tp_poll_ms > 0 ? (uint64_t) a.tp_poll_ms * 1000000ull
+                                                : 100000000ull;
+            if (a.tp_role == "server") {
+                rs.listen_and_accept(1);
+            } else {
+                if (a.tp_peer.empty()) {
+                    std::fprintf(stderr, "runner: --tp-peer required for --tp-role client\n");
+                    return 2;
+                }
+                rs.dial(a.tp_peer, 1);
+            }
+            rs.handshake();
+        } catch (const std::exception & e) {
+            std::fprintf(stderr, "runner: transport setup failed: %s\n", e.what());
+            return 1;
+        }
+        g_comm.rs = &rs;
+        g_comm.active = !a.tp_no_comm;
+        g_comm.verbose = a.verbose;
+        g_comm.slow_us = env_i64("COMM_SLOW_US", 0);
+        g_comm.slow_out_us = env_i64("COMM_SLOW_OUT_US", 3000);
+        if (g_comm.slow_us > 0 && g_comm.slow_out_us <= g_comm.slow_us) {
+            g_comm.slow_out_us = g_comm.slow_us + 1;
+        }
+        std::printf("TP_INFO world=%d rank=%d role=%s rails_up=%d staging_mib=%zu "
+                    "poll_slice_us=%llu no_comm=%d hooks=%s\n",
+                    a.tp_world, a.tp_rank, a.tp_role.c_str(), rs.rails_up(),
+                    rs.buf_len >> 20, (unsigned long long) (rs.poll_slice_ns / 1000ull),
+                    a.tp_no_comm ? 1 : 0, a.tp_no_comm ? "sliced-no-comm" : "sliced+allreduce");
+    }
 
     llama_backend_init();
 
@@ -194,6 +334,10 @@ int main(int argc, char ** argv) {
         return 1;
     }
     llama_set_n_threads(ctx, a.n_threads, a.n_threads_batch);
+
+    // The hook has to be installed before the first graph is built.
+    llama_tp_configure(a.tp_world, a.tp_rank, a.tp_no_comm, tp_on ? tp_allreduce : nullptr,
+                       tp_on ? &g_comm : nullptr);
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
@@ -241,15 +385,23 @@ int main(int argc, char ** argv) {
         last_idx = idx;
     }
 
+    const int64_t t_prompt0 = now_ms_us();
     if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
         std::fprintf(stderr, "runner: prompt decode failed\n");
         return 1;
     }
+    const double prompt_ms = (double) (now_ms_us() - t_prompt0) / 1000.0;
     llama_batch_ext_clear(batch);
 
     std::vector<llama_token> out_ids;
     std::string text;
+    std::vector<double> step_ms;
+    std::vector<float> logit_dump;
     out_ids.reserve((size_t) a.n_predict);
+    step_ms.reserve((size_t) a.n_predict);
+    if (!a.logits_out.empty()) {
+        logit_dump.reserve((size_t) a.n_predict * (size_t) n_vocab);
+    }
 
     for (int i = 0; i < a.n_predict; ++i) {
         const float * logits = llama_get_logits_ith(ctx, last_idx);
@@ -265,6 +417,23 @@ int main(int argc, char ** argv) {
                 best_v = logits[v];
                 best = v;
             }
+        }
+        // Second place, so a token flip can be read as "near tie" or "wrong
+        // answer" instead of being guessed at. Only printed with --timing, which
+        // keeps the R1 gate's stdout unchanged.
+        if (a.timing) {
+            int32_t second = -1;
+            float second_v = -INFINITY;
+            for (int32_t v = 0; v < n_vocab; ++v) {
+                if (v == best) continue;
+                if (logits[v] > second_v) { second_v = logits[v]; second = v; }
+            }
+            std::printf("STEP %d top1=%d %.6f top2=%d %.6f margin=%.6f\n",
+                        i, (int) best, (double) best_v, (int) second, (double) second_v,
+                        (double) (best_v - second_v));
+        }
+        if (!a.logits_out.empty()) {
+            logit_dump.insert(logit_dump.end(), logits, logits + n_vocab);
         }
         const llama_token tok = (llama_token) best;
         if (llama_vocab_is_eog(vocab, tok)) {
@@ -284,10 +453,12 @@ int main(int argc, char ** argv) {
         const llama_pos p = pos++;
         llama_batch_ext_set_pos(batch, idx, &p);
         llama_batch_ext_set_output_logits(batch, idx, true);
+        const int64_t t0 = now_ms_us();
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
             std::fprintf(stderr, "runner: decode failed at step %d\n", i);
             return 1;
         }
+        step_ms.push_back((double) (now_ms_us() - t0) / 1000.0);
         llama_batch_ext_clear(batch);
         last_idx = idx;
     }
@@ -303,6 +474,27 @@ int main(int argc, char ** argv) {
     std::printf("TEXT_FNV64: %016llx\n", (unsigned long long) fnv1a(text.data(), text.size()));
     std::printf("TEXT: %s\n", text.c_str());
 
+    if (a.timing || tp_on) {
+        // p99 over 16 samples is the 16th sample: printed anyway because "one
+        // tail number per run" is what the objective asks for, and the sample
+        // count travels with it so nobody reads it as a percentile of thousands.
+        double total_ms = 0.0;
+        for (double v : step_ms) total_ms += v;
+        std::printf("PIPE prompt_ms=%.3f tokens=%zu total_ms=%.3f mean_ms=%.3f "
+                    "p50_ms=%.3f p99_ms=%.3f max_ms=%.3f tok_s=%.3f\n",
+                    prompt_ms, step_ms.size(), total_ms,
+                    step_ms.empty() ? 0.0 : total_ms / (double) step_ms.size(),
+                    pct(step_ms, 0.50), pct(step_ms, 0.99), pct(step_ms, 1.0),
+                    total_ms > 0.0 ? 1000.0 * (double) step_ms.size() / total_ms : 0.0);
+        std::printf("DECODE_MS");
+        for (double v : step_ms) std::printf(" %.1f", v);
+        std::printf("\n");
+    }
+    if (tp_on) {
+        ggml_comm_report(&g_comm);
+    }
+    std::fflush(stdout);
+
     std::string ids_blob;
     for (size_t i = 0; i < out_ids.size(); ++i) {
         ids_blob += std::to_string((int) out_ids[i]);
@@ -310,7 +502,11 @@ int main(int argc, char ** argv) {
     }
     bool ok = write_file(a.ids_out, ids_blob.data(), ids_blob.size());
     ok = write_file(a.text_out, text.data(), text.size()) && ok;
+    ok = write_file(a.logits_out, logit_dump.data(), logit_dump.size() * sizeof(float)) && ok;
 
+    if (tp_on) {
+        rs.close();
+    }
     llama_batch_ext_free(batch);
     llama_free(ctx);
     llama_model_free(model);

@@ -7,6 +7,40 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **R3 的图侧第一次落地**：fork 的 `build_attn_out_tp()` 取代 7 个 `build_attn` 变体里的注意力**输出投影**
+  ——按 head 取 `wo` 的行段（rank r = 第 `[r·n/w, (r+1)·n/w)` 行，olMoE 上是 1024 行 = 8 头），
+  乘出部分和，注意力输出后插 **AllReduce(SUM)**；libllama 不依赖 `tools/roce`，
+  `llama_tp_configure(world, rank, no_comm, fn, user)` 把集合算子交给调用方，
+  `world<=1` 或无 hook 时该函数**字面等于** `build_lora_mm()`，所以单机参考与 TP 跑的是同一个二进制、
+  同一条代码路径。补丁工具 `tools/runner/tp-r3/apply_tp.py`（锚点式、幂等、`check/revert/diff`）。
+- `tools/runner/runner.cpp`：`--tp-world/--tp-rank/--tp-role/--tp-peer/--tp-port/--tp-devs/
+  --tp-staging-mib/--tp-poll-ms/--tp-no-comm`，起 RailSet → 装 hook → 照常 decode；两个 rank 各自贪心采样
+  （allreduce 后两端逐位相同，故不需要广播 token）。另加 `--logits-out`（每步 50304 维 f32）、
+  `--timing`（每步 `top1/top2/margin` 与 `PIPE` 行），二者默认关，R1 的 stdout 不变。
+  `TP_DEBUG=1` 时图里额外算一次**未切分**投影并在执行期比较，打 `TP_DIFF`。
+- **实测（两端同一 `runner` `e9e939c9…`、同一 `libllama` `6ee9a205…`、olMoE `q4_k_m`、`--ngl 0`、
+  `ROCE_MIN_RNR=1`、`-n 16` 贪心）**：单机 `48ed5e045be53d2f`、125.4 tok/s、p50/p99 7.640/9.349 ms；
+  TP=2 `81adc6af9ac83e56`、118.2 tok/s、8.122/10.464 ms、**256 次集合算子 / 2,621,440 B**
+  （= 16 层 × (40,960 首轮 + 15×8,192)，逐字节对上）；两端 ids 与 `TEXT_FNV64` 相同。
+  **负向对照**（`--tp-no-comm`）两端各自 `d6cb76aa…`/`612f4095…`，既不同于参考也不互相相同。
+  **判据未过**：ids 只对前 9/16，第 10 个在 margin 0.0654 的近平局上翻转。
+- **分层的数是对的**：`TP_DEBUG` 的 256 行（16 层 × 16 次执行）里，切分+AllReduce 与未切分投影的相对差
+  在 **4.4e-09 – 4.8e-07**，比 fp16 容差（4.9e-04）低三个数量级；而端到端 logits 的中位差在 step 0 就有
+  **3.9e-02**（50,304 个 logit 里 49,645 个 >1e-3）。两者同时成立只能靠一个**离散**环节被 1e-7 扰动翻掉
+  （MoE 路由 argmax 最可疑），但该推论**未证明**：`MOE_TRACE` 对拍（316 条共同决策 132 条不同，首个在
+  layer 0 / token_pos 14、权重差 0.0189）**不可采信**，因为 `token_pos` 每次图执行都从 0 重来、
+  `(layer, token_pos)` 键跨步互相覆盖。round 23 第一件事是按 step 建键重做（`-n 1` 只跑一次 decode）。
+  `e3/artifacts/r22-gates.md`、ADR-0018 附录 18。
+- **Phase 0 一轮收束**：两端 `git archive HEAD`（`79c69f4b…`）到树外 `~/src/tp-clean` + `e3/patch/moe-trace`，
+  同一套 cmake 选项 `-j32` 重建 → `libllama`(`922da328…`)、`libggml`(`10188c27…`)、`libggml-base`
+  (`9cfc6845…`)、`libggml-cpu`(`4e3c2ed7…`)、`libggml-rpc`(`125eb046…`)、`llama-completion`(`f9b1ed32…`)
+  **两端逐字节相同**；`libggml-hip` 仍差 **256 B**（83,676,560 vs 83,676,304）、`llama-cli` 差 179,616 B。
+  **新证据**：同一台机重复构建（touch 一个 `.cu` 重编 / 连续两次重链）**逐字节稳定**，且干净构建复现了
+  round 21 记录的部署体积（1,362,584 / 1,542,200）→ 残余差异是**机器绑定**，不是构建历史。差异分布
+  `.dynstr −126 / .rodata −240 / .text −112 / .gcc_except_table −16 / .eh_frame −8`，`.hip_fatbin` 大小相同、
+  符号数 20644 相同、`.comment` 相同、无主机名字符串；原因仍未定位。另记 patch 套件缺口：
+  `apply_moe_trace.py` 不会安放它 `#include` 的 `src/llama-moe-trace.h`，干净树第一次构建即
+  `fatal error: llama-moe-trace.h: No such file or directory`。`e3/state/r22-phase0-hashes.txt`。
 - ADR-0018 **附录 17**（R3 的开始线从五节散落的句子变成一张可检查的清单）：把两端的构建底座一次取全，
   结果发现**CPU 侧是一份构建、加速器侧不是**——`libllama`/`libggml`/`libggml-base`/`libggml-cpu` 与
   R1 的对照物 `llama-completion`（`19a02531…`）两端逐字节相同，而 `libggml-hip.so.1.0.0` 两端差 **408 B**

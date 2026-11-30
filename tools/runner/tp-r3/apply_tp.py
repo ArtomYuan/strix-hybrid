@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""Apply (or check/revert) the R3 tensor-parallel patch to a llama.cpp tree.
+
+What it does — nothing else:
+
+  include/llama.h        declares the TP hook (llama_tp_configure + callback type)
+  src/llama-graph.h      declares llm_graph_context::build_attn_out_tp
+  src/llama-graph.cpp    the hook state + the row-sliced attention output
+                         projection + AllReduce through the hook
+  src/models + graph     every `cur = build_lora_mm(wo, cur, wo_s);` in a
+                         build_attn body becomes `build_attn_out_tp(wo, cur,
+                         wo_s, il)` — that is the attention *output* projection,
+                         the place a TP slice can be inserted without touching
+                         the QKV/attention math.
+
+Why a hook instead of calling the transport here: libllama must not depend on
+tools/roce (ADR-0018 §0.5: the transport is the runner's). The graph asks for an
+AllReduce(SUM); the process supplies one. With world == 1, or no hook, the call
+is literally build_lora_mm(), so the single-machine reference runs the same
+binary and the same code path.
+
+Every edit is anchored on an exact snippet and applied all-or-nothing; the diff
+is printed so it can be archived. `check` prints which marks are present.
+
+Usage
+    python3 apply_tp.py --root ~/src/tp-clean apply
+    python3 apply_tp.py --root ~/src/tp-clean check
+    python3 apply_tp.py --root ~/src/tp-clean revert
+"""
+from __future__ import annotations
+
+import argparse
+import difflib
+import hashlib
+import os
+import re
+import shutil
+import sys
+
+MARK_HDR = "llama_tp_configure"
+MARK_GRAPH = "build_attn_out_tp"
+
+ANCHOR_H = "            ggml_opt_epoch_callback   callback_eval);\n"
+H_INSERT = """
+    // E3 R3: tensor-parallel hook. The graph can slice the attention output
+    // projection by head range and AllReduce the partial sums; *how* to move the
+    // bytes is the caller's business (tools/runner supplies a callback that runs
+    // our own RoCE transport). world <= 1 or a null callback = no TP at all.
+    typedef struct ggml_tensor * (*llama_tp_allreduce_fn)(
+            struct ggml_context * ctx,
+            struct ggml_tensor   * a,
+            const char           * tag,
+            void                 * user);
+
+    // rank is 0-based and must be < world. no_comm = negative control: slice the
+    // projection but do not communicate, so the answer must come out wrong.
+    LLAMA_API void llama_tp_configure(
+            int                       world,
+            int                       rank,
+            bool                      no_comm,
+            llama_tp_allreduce_fn     fn,
+            void                    * user);
+"""
+
+ANCHOR_GH = """    ggml_tensor * build_lora_mm(
+              ggml_tensor * w,
+              ggml_tensor * cur,
+              ggml_tensor * w_s = nullptr) const;
+"""
+GH_INSERT = """
+    // Attention output projection with the TP slice applied: this rank's head
+    // range of `cur` times the matching rows of `wo`, then AllReduce through the
+    // installed hook. With no hook (or world == 1) it is build_lora_mm().
+    ggml_tensor * build_attn_out_tp(
+              ggml_tensor * wo,
+              ggml_tensor * cur,
+              ggml_tensor * wo_s,
+              int           il) const;
+"""
+
+ANCHOR_GC_INC = "#include <unordered_set>\n"
+GC_HOOK = r'''
+// ─── E3 R3: tensor-parallel hook state ───────────────────────────────────────
+// The split is by head: rank r owns rows [r*n/world, (r+1)*n/world) of the
+// attention output projection, so each rank contributes a partial output and the
+// sum of the partials is the full projection. That makes the collective after it
+// an AllReduce(SUM) and nothing else — no AllGather, no concat.
+//
+// Numbers this is NOT allowed to hide: `no_comm` keeps the slice and drops the
+// collective. The result is then wrong on purpose, which is the only way to tell
+// "the ranks agreed" from "the ranks were both right" (ADR-0018 appendix 8).
+struct llama_tp_state {
+    int                   world   = 1;
+    int                   rank    = 0;
+    bool                  no_comm = false;
+    bool                  debug   = false;  // TP_DEBUG=1: also compute the unsliced product and report the gap
+    llama_tp_allreduce_fn fn      = nullptr;
+    void                * user    = nullptr;
+};
+
+static llama_tp_state g_tp;
+
+void llama_tp_configure(int world, int rank, bool no_comm, llama_tp_allreduce_fn fn, void * user) {
+    g_tp.world   = world;
+    g_tp.rank    = rank;
+    g_tp.no_comm = no_comm;
+    g_tp.fn      = fn;
+    g_tp.user    = user;
+    g_tp.debug   = std::getenv("TP_DEBUG") != nullptr;
+    LLAMA_LOG_INFO("%s: TP world=%d rank=%d no_comm=%d debug=%d hook=%s\n",
+                   __func__, world, rank, (int) no_comm, (int) g_tp.debug,
+                   fn ? "set" : "null");
+}
+
+// The collective keeps the tag pointer for as long as the graph can execute, so
+// the strings must not move. A vector<std::string> would (SSO moves the buffer
+// when the vector grows), hence one heap string per layer.
+static const char * llama_tp_tag(int il) {
+    static std::vector<std::unique_ptr<std::string>> pool;
+    if (il < 0) {
+        return "tp.attn";
+    }
+    while ((int) pool.size() <= il) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "blk.%d.attn_tp", (int) pool.size());
+        pool.emplace_back(new std::string(buf));
+    }
+    return pool[(size_t) il]->c_str();
+}
+
+// TP_DEBUG=1 measuring stick. The graph computes the unsliced projection too and
+// this op reports |allreduced_split - full| per layer, at execution time, on the
+// CPU. "Ids match" alone cannot say whether the split is right or the two ranks
+// are merely equally wrong (ADR-0018 appendix 8); this is the number instead.
+struct llama_tp_probe {
+    int il = 0;
+};
+
+static std::vector<std::unique_ptr<llama_tp_probe>> g_tp_probes;
+
+static void llama_tp_diff_cb(struct ggml_tensor * dst, const struct ggml_tensor * a,
+                             const struct ggml_tensor * b, int ith, int nth, void * userdata) {
+    (void) nth;
+    if (ith != 0) {
+        return;
+    }
+    const auto * pr = static_cast<const llama_tp_probe *>(userdata);
+    std::memcpy(dst->data, a->data, ggml_nbytes(a));
+    if (a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32) {
+        std::printf("TP_DIFF blk=%d SKIP types %s/%s\n", pr->il,
+                    ggml_type_name(a->type), ggml_type_name(b->type));
+        return;
+    }
+    const float * pa = static_cast<const float *>(a->data);
+    const float * pb = static_cast<const float *>(b->data);
+    const size_t n = (size_t) ggml_nelements(a);
+    double max_abs = 0.0;
+    double amax    = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double d = std::fabs((double) pa[i] - (double) pb[i]);
+        if (d > max_abs) max_abs = d;
+        const double v = std::fabs((double) pb[i]);
+        if (v > amax) amax = v;
+    }
+    std::printf("TP_DIFF blk=%d n=%zu max_abs=%.6e scale=%.4f rel=%.3e\n",
+                pr->il, n, max_abs, amax, amax > 0.0 ? max_abs / amax : 0.0);
+}
+
+static struct ggml_tensor * llama_tp_probe_tensor(struct ggml_context * ctx,
+                                                  struct ggml_tensor * total,
+                                                  struct ggml_tensor * full,
+                                                  int il) {
+    g_tp_probes.emplace_back(new llama_tp_probe());
+    g_tp_probes.back()->il = il;
+    return ggml_map_custom2(ctx, total, full, llama_tp_diff_cb, /*n_tasks=*/1,
+                            g_tp_probes.back().get());
+}
+'''
+
+ANCHOR_GC_IMPL = """ggml_tensor * llm_graph_context::build_attn(
+        llm_graph_input_attn_kv * inp,
+"""
+GC_IMPL = '''ggml_tensor * llm_graph_context::build_attn_out_tp(
+          ggml_tensor * wo,
+          ggml_tensor * cur,
+          ggml_tensor * wo_s,
+          int il) const {
+    if (wo == nullptr || g_tp.world <= 1 || g_tp.fn == nullptr) {
+        return build_lora_mm(wo, cur, wo_s);
+    }
+
+    // wo consumes exactly the attention output: if this ever stops holding, the
+    // row split below would silently mix head ranges.
+    GGML_ASSERT(cur->ne[0] == wo->ne[0]);
+
+    const int64_t n_in  = wo->ne[0];
+    const int64_t n_out = wo->ne[1];
+    const int     world = g_tp.world;
+    const int     n_head = (int) hparams.n_head((uint32_t) il);
+
+    if (world <= 0 || n_in % world != 0 || n_head <= 0 || n_in % n_head != 0) {
+        LLAMA_LOG_WARN("%s: blk %d: cannot split %lld rows over %d ranks (%d heads)\\n",
+                       __func__, il, (long long) n_in, world, n_head);
+        return build_lora_mm(wo, cur, wo_s);
+    }
+    const int64_t n_local   = n_in / world;
+    const int64_t n_embd_hd = n_in / n_head;
+    if (n_local % n_embd_hd != 0) {
+        LLAMA_LOG_WARN("%s: blk %d: %lld rows is not a whole number of %lld-wide heads\\n",
+                       __func__, il, (long long) n_local, (long long) n_embd_hd);
+        return build_lora_mm(wo, cur, wo_s);
+    }
+
+    const int64_t row_start = (int64_t) g_tp.rank * n_local;
+    if (g_tp.rank < 0 || row_start + n_local > n_in) {
+        LLAMA_LOG_WARN("%s: blk %d: rank %d outside world %d\\n",
+                       __func__, il, g_tp.rank, world);
+        return build_lora_mm(wo, cur, wo_s);
+    }
+
+    // This rank's head range of the attention output, and the matching weight
+    // rows. ggml_row_size() is the byte offset of a quantised row boundary: for a
+    // K-quant it is row_start/256*type_size, not row_start*element_size, which is
+    // the arithmetic error this comment exists to prevent.
+    ggml_tensor * cur_local = ggml_view_2d(ctx0, cur, n_local, cur->ne[1], cur->nb[1],
+                                           (size_t) row_start * ggml_element_size(cur));
+    ggml_tensor * w_local   = ggml_view_2d(ctx0, wo, n_local, n_out, wo->nb[1],
+                                           ggml_row_size(wo->type, row_start));
+
+    ggml_tensor * part = build_lora_mm(w_local, cur_local, wo_s);
+
+    if (g_tp.no_comm) {
+        return part;  // negative control: the sum is missing one rank's half
+    }
+    ggml_tensor * total = g_tp.fn(ctx0, part, llama_tp_tag(il), g_tp.user);
+    if (g_tp.debug) {
+        // Same graph, extra measuring stick: the unsliced projection, compared
+        // against the AllReduced split at execution time.
+        ggml_tensor * full = build_lora_mm(wo, cur, wo_s);
+        total = llama_tp_probe_tensor(ctx0, total, full, il);
+    }
+    return total;
+}
+
+'''
+
+# `cur = build_lora_mm(wo, cur, wo_s);` inside a build_attn body is the
+# attention output projection. The iswa variant calls it through `gctx`.
+SITE_RE = re.compile(r"(?m)^(\s*)cur = (gctx\.)?build_lora_mm\(wo, cur, wo_s\);$")
+SITE_SUB = r"\1cur = \2build_attn_out_tp(wo, cur, wo_s, il);"
+SITES_EXPECTED = 7
+
+
+def read(p: str) -> str:
+    with open(p, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+def write(p: str, text: str) -> None:
+    with open(p, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+
+
+def sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def patch_h(text: str) -> str:
+    if MARK_HDR in text:
+        return text
+    if text.count(ANCHOR_H) != 1:
+        raise SystemExit("llama.h: anchor matched %d times, refusing to guess"
+                         % text.count(ANCHOR_H))
+    return text.replace(ANCHOR_H, ANCHOR_H + H_INSERT, 1)
+
+
+def patch_gh(text: str) -> str:
+    if MARK_GRAPH in text:
+        return text
+    if text.count(ANCHOR_GH) != 1:
+        raise SystemExit("llama-graph.h: anchor matched %d times, refusing to guess"
+                         % text.count(ANCHOR_GH))
+    return text.replace(ANCHOR_GH, ANCHOR_GH + GH_INSERT, 1)
+
+
+def patch_gc(text: str) -> str:
+    if "struct llama_tp_state" in text and "build_attn_out_tp(wo, cur" in text:
+        return text
+    if MARK_GRAPH not in text:
+        if text.count(ANCHOR_GC_INC) != 1:
+            raise SystemExit("llama-graph.cpp: include anchor matched %d times"
+                             % text.count(ANCHOR_GC_INC))
+        text = text.replace(ANCHOR_GC_INC, ANCHOR_GC_INC + GC_HOOK, 1)
+        if text.count(ANCHOR_GC_IMPL) != 1:
+            raise SystemExit("llama-graph.cpp: build_attn anchor matched %d times"
+                             % text.count(ANCHOR_GC_IMPL))
+        text = text.replace(ANCHOR_GC_IMPL, GC_IMPL + ANCHOR_GC_IMPL, 1)
+    out, n = SITE_RE.subn(SITE_SUB, text)
+    if n != SITES_EXPECTED:
+        raise SystemExit("llama-graph.cpp: rewrote %d attn-out call sites, expected %d"
+                         % (n, SITES_EXPECTED))
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", default=os.path.expanduser("~/src/llama-k1"))
+    ap.add_argument("--backup", default="/tmp/e3tp")
+    ap.add_argument("mode", choices=("apply", "check", "revert", "diff"))
+    a = ap.parse_args()
+
+    root = os.path.abspath(os.path.expanduser(a.root))
+    hp = os.path.join(root, "include", "llama.h")
+    gh = os.path.join(root, "src", "llama-graph.h")
+    gc = os.path.join(root, "src", "llama-graph.cpp")
+    for p in (hp, gh, gc):
+        if not os.path.isfile(p):
+            raise SystemExit("missing %s" % p)
+
+    if a.mode == "check":
+        h, g, c = read(hp), read(gh), read(gc)
+        print("include/llama.h     : hook=%s" % (MARK_HDR in h))
+        print("src/llama-graph.h   : decl=%s" % (MARK_GRAPH in g))
+        print("src/llama-graph.cpp : hook=%s impl=%s sites=%d/%d"
+              % (MARK_GRAPH in c, "struct llama_tp_state" in c,
+                 len(SITE_RE.findall(c)), SITES_EXPECTED))
+        return 0
+
+    os.makedirs(a.backup, exist_ok=True)
+
+    if a.mode == "revert":
+        for dst in ("llama.h", "llama-graph.h", "llama-graph.cpp"):
+            bak = os.path.join(a.backup, dst + ".e3bak")
+            if not os.path.isfile(bak):
+                raise SystemExit("no backup %s" % bak)
+        shutil.copyfile(os.path.join(a.backup, "llama.h.e3bak"), hp)
+        shutil.copyfile(os.path.join(a.backup, "llama-graph.h.e3bak"), gh)
+        shutil.copyfile(os.path.join(a.backup, "llama-graph.cpp.e3bak"), gc)
+        print("reverted from %s" % a.backup)
+        return 0
+
+    h0, g0, c0 = read(hp), read(gh), read(gc)
+    h1, g1, c1 = patch_h(h0), patch_gh(g0), patch_gc(c0)
+
+    if a.mode in ("diff", "apply"):
+        for name, x, y in (("include/llama.h", h0, h1),
+                           ("src/llama-graph.h", g0, g1),
+                           ("src/llama-graph.cpp", c0, c1)):
+            sys.stdout.writelines(difflib.unified_diff(
+                x.splitlines(True), y.splitlines(True), "a/" + name, "b/" + name, n=3))
+    if a.mode == "diff":
+        return 0
+
+    if (h1, g1, c1) == (h0, g0, c0):
+        print("already patched, nothing to do")
+        return 0
+
+    for dst, text in (("llama.h", h0), ("llama-graph.h", g0), ("llama-graph.cpp", c0)):
+        bak = os.path.join(a.backup, dst + ".e3bak")
+        write(bak, text)
+        print("backup %s (sha %s)" % (bak, sha(text)))
+    write(hp, h1)
+    write(gh, g1)
+    write(gc, c1)
+    print("patched: llama.h +%d, llama-graph.h +%d, llama-graph.cpp +%d bytes"
+          % (len(h1) - len(h0), len(g1) - len(g0), len(c1) - len(c0)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
