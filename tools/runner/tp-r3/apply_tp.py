@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply (or check/revert) the R3 tensor-parallel patch to a llama.cpp tree.  v3.
+"""Apply (or check/revert) the R3/R4 tensor-parallel patch to a llama.cpp tree.  v4.
 
 What it does — nothing else:
 
@@ -57,6 +57,30 @@ v3 (round 28) adds one knob and two counters, and nothing else:
           transport's side, which cannot distinguish "the layer did not
           communicate" from "the collective did not run".
 
+v4 (round 29) adds the second split, and it is the one the arithmetic points at:
+
+  moe    split the expert FFN's *intermediate* dimension (n_ff) across ranks.
+         up/gate are cut on their column axis, down on its row axis, so each rank
+         computes n_ff/world columns of every selected expert — about half the
+         expert arithmetic — and one collective after the router weights sums the
+         partial outputs. R3's attention split touched 6.2% of a layer's MAC and
+         could never pay for its collective (round 28 priced one at ~40 us); the
+         MoE block is 75.0% (round 24), so the same 40 us buys ~150 us of
+         arithmetic per layer. This is the measurement of that trade, not a claim
+         about it.
+
+         Not bit-exact, unlike the attention output split: the down projection
+         accumulates over n_ff/world on each rank and the ranks' partials are
+         added afterwards, so the summation order differs (round 22 measured the
+         analogous re-association at 4.4e-09..4.8e-07 relative). The gate is the
+         id vector plus a relative gap against the fp16 tolerance, not byte
+         equality.
+
+         Falls back to the unsliced FFN (and says so in the counters) when the
+         shape is not cuttable — merged gate_up tensor, expert biases, host MoE
+         cache, the amax rescale path — because a silently wrong answer is worse
+         than an unsliced layer.
+
 Why a hook instead of calling the transport here: libllama must not depend on
 tools/roce (ADR-0018 §0.5: the transport is the runner's). The graph asks for a
 collective; the process supplies one. With world == 1, or no hook, the call is
@@ -91,7 +115,9 @@ MARK_HDR = "llama_tp_configure"
 MARK_GRAPH = "build_attn_out_tp"
 MARK_V2 = "E3 R3 v2"
 MARK_V3 = "E3 R3 v3"
+MARK_V4 = "E3 R4 v4"
 MARK_STRIDE = "int                       stride,"
+MARK_MOE_ARG = "int                       moe,"
 
 ANCHOR_H = "            ggml_opt_epoch_callback   callback_eval);\n"
 H_INSERT = """
@@ -113,6 +139,10 @@ H_INSERT = """
     // stride = slice only every stride-th layer (il % stride == 0); 1 = every
     //          layer, 0 = no layer at all (transport up, nothing on the wire).
     //          Skipped layers are the unsliced projection on both ranks.
+    // moe    > 0 splits the expert FFN intermediate dimension instead of (or as
+    //          well as) the attention output: half of n_ff per rank, one
+    //          collective after the router weights. Not bit-exact — see
+    //          apply_tp.py v4.
     // no_comm = negative control: slice the projection but do not communicate,
     // so the answer must come out wrong.
     LLAMA_API void llama_tp_configure(
@@ -121,13 +151,16 @@ H_INSERT = """
             bool                      no_comm,
             int                       mode,
             int                       stride,
+            int                       moe,
             llama_tp_allreduce_fn     fn,
             void                    * user);
 
     // What the graph did, counted where the decision is made: `sliced` layers
-    // issued a collective, `skipped` layers stayed whole (no wire traffic).
-    // Either pointer may be null. Both are per process and cumulative.
-    LLAMA_API void llama_tp_stats(uint64_t * sliced, uint64_t * skipped);
+    // issued a collective, `skipped` layers stayed whole (no wire traffic); the
+    // `moe_*` pair counts the same for the expert FFN split. Any pointer may be
+    // null. All four are per process and cumulative.
+    LLAMA_API void llama_tp_stats(uint64_t * sliced, uint64_t * skipped,
+                                  uint64_t * moe_sliced, uint64_t * moe_skipped);
 """
 
 ANCHOR_GH = """    ggml_tensor * build_lora_mm(
@@ -174,6 +207,7 @@ struct llama_tp_state {
     bool                  no_comm = false;
     int                   mode    = 0;      // 0 = input rows + AllReduce, 1 = output rows + AllGather
     int                   stride  = 1;      // slice il % stride == 0; 0 = no layer at all
+    int                   moe     = 0;      // > 0: also split the expert FFN intermediate dim (R4)
     bool                  debug   = false;  // TP_DEBUG=1: also compute the unsliced product and report the gap
     llama_tp_allreduce_fn fn      = nullptr;
     void                * user    = nullptr;
@@ -185,27 +219,41 @@ static llama_tp_state g_tp;
 // communicate" is a reported number and not an inference from call totals.
 static uint64_t g_tp_sliced  = 0;
 static uint64_t g_tp_skipped = 0;
+// v4 counters for the expert FFN split, same discipline.
+static uint64_t g_tp_moe_sliced   = 0;
+static uint64_t g_tp_moe_skipped  = 0;
+static uint64_t g_tp_moe_nocomm   = 0;
 
-void llama_tp_configure(int world, int rank, bool no_comm, int mode, int stride,
+void llama_tp_configure(int world, int rank, bool no_comm, int mode, int stride, int moe,
                         llama_tp_allreduce_fn fn, void * user) {
     g_tp.world   = world;
     g_tp.rank    = rank;
     g_tp.no_comm = no_comm;
     g_tp.mode    = mode;
     g_tp.stride  = stride;
+    g_tp.moe     = moe;
     g_tp.fn      = fn;
     g_tp.user    = user;
     g_tp.debug   = std::getenv("TP_DEBUG") != nullptr;
     g_tp_sliced  = 0;
     g_tp_skipped = 0;
-    LLAMA_LOG_INFO("%s: TP world=%d rank=%d mode=%d stride=%d no_comm=%d debug=%d hook=%s\n",
-                   __func__, world, rank, mode, stride, (int) no_comm, (int) g_tp.debug,
+    g_tp_moe_sliced  = 0;
+    g_tp_moe_skipped = 0;
+    g_tp_moe_nocomm  = 0;
+    LLAMA_LOG_INFO("%s: TP world=%d rank=%d mode=%d stride=%d moe=%d no_comm=%d debug=%d hook=%s\n",
+                   __func__, world, rank, mode, stride, moe, (int) no_comm, (int) g_tp.debug,
                    fn ? "set" : "null");
 }
 
-void llama_tp_stats(uint64_t * sliced, uint64_t * skipped) {
-    if (sliced  != nullptr) { *sliced  = g_tp_sliced;  }
-    if (skipped != nullptr) { *skipped = g_tp_skipped; }
+void llama_tp_stats(uint64_t * sliced, uint64_t * skipped,
+                    uint64_t * moe_sliced, uint64_t * moe_skipped) {
+    if (sliced     != nullptr) { *sliced     = g_tp_sliced;  }
+    if (skipped    != nullptr) { *skipped    = g_tp_skipped; }
+    // `nocomm` is folded into moe_sliced: a negative-control layer *is* a sliced
+    // layer, it just does not talk, and the caller's "did the split happen" question
+    // should not answer 0 for the very run that proves the split matters.
+    if (moe_sliced  != nullptr) { *moe_sliced  = g_tp_moe_sliced + g_tp_moe_nocomm; }
+    if (moe_skipped != nullptr) { *moe_skipped = g_tp_moe_skipped; }
 }
 
 // The collective keeps the tag pointer for as long as the graph can execute, so
@@ -219,6 +267,24 @@ static const char * llama_tp_tag(int il) {
     while ((int) pool.size() <= il) {
         char buf[64];
         std::snprintf(buf, sizeof(buf), "blk.%d.attn_tp", (int) pool.size());
+        pool.emplace_back(new std::string(buf));
+    }
+    return pool[(size_t) il]->c_str();
+}
+
+// Same contract for the expert FFN collective, and the `moe.` prefix is load
+// bearing: the runner's hook picks AllReduce(SUM) for these tags regardless of
+// --tp-comm, because a partial sum over half of n_ff can only be completed by
+// adding, never by gathering. Keeping the choice in the tag rather than in the
+// hook signature means llama.h did not have to grow a second callback.
+static const char * llama_tp_tag_moe(int il) {
+    static std::vector<std::unique_ptr<std::string>> pool;
+    if (il < 0) {
+        return "moe.blk";
+    }
+    while ((int) pool.size() <= il) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "moe.blk.%d.moe_tp", (int) pool.size());
         pool.emplace_back(new std::string(buf));
     }
     return pool[(size_t) il]->c_str();
@@ -407,6 +473,98 @@ SITE_RE = re.compile(r"(?m)^(\s*)cur = (gctx\.)?build_lora_mm\(wo, cur, wo_s\);$
 SITE_SUB = r"\1cur = \2build_attn_out_tp(wo, cur, wo_s, il);"
 SITES_EXPECTED = 7
 
+# ── v4: the expert FFN split ─────────────────────────────────────────────────
+# Four one-line anchors plus the tail of build_moe_ffn. Every one must match
+# exactly once or the applier refuses: a second match would mean the expert GEMM
+# calls look different from what this patch was written against, and patching the
+# wrong one would produce a graph that runs and answers wrong.
+MOE_ANCHOR_INPUT = "    cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);\n"
+MOE_ANCHOR_UP = ("            up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cached);"
+                 " // [n_ff, n_expert_used, n_tokens]\n")
+MOE_ANCHOR_GATE = ("                cur = build_lora_mm_id(gate_exps, cur, ids, mm_ids, cached);"
+                   " // [n_ff, n_expert_used, n_tokens]\n")
+MOE_ANCHOR_DOWN = ("        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached);"
+                   " // [n_embd, n_expert_used, n_tokens]\n")
+MOE_ANCHOR_OUT = '    cb(moe_out, "ffn_moe_out", il);\n'
+
+MOE_INPUT = r'''    // ─── E3 R4 v4: split the expert FFN's intermediate dimension ─────────────
+    // R3 split the attention output projection, 6.2% of a layer's MAC (round 24
+    // arithmetic); the MoE block is 75.0%. Cutting n_ff puts half of the expert
+    // arithmetic on each rank and costs exactly one collective per MoE layer,
+    // issued after the router weights and the per-token slot sum, on [n_embd,
+    // n_tokens] — the smallest tensor on the path.
+    //
+    // Not bit-exact, and this comment exists so nobody gates it on bytes: every
+    // dot product keeps its terms, but down now accumulates over n_ff/world per
+    // rank and the partials are added afterwards, so the order differs from the
+    // single machine (round 22 measured the analogous re-association at
+    // 4.4e-09..4.8e-07 relative). The gate is the id vector plus a relative gap
+    // against the fp16 tolerance.
+    //
+    // The condition list is the "do not silently lie" list: merged gate_up, expert
+    // biases, the host MoE cache, random-routing benchmarking and the amax rescale
+    // all read tensors that are not "the local half of every expert matrix", so
+    // those fall back to the unsliced FFN and are counted as skipped.
+    bool          tp_moe    = false;
+    ggml_tensor * tp_up_w   = up_exps;
+    ggml_tensor * tp_gate_w = gate_exps;
+    ggml_tensor * tp_down_w = down_exps;
+    if (g_tp.world > 1 && g_tp.fn != nullptr && g_tp.moe > 0 &&
+        up_exps != nullptr && gate_exps != nullptr && down_exps != nullptr &&
+        gate_up_exps == nullptr && up_exps_b == nullptr && gate_exps_b == nullptr &&
+        down_exps_b == nullptr && moe_cache == nullptr && !cparams.moe_random_routing &&
+        !llm_arch_mmid_down_bf16(arch)) {
+        const int64_t n_ff    = up_exps->ne[1];
+        const int64_t n_local = n_ff / g_tp.world;
+        const int64_t lo      = (int64_t) g_tp.rank * n_local;
+        const int64_t blck    = (int64_t) ggml_blck_size(down_exps->type);
+        const bool    cuttable =
+            up_exps->ne[0] == n_embd && gate_exps->ne[0] == n_embd &&
+            gate_exps->ne[1] == n_ff && gate_exps->ne[2] == up_exps->ne[2] &&
+            down_exps->ne[0] == n_ff && down_exps->ne[2] == up_exps->ne[2] &&
+            g_tp.rank >= 0 && g_tp.rank < g_tp.world &&
+            n_local > 0 && blck > 0 && (n_local % blck) == 0;
+        if (cuttable) {
+            // up/gate: dim0 is n_embd, so a row of the second axis is a whole
+            // contiguous row and the offset is plain lo*nb[1]. down: dim0 *is*
+            // n_ff, quantised in blocks, so the byte offset is
+            // ggml_row_size(type, lo) — lo*element_size would be wrong for every
+            // K-quant (the same trap build_attn_out_tp() documents for wo).
+            tp_up_w = ggml_view_3d(ctx0, up_exps, n_embd, n_local, up_exps->ne[2],
+                                   up_exps->nb[1], up_exps->nb[2], (size_t) lo * up_exps->nb[1]);
+            tp_gate_w = ggml_view_3d(ctx0, gate_exps, n_embd, n_local, gate_exps->ne[2],
+                                     gate_exps->nb[1], gate_exps->nb[2], (size_t) lo * gate_exps->nb[1]);
+            tp_down_w = ggml_view_3d(ctx0, down_exps, n_local, down_exps->ne[1], down_exps->ne[2],
+                                     down_exps->nb[1], down_exps->nb[2],
+                                     ggml_row_size(down_exps->type, lo));
+            tp_moe = true;
+        } else {
+            LLAMA_LOG_WARN("%s: blk %d: cannot split expert FFN over %d ranks "
+                           "(n_ff=%lld n_embd=%lld blck=%lld)\n",
+                           __func__, il, g_tp.world, (long long) n_ff,
+                           (long long) n_embd, (long long) blck);
+        }
+    }
+'''
+
+MOE_OUT = r'''    // E3 R4 v4: complete the expert FFN. Each rank summed only its half of n_ff,
+    // so the two partial sums are added here — one collective per MoE layer, after
+    // the router weights (they are applied per slot above, and the sum of scaled
+    // partials equals the scaled sum). With no_comm the half is all the answer
+    // gets, which is the negative control: it must be wrong.
+    if (tp_moe) {
+        if (g_tp.no_comm) {
+            ++g_tp_moe_nocomm;
+        } else {
+            moe_out = g_tp.fn(ctx0, moe_out, llama_tp_tag_moe(il), g_tp.user);
+            ggml_build_forward_expand(gf, moe_out);
+            ++g_tp_moe_sliced;
+        }
+    } else if (g_tp.moe > 0 && g_tp.world > 1) {
+        ++g_tp_moe_skipped;
+    }
+'''
+
 
 def read(p: str) -> str:
     with open(p, "r", encoding="utf-8") as fh:
@@ -423,10 +581,10 @@ def sha(text: str) -> str:
 
 
 def patch_h(text: str) -> str:
-    if MARK_STRIDE in text and MARK_HDR in text:
+    if MARK_MOE_ARG in text and MARK_HDR in text:
         return text
     if MARK_HDR in text:
-        raise SystemExit("llama.h already carries an older hook (no stride argument); "
+        raise SystemExit("llama.h already carries an older hook (no moe argument); "
                          "run `revert` first, then apply")
     if text.count(ANCHOR_H) != 1:
         raise SystemExit("llama.h: anchor matched %d times, refusing to guess"
@@ -443,14 +601,52 @@ def patch_gh(text: str) -> str:
     return text.replace(ANCHOR_GH, ANCHOR_GH + GH_INSERT, 1)
 
 
+def _one(text: str, anchor: str, what: str) -> None:
+    n = text.count(anchor)
+    if n != 1:
+        raise SystemExit("llama-graph.cpp: %s anchor matched %d times, refusing to guess"
+                         % (what, n))
+
+
+def patch_moe(text: str) -> str:
+    """The v4 expert-FFN split: state, three weight views, one tail collective."""
+    if MARK_V4 in text:
+        return text
+    _one(text, MOE_ANCHOR_INPUT, "build_moe_ffn input reshape")
+    text = text.replace(MOE_ANCHOR_INPUT, MOE_INPUT + MOE_ANCHOR_INPUT, 1)
+
+    # The three expert GEMMs keep their arguments, they only stop reading the whole
+    # weight tensor. Naming the pair in a ternary keeps the unsliced path a literal
+    # no-op rather than a second copy of the call.
+    _one(text, MOE_ANCHOR_UP, "up projection")
+    text = text.replace(
+        MOE_ANCHOR_UP,
+        '            up = build_lora_mm_id(tp_moe ? tp_up_w : up_exps, cur, ids, mm_ids, cached);'
+        ' // [n_ff, n_expert_used, n_tokens]  E3 R4 v4\n', 1)
+    _one(text, MOE_ANCHOR_GATE, "gate projection")
+    text = text.replace(
+        MOE_ANCHOR_GATE,
+        '                cur = build_lora_mm_id(tp_moe ? tp_gate_w : gate_exps, cur, ids, mm_ids,'
+        ' cached); // [n_ff, n_expert_used, n_tokens]  E3 R4 v4\n', 1)
+    _one(text, MOE_ANCHOR_DOWN, "down projection")
+    text = text.replace(
+        MOE_ANCHOR_DOWN,
+        '        ggml_tensor * experts = build_lora_mm_id(tp_moe ? tp_down_w : down_exps, cur,'
+        ' ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]  E3 R4 v4\n', 1)
+
+    _one(text, MOE_ANCHOR_OUT, "ffn_moe_out")
+    text = text.replace(MOE_ANCHOR_OUT, MOE_OUT + MOE_ANCHOR_OUT, 1)
+    return text
+
+
 def patch_gc(text: str) -> str:
-    v3 = (MARK_V3 in text and "g_tp.stride" in text and "g_tp_sliced" in text
-          and "ggml_concat(ctx0, padded" in text)
-    if v3:
+    v4 = (MARK_V4 in text and "g_tp.moe" in text and "tp_up_w" in text
+          and "llama_tp_tag_moe" in text)
+    if v4:
         return text
     if "struct llama_tp_state" in text:
         raise SystemExit("llama-graph.cpp already carries an older TP patch "
-                         "(v1 or v2); run `revert` first, then apply")
+                         "(v1/v2/v3); run `revert` first, then apply")
     if MARK_GRAPH not in text:
         if text.count(ANCHOR_GC_INC) != 1:
             raise SystemExit("llama-graph.cpp: include anchor matched %d times"
@@ -464,7 +660,7 @@ def patch_gc(text: str) -> str:
     if n != SITES_EXPECTED:
         raise SystemExit("llama-graph.cpp: rewrote %d attn-out call sites, expected %d"
                          % (n, SITES_EXPECTED))
-    return out
+    return patch_moe(out)
 
 
 def main() -> int:
@@ -484,12 +680,16 @@ def main() -> int:
 
     if a.mode == "check":
         h, g, c = read(hp), read(gh), read(gc)
-        print("include/llama.h     : hook=%s stride_arg=%s stats=%s"
-              % (MARK_HDR in h, MARK_STRIDE in h, "llama_tp_stats" in h))
+        print("include/llama.h     : hook=%s stride_arg=%s moe_arg=%s stats4=%s"
+              % (MARK_HDR in h, MARK_STRIDE in h, MARK_MOE_ARG in h,
+                 "uint64_t * moe_sliced" in h))
         print("src/llama-graph.h   : decl=%s" % (MARK_GRAPH in g))
-        print("src/llama-graph.cpp : hook=%s impl=%s v3=%s sites=%d/%d"
+        print("src/llama-graph.cpp : hook=%s impl=%s v3=%s v4=%s sites=%d/%d moe_views=%d"
               % (MARK_GRAPH in c, "struct llama_tp_state" in c,
-                 MARK_V3 in c and "g_tp.stride" in c, len(SITE_RE.findall(c)), SITES_EXPECTED))
+                 MARK_V3 in c and "g_tp.stride" in c,
+                 MARK_V4 in c and "g_tp.moe" in c and "llama_tp_tag_moe" in c,
+                 len(SITE_RE.findall(c)), SITES_EXPECTED,
+                 c.count("tp_moe ? tp_")))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)

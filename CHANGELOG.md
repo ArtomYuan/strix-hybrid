@@ -7,6 +7,29 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **R4 第一步：切专家 FFN 的中间维，双机第一次比单机快**：`apply_tp.py` **v4** 给
+  `llama_tp_configure()` 加 `moe`，并在 `build_moe_ffn()` 里把 `up_exps`/`gate_exps` 切第二维、
+  `down_exps` 切第一维（每端算 `n_ff/world` 个中间通道，字节偏移用 `ggml_row_size(type, lo)`，
+  K-quant 下 `lo*element_size` 是错的），槽位求和之后插**一次 AllReduce(SUM)**；`llama_tp_stats()` 增
+  `moe_sliced`/`moe_skipped`，`runner --tp-moe 0|1` 驱动、`TP_MOESTAT` 报告。合并 `gate_up`、专家 bias、
+  host MoE cache、`moe_random_routing`、amax 还原路径**整层不切**（记 `moe_skipped`），宁可少省也不静默算错。
+  两端重打补丁并重建：**`libllama 8d45a7a076a23b60` 两端相同**、`runner 1ec93cfc5c09065e`（163,144 B）
+  两端逐字节相同、`LLAMA_ERRORS=0 / LLAMA_WARN=0`；**`libggml-hip` 仍是两份**（`2bcee880…` 83,676,560 B /
+  `38fad2dd…` 83,676,304 B）。实测（olMoE q4_k_m、`--ngl 0`、`-n 16` 贪心、16 线程、`ROCE_MIN_RNR=1`；
+  参考 8 腿、R4 环档 8 腿、其余各 4 腿，读跨腿中位，ms/token）：参考 **7.841**（p99 8.533、126.47 tok/s）、
+  **R4+`ROCE_RX_DEPTH=2` 6.772**（p99 7.701、**142.95 tok/s**）、R4+默认 `ROCE_RX_DEPTH=1` 8.374、
+  `--tp-no-comm`（只算不传）6.374、R3 注意力切片（环档）8.258。三条减法把账算开：`7.841 − 6.374 = 1.467 ms`
+  是切一半 FFN 买到的算力（18.7%，那一臂图里 `calls=0`，与传输无关）、`6.772 − 6.374 = 0.398 ms / 16 = 24.9 µs`
+  是一次集合的价、净账 **−1.069 ms/token（−13.6%）与 +13.0% tok/s**。ids 在 14 条腿里全 `48ed5e045be53d2f`、
+  `RANKS_AGREE=1`、`RANK_LOGITS_BITWISE=1`；logits 与参考 `rel=2.440e-02`（同二进制上的 R3 回归仍是
+  `REF_VS_CLI_BITWISE=1`），**层内差本轮没量到、明写在 `r29-gates.md` §4**；负向对照 ids `7628d6229d89f73f`、
+  `RANKS_AGREE=0`、`rel=8.51e-01`、`calls=0`。**默认接收环会把 R4 变成负收益**：同切片只改
+  `ROCE_RX_DEPTH`，8.374 → 6.772 ms/token；配对日志给出机制——`depth=1` 时每层 **161/207 µs**（16 层均匀、
+  238/240 单边、地板 15 µs），`depth=2` 时 **20/22 µs**（方向消失、地板 5 µs）
+- **`TP_STEPBUDGET` 两轮的坏仪表修好**：`ggml_comm_set_step()` 原本用 `comm->seq` 判断"本步有没有集合"，
+  而 `seq` 只在 `--tp-wait-log` 分支里自增 → 不开 wait log 的腿关不掉任何一步，逐图预算恒空
+  （`decode_graphs=0 / prompt_graph_us=-1`），而同一行 `TP_BUDGET calls=256` 又是对的。新增 `step_calls`
+  无条件自增并改用它，R4 腿上恢复 `decode_graphs=15`
 - **`--tp-stride`：把「每 token 16 次同步」变成输入轴，并量出一次图侧集合算子的价**：`apply_tp.py` v3 给
   `llama_tp_configure()` 加 `stride`，`build_attn_out_tp()` 在切分之前先决定这一层跳不跳（`il % stride != 0`
   或 `stride < 1` 时整层不切——两端各算一次完整投影，与单机**逐位相同**，图里也没有集合算子节点），

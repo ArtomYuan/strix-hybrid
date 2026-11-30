@@ -103,6 +103,13 @@ struct Args {
     // becomes an input axis. The point is to measure what one graph-side
     // collective costs a token — the slope of ms/token against calls/graph.
     int tp_stride = 1;
+    // R4 (round 29): split the expert FFN's intermediate dimension as well. Each
+    // rank computes n_ff/world columns of every selected expert and one collective
+    // per MoE layer sums the partials. R3's attention split is 6.2% of a layer's
+    // MAC (round 24) and could never pay for a ~40 us collective (round 28); the
+    // MoE block is 75.0%, so this is the split whose arithmetic can. Independent of
+    // --tp-stride so the two axes can be measured one at a time.
+    int tp_moe = 0;
     // Pay the first collective's cost before the graph instead of inside it. The
     // first call after model load measured 17-93 ms (round 23) against a 100 ms
     // dead-rail deadline, and 3 of 15 two-rank runs aborted on it. The warm-up is
@@ -164,6 +171,9 @@ void usage(const char * argv0) {
         "                      channels gather, input rows sum)\n"
         "  --tp-stride K       slice only every K-th layer (default 1 = every layer,\n"
         "                      0 = none: transport up, no traffic in the graph)\n"
+        "  --tp-moe 0|1        R4: also split the expert FFN intermediate dimension\n"
+        "                      (default 0). One collective per MoE layer, and the\n"
+        "                      answer is no longer bit-exact against the reference\n"
         "  --tp-warmup N       0 disables the pre-graph warm-up collective (default 1)\n"
         "  --tp-warmup-poll-ms N  deadline for the warm-up only (default 500)\n"
         "  --tp-wait-log FILE  one line per collective: step seq tag bytes us\n"
@@ -246,6 +256,13 @@ Args parse(int argc, char ** argv) {
             if (a.tp_stride < 0) {
                 std::fprintf(stderr, "%s: --tp-stride wants K >= 0, got %d\n",
                              argv[0], a.tp_stride);
+                a.show_help = true;
+            }
+        }
+        else if (k == "--tp-moe" && need_value(i, argc, argv[0])) {
+            a.tp_moe = std::stoi(next());
+            if (a.tp_moe < 0) {
+                std::fprintf(stderr, "%s: --tp-moe wants 0 or 1, got %d\n", argv[0], a.tp_moe);
                 a.show_help = true;
             }
         }
@@ -333,6 +350,14 @@ bool g_tp_gather = true;
 
 ggml_tensor * tp_collective(ggml_context * ctx, ggml_tensor * a, const char * tag, void * user) {
     ggml_comm * comm = static_cast<ggml_comm *>(user);
+    // The expert FFN split hands back a *partial sum* over its half of n_ff, so the
+    // only operation that completes it is addition — a gather under --tp-comm
+    // allgather would concatenate two half-sums and produce nonsense. The tag says
+    // which layer family asked; the choice lives here so llama.h did not need a
+    // second callback and the graph stays ignorant of the transport.
+    if (tag != nullptr && std::strncmp(tag, "moe.", 4) == 0) {
+        return ggml_comm_allreduce_tagged(ctx, a, comm, tag);
+    }
     if (!g_tp_gather) {
         return ggml_comm_allreduce_tagged(ctx, a, comm, tag);
     }
@@ -498,9 +523,9 @@ int main(int argc, char ** argv) {
                     a.tp_world, a.tp_rank, a.tp_role.c_str(), rs.rails_up(),
                     rs.buf_len >> 20, (unsigned long long) (rs.poll_slice_ns / 1000ull),
                     a.tp_no_comm ? 1 : 0, hooks);
-        std::printf("TP_SPLIT axis=%s no_slice=%d comm=%s gather=%d warmup=%d stride=%d\n",
+        std::printf("TP_SPLIT axis=%s no_slice=%d comm=%s gather=%d warmup=%d stride=%d moe=%d\n",
                     a.tp_split.c_str(), a.tp_no_slice ? 1 : 0, a.tp_comm.c_str(),
-                    g_tp_gather ? 1 : 0, a.tp_warmup, a.tp_stride);
+                    g_tp_gather ? 1 : 0, a.tp_warmup, a.tp_stride, a.tp_moe);
         if (!a.tp_wait_log.empty()) {
             // Unbuffered on purpose: a run that dies on a rail deadline still has to
             // leave the calls it made, otherwise the interesting run is the one with
@@ -566,6 +591,7 @@ int main(int argc, char ** argv) {
     const int tp_cfg_world = a.tp_no_slice ? 1 : a.tp_world;
     const int tp_cfg_mode = (a.tp_split == "output") ? 1 : 0;
     llama_tp_configure(tp_cfg_world, a.tp_rank, a.tp_no_comm, tp_cfg_mode, a.tp_stride,
+                       a.tp_moe,
                        tp_on ? tp_collective : nullptr,
                        tp_on ? &g_comm : nullptr);
 
@@ -804,13 +830,24 @@ int main(int argc, char ** argv) {
         // 256 — two shape builds times sixteen layers, sixteen executions of
         // sixteen nodes. The two numbers answering different questions is exactly
         // why both are printed.
-        uint64_t st_sliced = 0, st_skipped = 0;
-        llama_tp_stats(&st_sliced, &st_skipped);
+        uint64_t st_sliced = 0, st_skipped = 0, st_moe_sliced = 0, st_moe_skipped = 0;
+        llama_tp_stats(&st_sliced, &st_skipped, &st_moe_sliced, &st_moe_skipped);
         std::printf("TP_GRAPHSTAT sliced=%llu skipped=%llu layers=%llu stride=%d "
                     "calls=%llu bytes=%llu\n",
                     (unsigned long long) st_sliced, (unsigned long long) st_skipped,
                     (unsigned long long) (st_sliced + st_skipped), a.tp_stride,
                     (unsigned long long) g_comm.calls, (unsigned long long) g_comm.bytes);
+        // The expert-FFN half of the same question (round 29). `layers` here counts
+        // MoE blocks built, not MoE blocks executed: the context builds one graph per
+        // shape and re-executes it, so a value of 32 with 16 MoE layers means the
+        // prompt and decode shapes were both built.
+        std::printf("TP_MOESTAT moe_sliced=%llu moe_skipped=%llu moe_layers=%llu moe=%d "
+                    "calls=%llu calls_per_graph=%.2f\n",
+                    (unsigned long long) st_moe_sliced, (unsigned long long) st_moe_skipped,
+                    (unsigned long long) (st_moe_sliced + st_moe_skipped), a.tp_moe,
+                    (unsigned long long) g_comm.calls,
+                    (step_ms.size() + 1) > 0
+                        ? (double) g_comm.calls / (double) (step_ms.size() + 1) : 0.0);
         if (g_comm.wait_log != nullptr) {
             std::fclose(g_comm.wait_log);
             g_comm.wait_log = nullptr;

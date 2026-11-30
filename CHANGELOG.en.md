@@ -7,6 +7,35 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- **R4's first step: splitting the expert FFN's intermediate dimension makes the two-machine run faster than one
+  machine for the first time**: `apply_tp.py` **v4** adds `moe` to `llama_tp_configure()`, and `build_moe_ffn()`
+  cuts `up_exps`/`gate_exps` on their second axis and `down_exps` on its first, so each rank computes
+  `n_ff/world` intermediate channels (byte offset via `ggml_row_size(type, lo)` — `lo * element_size` is wrong
+  for every K-quant), and inserts **one AllReduce(SUM)** after the per-token slot sum. `llama_tp_stats()` grows
+  `moe_sliced`/`moe_skipped`; `runner --tp-moe 0|1` drives it and `TP_MOESTAT` reports it. Merged `gate_up`,
+  expert biases, the host MoE cache, `moe_random_routing` and the amax rescale path leave the **whole layer
+  unsplit** (counted as `moe_skipped`) — a silently wrong answer is worse than an unsplit layer. Both ends
+  repatched and rebuilt: **`libllama 8d45a7a076a23b60` on both ends**, `runner 1ec93cfc5c09065e` (163,144 B)
+  byte-identical, `LLAMA_ERRORS=0 / LLAMA_WARN=0`; **`libggml-hip` is still two binaries** (`2bcee880…`
+  83,676,560 B / `38fad2dd…` 83,676,304 B). Measured (olMoE q4_k_m, `--ngl 0`, `-n 16` greedy, 16 threads,
+  `ROCE_MIN_RNR=1`; 8 reference legs, 8 ring-enabled R4 legs, 4 for the others; median across legs, ms/token):
+  reference **7.841** (p99 8.533, 126.47 tok/s), **R4 + `ROCE_RX_DEPTH=2` 6.772** (p99 7.701, **142.95 tok/s**),
+  R4 with the default `ROCE_RX_DEPTH=1` 8.374, `--tp-no-comm` (compute only) 6.374, R3's attention split with
+  the ring 8.258. Three subtractions open the books: `7.841 - 6.374 = 1.467 ms` is what halving the FFN buys
+  (18.7%, and that arm has `calls=0`, so it is not transport), `6.772 - 6.374 = 0.398 ms / 16 = 24.9 µs` is one
+  collective, and the net is **-1.069 ms/token (-13.6%) with +13.0% tok/s**. Ids are `48ed5e045be53d2f` on all
+  fourteen legs with `RANKS_AGREE=1` and `RANK_LOGITS_BITWISE=1`; logits sit at `rel=2.440e-02` against the
+  reference (R3's regression on the same binary is still `REF_VS_CLI_BITWISE=1`), and **the in-layer gap was not
+  measured this round — stated in `r29-gates.md` §4 rather than implied**. The negative control gives ids
+  `7628d6229d89f73f`, `RANKS_AGREE=0`, `rel=8.51e-01`, `calls=0`. **The default receive ring turns R4 into a
+  loss**: same slice, only `ROCE_RX_DEPTH` changed, 8.374 -> 6.772 ms/token; the paired logs give the mechanism —
+  at depth 1 every layer costs **161/207 µs** (uniform over the sixteen layers, one-sided in 238 of 240 pairs,
+  15 µs floor), at depth 2 **20/22 µs** (direction gone, 5 µs floor)
+- **A two-round-old broken instrument fixed**: `ggml_comm_set_step()` decided "did this step call anything?" from
+  `comm->seq`, which only advances inside the `--tp-wait-log` branch, so runs without a wait log closed no step
+  and the per-graph budget stayed empty (`decode_graphs=0 / prompt_graph_us=-1`) while `TP_BUDGET calls=256` on
+  the same line was right. A new `step_calls`, incremented unconditionally, restores `decode_graphs=15` on the
+  R4 legs
 - **`--tp-stride`: the count of per-token synchronisations becomes an input axis, and the price of one graph-side
   collective is measured**: `apply_tp.py` v3 adds `stride` to `llama_tp_configure()`, and
   `build_attn_out_tp()` decides *before* splitting (a layer with `il % stride != 0`, or any layer when

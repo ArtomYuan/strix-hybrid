@@ -130,6 +130,14 @@ struct ggml_comm {
     std::FILE * wait_log = nullptr;
     int64_t step = 0;
     int64_t seq = 0;
+    // Round 29: per-step call count, kept whether or not the wait log is open.
+    // `seq` cannot do this job — it is only incremented inside the wait-log branch
+    // of account(), so on a run without --tp-wait-log it stays 0 and set_step()
+    // concluded "nothing happened this step" and closed nothing. TP_STEPBUDGET then
+    // printed decode_graphs=0 / prompt_graph_us=-1 for two rounds (r27-time-d1/d2,
+    // all of round 28) while TP_BUDGET on the same line showed calls=256. A counter
+    // that only moves when a debug file is open is not a counter.
+    int64_t step_calls = 0;
 
     // Round 26: the arrival side of the same pair. Round 25 measured *how long*
     // each rank's call took and paired the two, which says who waited; it cannot

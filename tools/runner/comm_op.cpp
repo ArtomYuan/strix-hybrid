@@ -97,6 +97,7 @@ void account(struct ggml_comm * comm, int idx, size_t bytes, int64_t t_entry, in
     const bool have_row = idx >= 0 && static_cast<size_t>(idx) < comm->stats.size();
     // Per-graph budget sample, kept whether or not the wait log is open.
     comm->step_us += us;
+    comm->step_calls++;
     if (comm->wait_log != nullptr) {
         // (step, seq) is the pairing key across ranks: both ends build the same
         // graph, so call number k of step s is the same node on either side. The
@@ -375,12 +376,17 @@ void ggml_comm_set_step(struct ggml_comm * comm, int64_t step) {
     // Close the step that just ran. A step with no collective (a graph that took the
     // unsliced path, or a reference run) must not enter the table as a zero: that
     // would drag the per-graph p50 down with graphs that never used the wire.
-    if (comm->seq > 0) {
+    //
+    // The test is `step_calls`, not `seq` (round 29 fix): `seq` only advances inside
+    // the wait-log branch, so every run without --tp-wait-log silently closed
+    // nothing and reported decode_graphs=0 for two rounds.
+    if (comm->step_calls > 0) {
         comm->step_totals.emplace_back(comm->step, comm->step_us);
     }
     comm->step = step;
     comm->seq = 0;
     comm->step_us = 0;
+    comm->step_calls = 0;
     // Stamped here, before the graph is built: the wait log's entry column then
     // covers graph construction plus every node ahead of the collective.
     comm->step_origin_us = ggml_time_us();

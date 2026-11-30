@@ -1510,3 +1510,87 @@ extra synchronisation buy compute*, not removing synchronisations.
 **10. Scope.** Every number above is a CPU-backend measurement (`--ngl 0`); `libggml-hip` still differs between
 the two boxes. Per-leg p99 is the 15th of 15 decode samples (the sample count travels with every figure), so
 p99 columns are "the worst step of that leg", not a percentile of thousands.
+
+## Addendum 25 — R4's first step: splitting the expert FFN's intermediate dimension is the first split that pays (2026-11-30, round 29)
+
+**1. Addendum 24 priced the sync; this addendum spends it on compute.** R3 split the attention output
+projection, which is 6.2% of a layer's MAC, and paid one collective per layer for it — a trade that cannot
+close. The MoE block is 75.0% of the same layer (round 24 arithmetic), so the same collective now buys about
+half of the expert arithmetic per rank. `apply_tp.py` v4 cuts the expert FFN's **intermediate** dimension:
+`up_exps`/`gate_exps` are `[n_embd, n_ff, n_expert]` and are cut on their second axis, `down_exps` is
+`[n_ff, n_embd, n_expert]` and is cut on its first, so each rank computes `n_ff/world` columns of *every*
+selected expert, and **one AllReduce(SUM) per MoE layer**, issued after the router weights and the per-token
+slot sum, completes the answer on an `[n_embd, n_tokens]` tensor. For olMoE the local half is 512 of 1024
+channels, which is a whole number of q4_K blocks, so the row offset is `ggml_row_size(type, lo)` and not
+`lo * element_size` — the same trap the attention split documents for `wo`.
+
+**2. It is deliberately not bit-exact, and the gate says so.** The down projection now accumulates over half
+of the intermediate channels per rank and the two partial sums are added afterwards, so the summation order
+differs from the single machine. The criterion is therefore the **id vector** plus a relative gap — round 29
+measured `rel = 2.440e-02` on the exported logits (`max_abs 0.5138` against `scale 21.06`, `ndiff 804862` of
+`804864`), a value that is **identical to the last digit across fourteen legs** because the split is
+deterministic. Demanding byte equality here would be a false gate; accepting "both ranks agree" would be the
+appendix-8 trap, so the negative control carries that job.
+
+**3. How to read 2.44e-02 without lying about it.** The same binary's attention split stays byte-identical to
+the reference (`REF_VS_CLI_BITWISE=1`, `rel=0.000e+00`, four legs), so the divergence is caused by the expert
+split and not by the harness. Its magnitude has a precedent: round 23 measured 4.8e-07 **in-layer** for the
+re-associated attention split and still 1.9e-02 end-to-end, because router gain drifts amplify small
+differences (1e-06 at layer 1 to 6e-03 at layer 15). The ids survive here for a measurable reason, not by
+luck: the top-1 logit moves by at most 0.09 across the sixteen steps and every margin stays positive, the
+tightest step included (0.0654 reference vs 0.0579 split). **Gap, stated openly:** `TP_DEBUG`'s probe only
+covers `build_attn_out_tp`, so this round has **no in-layer number for the MoE path**; that is the first item
+of the next round rather than a number this addendum pretends to have.
+
+**4. The result: the first split that beats the single machine.** olMoE `q4_k_m`, `--ngl 0`, `-n 16` greedy,
+16 threads, `ROCE_MIN_RNR=1`; per-leg p50 in ms/token, medians across legs:
+
+| arm | legs | p50 median | p99 median | tok/s median | collectives/run |
+|:--|--:|--:|--:|--:|--:|
+| reference (world=1) | 8 | **7.841** | 8.533 | 126.47 | 0 |
+| R4 split, `ROCE_RX_DEPTH=2` | 8 | **6.772** | 7.701 | **142.95** | 256 |
+| R4 split, `ROCE_RX_DEPTH=1` (default) | 4 | 8.374 | 9.923 | 117.90 | 256 |
+| R4 split, `--tp-no-comm` (compute only) | 4 | **6.374** | 7.071 | 154.09 | 0 |
+| R3 attention split, depth 2 | 4 | 8.258 | 9.853 | 119.21 | 256 |
+
+Three subtractions make the round's arithmetic (all from the table): `7.841 - 6.374 = 1.467 ms/token` is what
+halving the FFN buys (18.7%), and that arm has **no collective in the graph at all**, so the saving is not
+transport; `6.772 - 6.374 = 0.398 ms / 16 = 24.9 µs` per collective is what it costs, matching the paired wait;
+the net is **-1.069 ms/token (-13.6%) and +13.0% tok/s**. R3 on the same binary is still `+0.417 ms` and saves
+an upper bound of ~0.5 ms, so its direction is unchanged — the recessive split was the axis, not the two
+machines.
+
+**5. The receive ring is not an optimisation here, it is the difference between winning and losing.** Same
+slice, same binary, same model, only `ROCE_RX_DEPTH`: **8.374 -> 6.772 ms/token**. The per-call wait log says
+why. At the default depth every MoE collective costs **161 µs (rank 0) / 207 µs (rank 1)**, uniformly over all
+sixteen layers (134–247 µs, so it is not one outlier), against a 15 µs floor, and the direction is one-sided:
+**238 of 240 pairs have rank 1 slower** by 30–68 µs. With the pre-posted ring the same calls cost **20 / 22 µs**
+against a 5 µs floor, and the direction dissolves (106:129, median difference -2 µs). Round 26 measured the
+opposite on the `wo` collective — direction flipping between legs, no stable bias — and the difference between
+the two placements is exactly the compute in front of the collective: the MoE FFN is ~3x the attention block,
+so a small arrival difference is amplified into "the receiver has not posted yet", which then eats the
+RNR-plus-poll-sleep quantum. This is the receive side again, not the wire, and it confirms addendum 23 from a
+second placement.
+
+**6. A broken instrument, fixed while it was in the way.** `TP_STEPBUDGET` printed
+`decode_graphs=0 / prompt_graph_us=-1` from round 27 through round 28 for every leg. The cause is not the
+budget arithmetic: `ggml_comm_set_step()` decided "did this step call anything?" from `comm->seq`, and `seq`
+only advances inside the `--tp-wait-log` branch of `account()`. Runs without a wait log therefore closed no
+step at all, while `TP_BUDGET calls=256` on the same line was correct. Round 29 adds `step_calls`, incremented
+unconditionally, and the per-graph budget is back (`decode_graphs=15` on every R4 leg, `0` on the compute-only
+arm where zero calls really did happen). A counter that only moves when a debug file is open is not a counter.
+
+**7. One transport failure, recorded without a story.** The first R3 leg of the round died at the warm-up:
+`COMM_WARM kind=allgather bytes=4096 us=675183 rc=1`, `wait_one failed on rail enp101s0d1 (idx 1): local
+length error`, then `COMM_FAIL tag=blk.0.attn_tp ... Work Request Flushed Error` on one end and `remote invalid
+request error` on the other, `CLI_RC=134`. The identical command passed a minute later with logits
+byte-identical to the reference. It is filed as "1 of 4 R3 legs failed at the start" — the same class round 23
+recorded (3 of 15) — with no attribution, because one occurrence cannot separate a stale QP from a scheduling
+artefact. The leg after it also ran 40% slow (11.599 ms/token), which is the other half of the lesson: legs in
+one round are not homogeneous, and medians only save you when there are enough of them.
+
+**8. Scope.** Everything above is a CPU-backend measurement (`--ngl 0`). `libllama` is now
+`8d45a7a076a23b60` on **both** ends and `runner` is `1ec93cfc5c09065e` (163,144 B) byte-identical on both,
+but **`libggml-hip` is still two binaries** (`2bcee8809ad3b5c6` 83,676,560 B vs `38fad2dda36a2d9e`
+83,676,304 B) — unchanged from rounds 22–28, so no accelerator-side claim is made. Per-leg p99 is the worst of
+fifteen decode samples, not a percentile of thousands.
