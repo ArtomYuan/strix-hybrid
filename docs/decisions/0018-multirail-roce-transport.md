@@ -2026,3 +2026,63 @@ dimension is a fixed `n_tokens x n_expert_used` shape, so a rank either computes
 exactly 0.0f (v6), or it would have to compact dynamically. Arithmetic per rank therefore cannot be reduced
 by that route; it is reduced by cutting the intermediate dimension, which is what v4 does and what v8 is
 trying to make free of residency.
+
+## 33. Addendum 33 — the null call was the collective hook, and R4 now holds both axes on one arm (2026-11-30, round 36)
+
+**1. What Addendum 32 got wrong.** It reported the v8 crash as "after `load_all_data()` returns and
+before the runner's first post-load sample" and listed three candidates, all of them in the loader.
+The model loaded fine. The crash is inside `llama_init_from_model()`, in the reserve graph that the
+context constructor builds before the runner installs anything of its own, and it is a **jump to
+address 0** — `rip=(nil)` in the interrupted context — not a null-ish load.
+
+**2. How it was named without a debugger.** Neither host has gdb or lldb and the shipped `libllama`
+is a Release build. `backtrace()` from inside a `SIGSEGV` handler is not a tool here: it returned
+two frames, the handler and the libc trampoline, because unwinding stops at the signal frame. What
+works is a `SA_SIGINFO` handler that reads `REG_RIP` out of the `ucontext_t` (and `dladdr`s it), plus
+one `LLAMA_LOG_WARN` per step of the path: `CTXSTAGE` in `llama-context.cpp` and `CTXSTAGE2` in
+`llama-model.cpp` / the head of `build_moe_ffn`. The trail stopped one line after
+`CTXSTAGE2 moe_ffn il=0 … up=[2048,512,64] gate=[2048,512,64] down=[512,2048,64]`, which also proved
+the loader had produced exactly the shapes v8 intended. Rule for the next crash of this kind: get the
+RIP first, then print milestones; three hypotheses about a frame one has never seen cost a round.
+
+**3. The cause and the fix (v11).** `--tp-shard-nff` configures the shard *before* the load — that is
+its whole point — but `g_tp.fn`, the collective hook, is only installed after
+`llama_init_from_model()` returns. v8's graph branch was `g_tp_shard.axis == 2`, so the reserve graph
+took the half-tensor path and then ran `moe_out = g_tp.fn(ctx0, moe_out, …)` with a null hook. v4's
+condition had always carried `g_tp.fn != nullptr`; v8's copy dropped it. The condition is now
+`g_tp_shard.axis == 2 && g_tp.world > 1 && g_tp.fn != nullptr`. This is not a workaround: a reserve
+graph sizes buffers and never executes, and because a load-time half satisfies
+`up->ne[1] == down->ne[0]`, the plain whole-arithmetic path still type-checks there while the decode
+graph takes the half path. The permanent rule for every later shard axis: **a load-time half may arm
+the graph's arithmetic, never the graph's transport.**
+
+**4. R4's claim now has one arm behind it.** Same prompt, greedy `-n 16`, olMoE `q4_k_m`, 3 legs per
+TP arm on the GPU backend, third leg identical in all of them:
+
+| arm | p50 ms/tok | tok/s | VRAM per rank |
+|:--|--:|--:|--:|
+| single machine, `--ngl 99` | 4.973–4.980 | 183.2–184.8 | 4299.2 MiB |
+| `moe` (v4 graph view) | 4.931–4.947 | 177.4–178.3 | 4299.2 MiB |
+| `moeshard` (v6 expert shard) | 6.280–6.307 | 141.7–142.2 | 2439.2 MiB |
+| `nff` (v8 n_ff shard) | **4.624–4.675** | **184.9–189.1** | **2439.2 MiB** |
+
+Half the resident expert bytes and *more* than `moe`'s arithmetic at the same time: −1860.0 MiB
+against `moe`, −0.30 ms on the median step and +4.2…6.4% tok/s against `moe`, −1.65 ms / +30% against
+`moeshard`, and not slower than the single machine. `ids 48ed5e045be53d2f` on all 13 correct legs
+equals both single-machine references, `RANKS_AGREE=1`, and the `--tp-no-comm` control still produces
+two different id vectors with `calls=0`. The v8 arm's `rel=2.949e-02` is the same re-association v4
+shows, not a regression.
+
+**5. What "each end holds only its half" measures on each backend.** On the GPU backend it is a
+device number (4299.2 → 2439.2 MiB) and **VmRSS cannot see it**: all four GPU arms land within 8 MB of
+each other at `after_load`. On the CPU backend the same arm is visible in `/proc/self/status`:
+2,580,432 kB per rank versus 4,477,068 kB for the single machine, i.e. **−1.81 GiB (−42.4%) per rank**,
+with the gate still passed — and the CPU-backend TP arm is a positive result for the first time
+(6.042 vs 7.631 ms/token, 159.6 vs 130.6 tok/s). Both readings belong next to the VRAM number; quoting
+only one of them would be picking the flattering half of the evidence.
+
+**6. The metric gap this exposes.** `weights_bytes_loaded` counts **sharded tensors only**, so
+`moeshard` and `nff` report the same 1,950,351,360 B while holding it in different tensors (32 of 64
+experts versus half of every expert's intermediate dimension). The axis field has to be read with the
+number, and a leg cannot say "this rank loaded 2.26 of 4.21 GB" without inferring it. A total-bytes
+counter in the loader is the next instrument, not a rewrite of this one.

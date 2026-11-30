@@ -7,6 +7,37 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- **One arm now holds both of R4's axes: `--tp-shard-nff` runs on the GPU backend (round 36, 3 legs per arm)**:
+  the load-time half of the intermediate dimension (v8) completes for the first time. Same
+  `runner d98b02a836c132e1` (172,552 B) and `libllama 767f729aef96db4a` (6,075,072 B) on both ends,
+  byte-identical; `libggml-hip` is still the pair Addendum 31 judged (this round does not touch
+  `ggml-hip/` and does not relink it). p50 ms/token (p99 / tok/s / VRAM after_load): single machine
+  **4.980/4.979/4.973** (10.157/10.268/9.664, 183.6/183.2/184.8, 4299.2 MiB); `moe` (v4 graph view)
+  **4.931/4.934/4.947** (11.032/11.449/10.632, 177.4/178.3/177.9, 4299.2); `moeshard` (v6 expert axis)
+  **6.295/6.280/6.307** (12.514/12.936/12.471, 141.7/142.0/142.2, 2439.2); **`nff` (v8 n_ff axis)
+  4.629/4.675/4.624** (11.601/10.985/10.232, 184.9/187.1/189.1, **2439.2**). Against `moe`: p50 −0.30 ms
+  (−6.2%), tok/s +4.2…6.4%, **−1860.0 MiB per rank**; against the single machine: p50 −0.35 ms, tok/s
+  +1.5…2.9%; against `moeshard`: p50 −1.65 ms (−26%), tok/s +30…33%, same residency. All 13 correct legs
+  print ids `48ed5e045be53d2f` (= the single-machine GPU and CPU references), `RANKS_AGREE=1`,
+  `RANK_LOGITS_BITWISE=1`, 0 error lines; `rel=2.949e-02` is the v4/v8 re-association, not a failure.
+  Negative control, 2 legs (`--tp-shard-nff 1 --tp-no-comm`): cli `800dd82cc4188b83` /
+  srv `cab95a059f730597`, `RANKS_AGREE=0`, `calls=0`, p50 3.93.
+- **RSS accounting at five points, including a negative result**: `MEMSTAT` gained an `after_model_load`
+  sample; every point reads `/proc/self/status`. On the GPU backend `after_load` is 409,520 (`ref`) /
+  416,168 (`moe`) / 415,916 (`moeshard`) / 417,392 kB (`nff`) — **all four within 8 MB, so VmRSS cannot see
+  the 1860 MiB difference** (the weights are in device memory); `nff` is 4 MB higher at `after_model_load`
+  because `--load-mode none` assembles its halves through host buffers, and that gap is gone by
+  `after_load`. On the CPU backend the same question has a clean answer: `nff` reaches **2,580,432 kB per
+  rank** against **4,477,068 kB** for the single machine, i.e. **−1,896,636 kB (−1.81 GiB, −42.4%) per
+  rank**, ids unchanged — and the CPU-backend TP arm is a positive result for the first time
+  (6.042 vs 7.631 ms/token, 159.6 vs 130.6 tok/s).
+- **Fault-localisation instrumentation (round 36)**: `runner` installs a `SA_SIGINFO` handler that prints
+  the interrupted context's `si_addr`/`RIP`/`dladdr` result and scans the interrupted stack (a
+  `backtrace()` from inside a signal handler yields two frames — the handler and the libc trampoline —
+  which is written into the comment so nobody tries it again); `STAGE` marks the load and the context
+  creation; `apply_tp.py` **v9** adds eight `CTXSTAGE` milestones to `llama-context.cpp` and **v10** adds
+  four to `llama-model.cpp` plus the three expert tensors' `ne[]` at the head of `build_moe_ffn`. Together
+  they move the fault from "somewhere during the load" to "the first statement of `build_moe_ffn`".
 - **`apply_tp.py` v8: the n_ff half moved into the load (wired, verified on the bytes, dies at the end of
   the load)**: the new `--tp-shard-nff 1` makes the loader read only this rank's half of the intermediate
   dimension — `ffn_up_exps`/`ffn_gate_exps` cut dim 1 (one contiguous run per expert, one `seek`+`read_raw`),
@@ -690,6 +721,25 @@
   missing shard does not exist in the publisher's manifest at all.
 
 ### Fixed
+- **v8's null pointer was the collective hook (round 36, fixed by one line in v11)**: all three
+  candidates round 35 listed (a stale `nb[]` on `ggml_dup_tensor()`, the k1 fork's post-load hooks,
+  the `size_data/size_done` bookkeeping) are **wrong**. What it was: the interrupted context's
+  `rip=(nil)`, i.e. a **jump to address 0**, not a null data read; `STAGE model_load_ok` plus
+  `MEMSTAT after_model_load` (VmRSS 372,496 kB) show the **model loaded fine** and the fault is inside
+  `llama_init_from_model()` → `resolve_fused_ops()` → `graph_reserve(1,1,1,…)` →
+  `model.build_graph()` → `build_moe_ffn` of **layer 0**. Cause: v8's
+  `const bool tp_pre = g_tp_shard.axis == 2;` **dropped `g_tp.fn != nullptr`**, and the shard is
+  configured before the load while the collective hook is only installed after
+  `llama_init_from_model()` returns — so the reserve graph took the "half tensors are in place"
+  branch and then executed `g_tp.fn(...)` on a null pointer (v4's condition always carried that
+  check; v8's copy lost it). Fix: `axis == 2 && g_tp.world > 1 && g_tp.fn != nullptr`. A reserve
+  graph only sizes buffers and never runs, and a load-time half satisfies
+  `up->ne[1] == down->ne[0]`, so the whole-arithmetic path there is correct as well as safe.
+  **Rule**: a load-time half may arm the graph's arithmetic, never the graph's transport. Two
+  applier bugs were fixed on the way: `patch_v8_h()` left no marker in `llama.h` (a second `apply`
+  died with "v8 memstat declaration matched 0 times"), and `auto * gf = model.build_graph(gparams);`
+  occurs twice in `llama-context.cpp` (the milestone anchor now carries the two preceding
+  statements). ADR-0018 addendum 33, `e3/artifacts/r36-gates.md` section 1.
 - **R4 v6's routing mask read a strided view as a packed tensor** (round 32's `rel=1.052`,
   ids `b3bc34ea…`): `selected_experts` is a `ggml_view_4d()` whose rows are 256 B apart while it holds only 8
   ids per token, so v6's linear walk read another token's ids whenever `n_tokens > 1`; the prompt graph is the

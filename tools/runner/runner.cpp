@@ -40,6 +40,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +48,10 @@
 #include <string>
 #include <unistd.h>
 #include <vector>
+
+#include <execinfo.h>
+#include <dlfcn.h>
+#include <ucontext.h>
 
 namespace {
 
@@ -583,7 +588,102 @@ static void tp_probe(roce::RailSet & rs, int n, size_t bytes, const std::vector<
 
 }  // namespace
 
+// ── crash location without a debugger ────────────────────────────────────────
+// Neither end has gdb or lldb, and the shipped libllama is a Release build, so a
+// SIGSEGV only ever produced "si_addr=NULL" from strace and no frame.
+//
+// First attempt was backtrace() from the handler. That is useless here and the log
+// proves it: frames=2, the first one being fault_backtrace() itself and the second
+// the signal trampoline — unwinding stops at the signal frame, so the faulting
+// frame is never seen. What does work is to read the interrupted context the
+// kernel hands over (SA_SIGINFO): RIP is the faulting instruction's address, and
+// dladdr() turns it into module+offset, which addr2line resolves even without
+// debug info (the symbol table is intact). As a second signal, the same handler
+// scans the interrupted stack for pointers into our own text segments — with -O2
+// there is no frame-pointer chain, but a return address is still on the stack
+// somewhere, and a handful of candidates is enough to see which call path it was.
+void fault_backtrace(int sig, siginfo_t * si, void * uc) {
+    ucontext_t * c = (ucontext_t *) uc;
+    void * rip = nullptr;
+    void * rsp = nullptr;
+    void * rbp = nullptr;
+#if defined(__x86_64__)
+    if (c != nullptr) {
+        rip = (void *) (uintptr_t) c->uc_mcontext.gregs[REG_RIP];
+        rsp = (void *) (uintptr_t) c->uc_mcontext.gregs[REG_RSP];
+        rbp = (void *) (uintptr_t) c->uc_mcontext.gregs[REG_RBP];
+    }
+#endif
+    Dl_info di;
+    std::memset(&di, 0, sizeof(di));
+    const bool have_sym = rip != nullptr && dladdr(rip, &di) != 0;
+    std::fprintf(stderr,
+                 "FAULT sig=%d si_addr=%p rip=%p module=%s base=%p off=0x%llx sym=%s "
+                 "rsp=%p rbp=%p\n",
+                 sig, si != nullptr ? si->si_addr : nullptr, rip,
+                 have_sym ? (di.dli_fname ? di.dli_fname : "?") : "?",
+                 have_sym ? di.dli_fbase : nullptr,
+                 have_sym ? (unsigned long long) ((uintptr_t) rip - (uintptr_t) di.dli_fbase) : 0ULL,
+                 have_sym && di.dli_sname ? di.dli_sname : "?",
+                 rsp, rbp);
+    std::fflush(stderr);
+
+    // Stack scan: any 8-byte word in the faulting thread's stack that points into
+    // the text segment of the runner or of a llama/ggml library, printed as
+    // module+offset. Crude, but readable after the fact with addr2line.
+    struct region { uintptr_t lo, hi; char name[96]; };
+    static region regions[16];
+    int nreg = 0;
+    if (FILE * maps = std::fopen("/proc/self/maps", "r")) {
+        char line[512];
+        while (nreg < 16 && std::fgets(line, sizeof(line), maps) != nullptr) {
+            unsigned long lo = 0, hi = 0;
+            char perms[8] = {0};
+            char path[256] = {0};
+            if (std::sscanf(line, "%lx-%lx %7s %*s %*s %*s %255s", &lo, &hi, perms, path) < 3) {
+                continue;
+            }
+            if (perms[2] != 'x') {  // not executable
+                continue;
+            }
+            const char * slash = std::strrchr(path, '/');
+            const char * base = slash ? slash + 1 : path;
+            if (std::strstr(base, "runner") == nullptr && std::strstr(base, "llama") == nullptr &&
+                std::strstr(base, "ggml") == nullptr) {
+                continue;
+            }
+            std::snprintf(regions[nreg].name, sizeof(regions[nreg].name), "%s", base);
+            regions[nreg].lo = lo;
+            regions[nreg].hi = hi;
+            ++nreg;
+        }
+        std::fclose(maps);
+    }
+    if (rsp != nullptr) {
+        const uintptr_t * p = (const uintptr_t *) rsp;
+        for (int i = 0; i < 8192; ++i) {  // 64 KiB of stack
+            const uintptr_t v = p[i];
+            for (int r = 0; r < nreg; ++r) {
+                if (v >= regions[r].lo && v < regions[r].hi) {
+                    std::fprintf(stderr, "SCAN w=%d %s+0x%llx\n", i, regions[r].name,
+                                 (unsigned long long) (v - regions[r].lo));
+                }
+            }
+        }
+    }
+    std::fflush(stderr);
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+
 int main(int argc, char ** argv) {
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = fault_backtrace;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGABRT, &sa, nullptr);
+    sigaction(SIGBUS,  &sa, nullptr);
     const Args a = parse(argc, argv);
     if (a.show_help) {
         usage(argv[0]);
@@ -691,6 +791,10 @@ int main(int argc, char ** argv) {
     // after_load number cannot be attributed (round 34 found 3.4 GiB "used" even
     // with --ngl 0, where no weight is a VRAM buffer).
     vramstat("before_load");
+    // Same point, process side: R4 v8's crash sits somewhere between this line and
+    // the after_load pair, so both ends of the interval have to be sampled or the
+    // interval cannot be told apart from "the load never moved RSS".
+    memstat("before_load");
 
     // v6 has to be configured before the load: the loader decides per tensor
     // whether to create the full expert matrix or only this rank's half. v8 reuses
@@ -712,12 +816,17 @@ int main(int argc, char ** argv) {
     }
     std::printf("LOAD_MODE_PARAM %s\n", llama_load_mode_name(mp.load_mode));
 
+    std::printf("STAGE model_load_begin\n");
+    std::fflush(stdout);
     llama_model * model = llama_model_load_from_file(a.model.c_str(), mp);
+    std::printf("STAGE model_load_ok next=ctx_init\n");
+    std::fflush(stdout);
     if (!model) {
         std::fprintf(stderr, "runner: failed to load %s\n", a.model.c_str());
         llama_backend_free();
         return 1;
     }
+    memstat("after_model_load");
 
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = (uint32_t) a.n_ctx;
@@ -728,6 +837,8 @@ int main(int argc, char ** argv) {
     cp.no_perf = true;
 
     llama_context * ctx = llama_init_from_model(model, cp);
+    std::printf("STAGE ctx_init_ok\n");
+    std::fflush(stdout);
     if (!ctx) {
         std::fprintf(stderr, "runner: llama_init_from_model failed\n");
         llama_model_free(model);

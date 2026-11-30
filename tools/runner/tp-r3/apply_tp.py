@@ -918,7 +918,17 @@ V8_MOE = r'''    // ─── E3 R4 v8: the local half is already in memory ─�
     // router's slot cache/bias/merged-gate conditions did not change (they decide
     // whether "the tensor is the local half" is even meaningful), and that this
     // layer's shapes are consistent with a split tensor (up->ne[1] == down->ne[0]).
-    const bool tp_pre = g_tp_shard.axis == 2;
+    //
+    // The `world > 1 && fn != nullptr` half of this condition is not decoration
+    // (round 36): the context constructor builds a reserve graph BEFORE the runner
+    // calls llama_tp_configure(), so the shard is on (axis == 2, set before the
+    // load) while the collective hook is still null. The version without it built
+    // the half-tensor path in that graph and then called g_tp.fn(...) — a jump
+    // through a null function pointer (rip = 0 in the fault record). A reserve
+    // graph only sizes buffers and never runs, so falling back to whole arithmetic
+    // there is correct as well as safe: with half tensors up->ne1 == down->ne0, so
+    // the plain GEMMs still type-check.
+    const bool tp_pre = g_tp_shard.axis == 2 && g_tp.world > 1 && g_tp.fn != nullptr;
     if (tp_pre) {
         if (g_tp.moe > 0) {
             LLAMA_LOG_WARN("%s: blk %d: --tp-moe and --tp-shard-nff are both on; the "
@@ -1222,7 +1232,12 @@ V8_RANGES_NEW = """        const tp_shard * tp_sh = tp_shard_find(ggml_get_name(
 
 def patch_v8_h(text: str) -> str:
     """llama.h: the wider memstat plus the two new shard queries."""
-    if MARK_V8 in text:
+    # The v8 replacement text carries no marker comment (it is a declaration block),
+    # so `MARK_V8 in text` is not true on an already-patched header and a second
+    # `apply` used to die with "matched 0 times". Round 36 hit that: the header was
+    # patched by round 35, the applier was the same, and only an added v9 step made
+    # anyone re-run it. Detect the new signature instead — it is unique to v8.
+    if MARK_V8 in text or "llama_tp_shard_note_ffn" in text:
         return text
     if text.count(V8_H_OLD) != 1:
         raise SystemExit("llama.h: v8 memstat declaration matched %d times"
@@ -1746,6 +1761,162 @@ def patch_gc(text: str) -> str:
     return patch_moe(out)
 
 
+# ── v9 (round 36): milestones on the context-creation path ──────────────────
+# v8's crash is a null *call* (the runner's SIGSEGV handler reads RIP out of the
+# interrupted context and RIP is 0), and it lands after `llama_model_load_from_file`
+# returned — i.e. somewhere inside `llama_init_from_model`, which builds a reserve
+# graph before the runner ever sets up its own hook. Neither end has a debugger, so
+# the cheapest way to name the frame is to print one line at each step of that path
+# and read which line never appears. WARN level on purpose: INFO needs --verbose and
+# a run that dies has no verbose log.
+MARK_V9 = "CTXSTAGE "
+
+V9_STAGES = (
+    # (old, new, what) — every anchor must match exactly once
+    ('    LLAMA_LOG_INFO("%s: constructing llama_context\\n", __func__);\n',
+     '    LLAMA_LOG_WARN("CTXSTAGE ctor_begin\\n");\n'
+     '    LLAMA_LOG_INFO("%s: constructing llama_context\\n", __func__);\n',
+     "ctor begin"),
+    ("    sched_need_reserve = false;\n",
+     '    LLAMA_LOG_WARN("CTXSTAGE graph_init_begin\\n");\n'
+     "    sched_need_reserve = false;\n",
+     "graph_init begin"),
+    ("    resolve_fused_ops(mctx.get(), n_seqs);\n",
+     '    LLAMA_LOG_WARN("CTXSTAGE fused_ops_begin\\n");\n'
+     "    resolve_fused_ops(mctx.get(), n_seqs);\n"
+     '    LLAMA_LOG_WARN("CTXSTAGE fused_ops_ok\\n");\n',
+     "fused ops"),
+    ('    LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, '
+     'n_outputs = %4u\\n", __func__, n_tokens, n_seqs, n_outputs);\n    GGML_ASSERT(n_outputs >= 1);\n',
+     '    LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, '
+     'n_outputs = %4u\\n", __func__, n_tokens, n_seqs, n_outputs);\n    GGML_ASSERT(n_outputs >= 1);\n'
+     '    LLAMA_LOG_WARN("CTXSTAGE graph_reserve n_tokens=%u n_seqs=%u n_outputs=%u\\n",\n'
+     "                   n_tokens, n_seqs, n_outputs);\n",
+     "graph_reserve enter"),
+    ("    const auto gparams = graph_params(res, ubatch, mctx, "
+     "ctx_type_to_graph_type(cparams.ctx_type));\n\n    res->reset();\n\n"
+     "    auto * gf = model.build_graph(gparams);\n",
+     "    const auto gparams = graph_params(res, ubatch, mctx, "
+     "ctx_type_to_graph_type(cparams.ctx_type));\n\n    res->reset();\n\n"
+     "    auto * gf = model.build_graph(gparams);\n"
+     '    LLAMA_LOG_WARN("CTXSTAGE build_graph_ok gf=%p nodes=%d\\n", (void *) gf,\n'
+     "                   gf != nullptr ? ggml_graph_n_nodes(gf) : -1);\n",
+     "build_graph"),
+    ("    } else if (!ggml_backend_sched_reserve(sched.get(), gf)) {\n",
+     '    LLAMA_LOG_WARN("CTXSTAGE sched_reserve_begin split_only=%d\\n", (int) split_only);\n'
+     "    } else if (!ggml_backend_sched_reserve(sched.get(), gf)) {\n",
+     "sched reserve"),
+    ('        LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\\n", __func__);\n'
+     "        return nullptr;\n    }\n\n    return gf;\n",
+     '        LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\\n", __func__);\n'
+     "        return nullptr;\n    }\n"
+     '    LLAMA_LOG_WARN("CTXSTAGE graph_reserve_ok\\n");\n'
+     "\n    return gf;\n",
+     "graph_reserve return"),
+)
+
+
+def patch_v9_stages(text: str) -> str:
+    """llama-context.cpp: one WARN per step of the context-creation path."""
+    if MARK_V9 in text:
+        return text
+    for old, new, what in V9_STAGES:
+        if text.count(old) != 1:
+            raise SystemExit("llama-context.cpp: v9 %s anchor matched %d times"
+                             % (what, text.count(old)))
+        text = text.replace(old, new, 1)
+    return text
+
+
+# ── v10 (round 36): inside the graph build ──────────────────────────────────
+# v9 showed the fault is inside `model.build_graph()` during the fused-op probe
+# (graph_reserve printed, build_graph_ok did not). One more level: a mark after the
+# arch graph, after pooling/logits/outputs, and one at the head of the MoE FFN with
+# the three expert tensors' shapes — those shapes are what the n_ff shard changed,
+# so a mark per layer says whether the graph dies before or inside the MoE block.
+MARK_V10 = "CTXSTAGE2 "
+
+V10_MODEL = (
+    ("    std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);\n",
+     "    std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);\n"
+     '    LLAMA_LOG_WARN("CTXSTAGE2 arch_graph_ok\\n");\n',
+     "arch graph"),
+    ("    llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm);\n",
+     "    llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm);\n"
+     '    LLAMA_LOG_WARN("CTXSTAGE2 pooling_ok\\n");\n',
+     "pooling"),
+    ("    llm->build_logits();\n",
+     "    llm->build_logits();\n"
+     '    LLAMA_LOG_WARN("CTXSTAGE2 logits_ok\\n");\n',
+     "logits"),
+    ("    llm->res->set_outputs(params);\n",
+     "    llm->res->set_outputs(params);\n"
+     '    LLAMA_LOG_WARN("CTXSTAGE2 outputs_ok\\n");\n',
+     "outputs"),
+)
+
+V10_GC = (
+    ("    const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; "
+     "// for llama4, we apply the sigmoid-ed weights before the FFN\n",
+     '    LLAMA_LOG_WARN("CTXSTAGE2 moe_ffn il=%d n_tokens=%lld used=%lld "'
+     "                   \"up=[%lld,%lld,%lld] gate=[%lld,%lld,%lld] down=[%lld,%lld,%lld]\\n\",\n"
+     "                   il, (long long) n_tokens, (long long) n_expert_used,\n"
+     "                   up_exps ? (long long) up_exps->ne[0] : -1,\n"
+     "                   up_exps ? (long long) up_exps->ne[1] : -1,\n"
+     "                   up_exps ? (long long) up_exps->ne[2] : -1,\n"
+     "                   gate_exps ? (long long) gate_exps->ne[0] : -1,\n"
+     "                   gate_exps ? (long long) gate_exps->ne[1] : -1,\n"
+     "                   gate_exps ? (long long) gate_exps->ne[2] : -1,\n"
+     "                   down_exps ? (long long) down_exps->ne[0] : -1,\n"
+     "                   down_exps ? (long long) down_exps->ne[1] : -1,\n"
+     "                   down_exps ? (long long) down_exps->ne[2] : -1);\n"
+     "    const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; "
+     "// for llama4, we apply the sigmoid-ed weights before the FFN\n",
+     "moe ffn head"),
+)
+
+
+# ── v11 (round 36): the load-time half must not arm the collective hook ─────
+# The fix itself: a tree patched by v8 has the unguarded `tp_pre`. V8_MOE above
+# writes the guarded line for a fresh apply; this rewrites it in a tree that
+# already carries v8. Kept separate so `check` can say which of the two a tree has.
+MARK_V11 = "E3 R36 tp_pre"
+V11_PRE_OLD = "    const bool tp_pre = g_tp_shard.axis == 2;\n"
+V11_PRE_NEW = ("    const bool tp_pre = g_tp_shard.axis == 2 && g_tp.world > 1 && "
+               "g_tp.fn != nullptr;  // " + MARK_V11 + "\n")
+
+
+def patch_v11_gc(text: str) -> str:
+    if MARK_V11 in text:
+        return text
+    if text.count(V11_PRE_OLD) != 1:
+        raise SystemExit("llama-graph.cpp: v11 tp_pre anchor matched %d times"
+                         % text.count(V11_PRE_OLD))
+    return text.replace(V11_PRE_OLD, V11_PRE_NEW, 1)
+
+
+def patch_v10_model(text: str) -> str:
+    if MARK_V10 in text:
+        return text
+    for old, new, what in V10_MODEL:
+        if text.count(old) != 1:
+            raise SystemExit("llama-model.cpp: v10 %s anchor matched %d times"
+                             % (what, text.count(old)))
+        text = text.replace(old, new, 1)
+    return text
+
+
+def patch_v10_gc(text: str) -> str:
+    if MARK_V10 in text:
+        return text
+    for old, new, what in V10_GC:
+        if text.count(old) != 1:
+            raise SystemExit("llama-graph.cpp: v10 %s anchor matched %d times"
+                             % (what, text.count(old)))
+        text = text.replace(old, new, 1)
+    return text
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=os.path.expanduser("~/src/llama-k1"))
@@ -1759,10 +1930,13 @@ def main() -> int:
     gc = os.path.join(root, "src", "llama-graph.cpp")
     lh = os.path.join(root, "src", "llama-model-loader.h")
     lc = os.path.join(root, "src", "llama-model-loader.cpp")
+    cx = os.path.join(root, "src", "llama-context.cpp")
+    md = os.path.join(root, "src", "llama-model.cpp")
     # v6 touches the loader too: that is where "only this rank's half is read" is
     # decided, and no graph-side patch can make a byte unresident.
     files = (("llama.h", hp), ("llama-graph.h", gh), ("llama-graph.cpp", gc),
-             ("llama-model-loader.h", lh), ("llama-model-loader.cpp", lc))
+             ("llama-model-loader.h", lh), ("llama-model-loader.cpp", lc),
+             ("llama-context.cpp", cx), ("llama-model.cpp", md))
     for _, p in files:
         if not os.path.isfile(p):
             raise SystemExit("missing %s" % p)
@@ -1770,6 +1944,8 @@ def main() -> int:
     if a.mode == "check":
         h, g, c = read(hp), read(gh), read(gc)
         lht, lct = read(lh), read(lc)
+        cxt = read(cx)
+        mdt = read(md)
         print("include/llama.h     : hook=%s stride_arg=%s moe_arg=%s stats4=%s shard=%s"
               % (MARK_HDR in h, MARK_STRIDE in h, MARK_MOE_ARG in h,
                  "uint64_t * moe_sliced" in h, "llama_tp_shard_configure" in h))
@@ -1790,6 +1966,10 @@ def main() -> int:
         print("src/llama-model-loader.cpp : shard=%s reads=%d note=%s nff=%s"
               % ("tp_is_expert_weight" in lct, lct.count("tp_off"),
                  "llama_tp_shard_note" in lct, "tp_expert_weight_kind" in lct))
+        print("src/llama-context.cpp    : v9=%s stages=%d"
+              % (MARK_V9 in cxt, cxt.count("CTXSTAGE ")))
+        print("src/llama-model.cpp      : v10=%s marks=%d moe=%d"
+              % (MARK_V10 in mdt, mdt.count("CTXSTAGE2 "), c.count("CTXSTAGE2 moe_ffn")))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)
@@ -1800,6 +1980,8 @@ def main() -> int:
             if not os.path.isfile(bak):
                 if dst.startswith("llama-model-loader"):
                     continue  # a tree patched by v5 only has no loader backup
+                if dst in ("llama-context.cpp", "llama-model.cpp"):
+                    continue  # pre-v9/v10 tree: no stage patch to undo
                 raise SystemExit("no backup %s" % bak)
         for dst, p in files:
             bak = os.path.join(a.backup, dst + ".e3bak")
@@ -1810,6 +1992,7 @@ def main() -> int:
 
     h0, g0, c0 = read(hp), read(gh), read(gc)
     lh0, lc0 = read(lh), read(lc)
+    cx0, md0 = read(cx), read(md)
     h1, g1, c1 = patch_h(h0), patch_gh(g0), patch_gc(c0)
     c1 = patch_v6_gc(c1)
     c1 = patch_v7_gc(c1)
@@ -1817,12 +2000,18 @@ def main() -> int:
     h1 = patch_v8_h(h1)
     lh1, lc1 = patch_v6_loader_h(lh0), patch_v6_loader_cpp(lc0)
     lh1, lc1 = patch_v8_loader_h(lh1), patch_v8_loader_cpp(lc1)
+    cx1 = patch_v9_stages(cx0)
+    c1 = patch_v10_gc(c1)
+    c1 = patch_v11_gc(c1)
+    md1 = patch_v10_model(md0)
 
     pairs = (("include/llama.h", h0, h1),
              ("src/llama-graph.h", g0, g1),
              ("src/llama-graph.cpp", c0, c1),
              ("src/llama-model-loader.h", lh0, lh1),
-             ("src/llama-model-loader.cpp", lc0, lc1))
+             ("src/llama-model-loader.cpp", lc0, lc1),
+             ("src/llama-context.cpp", cx0, cx1),
+             ("src/llama-model.cpp", md0, md1))
 
     if a.mode in ("diff", "apply"):
         for name, x, y in pairs:

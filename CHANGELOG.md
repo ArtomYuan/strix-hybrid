@@ -7,6 +7,30 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **R4 一条臂同时拿到两条轴：`--tp-shard-nff` 在 GPU 上跑通（round 36，每臂 3 腿）**：装载期按中维切一半的
+  那条臂（v8）修好之后第一次跑完。同一 `runner d98b02a836c132e1`（172,552 B）、`libllama 767f729aef96db4a`
+  （6,075,072 B）两端逐字节相同，`libggml-hip` 仍是 ADR-0018 附录 31 判定过的那一对（本轮不碰 `ggml-hip/`、
+  也没重编它）。p50 ms/token（p99 / tok/s / VRAM after_load）：单机 GPU **4.980/4.979/4.973**
+  （10.157/10.268/9.664、183.6/183.2/184.8、4299.2 MiB）；`moe`（v4 图视图）**4.931/4.934/4.947**
+  （11.032/11.449/10.632、177.4/178.3/177.9、4299.2）；`moeshard`（v6 专家轴）**6.295/6.280/6.307**
+  （12.514/12.936/12.471、141.7/142.0/142.2、2439.2）；**`nff`（v8 中维轴）4.629/4.675/4.624**
+  （11.601/10.985/10.232、184.9/187.1/189.1、**2439.2**）。即：对 `moe` p50 −0.30 ms（−6.2%）、tok/s
+  +4.2…+6.4%、每端 **−1860.0 MiB**；对单机 p50 −0.35 ms、tok/s +1.5…+2.9%；对 `moeshard` p50 −1.65 ms
+  （−26%）、tok/s +30…33%、同显存。13 条正确腿 ids 全 `48ed5e045be53d2f`（＝单机 GPU ＝单机 CPU 参考）、
+  `RANKS_AGREE=1`、`RANK_LOGITS_BITWISE=1`、error 0；`rel=2.949e-02` 是 v4/v8 同源的重结合，不是失败项。
+  负向对照 2 腿（`--tp-shard-nff 1 --tp-no-comm`）：cli `800dd82cc4188b83` / srv `cab95a059f730597`、
+  `RANKS_AGREE=0`、`calls=0`、p50 3.93。
+- **RSS 账：五个采样点，含一条负结果**：`MEMSTAT` 新增 `after_model_load` 一点，全部读 `/proc/self/status`。
+  GPU 后端 `after_load`：ref 409,520 / `moe` 416,168 / `moeshard` 415,916 / `nff` 417,392 kB —— **四臂 8 MB
+  以内，看不出 1860 MiB 的差别**（权重在显存）；`nff` 在 `after_model_load` 反而高 4 MB，是 `--load-mode none`
+  用宿主缓冲拼半张量的代价，到 `after_load` 已收敛。CPU 后端同一问题有干净答案：`nff` **2,580,432 kB/端** 对
+  单机 `refcpu` **4,477,068 kB** ⇒ **−1,896,636 kB（−1.81 GiB，−42.4%）/端**，两端 ids 不变；并顺带得到 CPU
+  后端 TP 的第一次正结果（6.042 对 7.631 ms/token、159.6 对 130.6 tok/s）。
+- **故障定位仪表（round 36）**：`runner` 装 `SA_SIGINFO` 处理器，打印中断上下文的
+  `si_addr`/`RIP`/`dladdr` 结果并扫描被打断的栈（信号处理内的 `backtrace()` 只给 2 帧，就是它自己加 libc
+  trampoline —— 这段写进注释免得再试）；`STAGE` 标记装载/建上下文两段；`apply_tp.py` **v9** 在
+  `llama-context.cpp` 打 8 个 `CTXSTAGE` 里程碑、**v10** 在 `llama-model.cpp` 打 4 个并在 `build_moe_ffn`
+  头部打印三张专家张量的 `ne[]`。这三个一起把故障从"装载期某处"缩到"`build_moe_ffn` 的第一条语句"。
 - **`apply_tp.py` v8：把 `n_ff` 的一半搬到装载期（接线通了，装载末尾崩）**：新开关 `--tp-shard-nff 1` 让
   loader 只读每端自己那一半中维——`ffn_up_exps`/`ffn_gate_exps` 切 dim 1（每专家一段连续 run，一次
   `seek`+`read_raw`），`ffn_down_exps` 切 dim 0，而那是**量化收缩轴**（256 元素块），只能按行重排：读整专家
@@ -518,6 +542,18 @@
   以及 G12 的新证据：源侧 `SHA256SUMS`/`sizes.expected` **只有 5 片**，缺片在发布侧清单里就不存在。
 
 ### 修复
+- **v8 的空指针是集合钩子（round 36，v11 一行修）**：round 35 记的三个候选（`ggml_dup_tensor()` 的旧
+  `nb[]`、k1 分叉的装载后钩子、`size_data/size_done` 账）**全否**。真相：中断上下文的 `rip=(nil)` ⇒ 不是空数据读
+  而是**跳到地址 0**；`STAGE model_load_ok` + `MEMSTAT after_model_load`（VmRSS 372,496 kB）证明**模型装载成功**，
+  崩在 `llama_init_from_model()` → `resolve_fused_ops()` → `graph_reserve(1,1,1,…)` → `model.build_graph()` →
+  层 0 的 `build_moe_ffn`。成因：v8 的 `const bool tp_pre = g_tp_shard.axis == 2;` **漏了 `g_tp.fn != nullptr`**，
+  而 shard 在装载前配置、集合钩子在 `llama_init_from_model()` 返回后才装 —— 保留图走了"半张量已就位"分支，
+  接着 `g_tp.fn(...)` 跳空（v4 的条件一直有这一项，v8 抄丢了）。修法：
+  `axis == 2 && g_tp.world > 1 && g_tp.fn != nullptr`。保留图只量缓冲、从不执行，且半张量满足
+  `up->ne[1] == down->ne[0]`，所以那里退回整算术路径既正确也安全。**规则**：装载期的半张量可以武装图里的算术，
+  不能武装图里的传输。顺带修两个 applier 坑：`patch_v8_h()` 在 `llama.h` 里没留 marker（第二次 `apply` 直接
+  "v8 memstat declaration matched 0 times"）；`auto * gf = model.build_graph(gparams);` 在
+  `llama-context.cpp` 里出现两次，里程碑锚点改为带前缀两条语句。ADR-0018 附录 33、`e3/artifacts/r36-gates.md` §1。
 - **R4 v6 的路由掩码把视图当连续张量**（round 32 的 `rel=1.052`、ids `b3bc34ea…`）：`selected_experts` 是
   `ggml_view_4d()`，行距 256 B 而元素只有 8 个/token，v6 的线性遍历在 `n_tokens > 1` 时读到别的 token 的 id；
   prompt 图正是填 KV cache 的那一遍，于是整条生成被污染（两 rank 错得对称、两后端各错一套）。
