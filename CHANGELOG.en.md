@@ -7,6 +7,20 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- **`apply_tp.py` v7: R4's expert-dim routing mask is fixed and the ids gate now passes on both backends**:
+  `ggml_argsort_top_k()` returns a `ggml_view_4d()` (`nb[1] = n_expert*4 = 256` B, one token's 8 slots 4 B
+  apart) while v6 walked it with `ggml_nelements()` and a linear index — in a 5-token prompt row `r` read
+  token 0's sorted slots `[8r, 8r+8)`. Only the read was broken: `ggml_map_custom1()`'s output is a packed
+  `ggml_dup_tensor()`. v7's `llama_tp_shard_map()` addresses both sides through `nb[]` (`llama-graph.cpp`
+  +69/−13) and `TP_SHARD_DBG=1` dumps the first two calls (`ne=8x5 nb_in=[4,256] nb_out=[4,32]`, the two
+  ranks' masks bitwise complementary). Measured: `moeshard` ids **`48ed5e045be53d2f`** on three GPU legs and
+  three CPU legs — equal to the single-machine GPU reference and to the single-machine CPU reference;
+  `rel` 2.263e-02 (GPU) / 4.201e-02 (CPU), `RANK_LOGITS_BITWISE=1`; the negative control still disagrees
+  between ranks. The memory half is unchanged (`weights_bytes_loaded=1,950,351,360` B/rank, CPU-backend
+  `VmRSS` 4,476,896 → 2,578,768 kB, −42.4%). **The speed half is a negative result**: same binary, GPU
+  single machine 4.976, v4 intermediate-dim slice 4.947, v7 expert-dim load 6.352 ms/token (+27.7% over
+  single machine, +28.4% over v4, p99 12.6–13.1) — this axis removes no arithmetic (all 8 slots are still computed, half of them multiplied
+  by zero). ADR-0018 addendum 30, `e3/artifacts/r33-gates.md`.
 - **`libggml-hip` settled: one source tree, two libstdc++ versions — the GPU backend is unblocked**: one
   tarball (`git archive HEAD`, sha256 `ea71b345…`, 38,864,570 B) was shipped and **verified before extraction**,
   both ends extracted it to the same path `~/src/tp-r32`, configured with the same `cmake` line, built with
@@ -613,6 +627,11 @@
   missing shard does not exist in the publisher's manifest at all.
 
 ### Fixed
+- **R4 v6's routing mask read a strided view as a packed tensor** (round 32's `rel=1.052`,
+  ids `b3bc34ea…`): `selected_experts` is a `ggml_view_4d()` whose rows are 256 B apart while it holds only 8
+  ids per token, so v6's linear walk read another token's ids whenever `n_tokens > 1`; the prompt graph is the
+  pass that fills the KV cache, which is why the whole generation was poisoned (both ranks wrong in the same
+  way, each backend wrong in its own). Fix and evidence: `e3/artifacts/r33-gates.md` §4.
 - Erratum on a round-19 reading: the census `slow_pct` is **not a comparable ratio**. Same shape, same
   binary, same day, the default tier measured **50.5% and 61.4%** against round 19's 44.6%; the difference is
   not code or parameters but how long the process spends away from the transport loop (round 17 measured

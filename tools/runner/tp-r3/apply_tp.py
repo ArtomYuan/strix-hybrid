@@ -93,6 +93,28 @@ v5 (round 30) adds the measuring stick the MoE split was missing:
           separates the two. The attention probe (TP_DIFF) is the same op, so the
           two axes are now measured with one instrument and one print format.
 
+v6 (round 32) adds the memory axis:
+
+  shard  each rank loads only its own half of the experts, so `up_exps` /
+         `gate_exps` / `down_exps` are created ne[2]/world deep and the loader
+         reads one contiguous half of each file range; the graph remaps the
+         router ids into local numbering and multiplies a foreign expert's weight
+         by exactly 0.0f, so the slot sum only counts the experts this rank owns
+         and the one collective after it is the whole layer. The expert axis is
+         GGML's outermost one, which is what makes "my half" a single byte range
+         instead of a per-expert loop.
+
+v7 (round 33) fixes a defect in v6 that round 32's gate caught but could not
+localise:
+
+  view   the id tensor handed to those callbacks is a *view* of the full argsort
+         result, so one token's slots are 4 bytes apart while two tokens are
+         n_expert*4 apart. v6 walked it with ggml_nelements() and a linear index,
+         which is correct only for n_tokens == 1: in a 5-token prompt every
+         token after the first read another token's ids. The mask now addresses
+         both sides through nb[], and `TP_SHARD_DBG=1` dumps the first two calls
+         (two MoE layers) so the read can be inspected rather than argued about.
+
 Why a hook instead of calling the transport here: libllama must not depend on
 tools/roce (ADR-0018 §0.5: the transport is the runner's). The graph asks for a
 collective; the process supplies one. With world == 1, or no hook, the call is
@@ -668,6 +690,142 @@ MOE_ANCHOR_V6 = ("    // compute the expert input before the slot lookup, so tha
 
 MARK_V6 = "E3 R4 v6"
 
+# ── v7 (round 33): the router ids are a view, walk them with nb[] ────────────
+# The tensor ggml_argsort_top_k() hands to build_moe_ffn is
+# ggml_view_4d(full_argsort, k, n_tokens, ...): one token's k slots are 4 bytes
+# apart, two tokens are n_expert*sizeof(int32) apart. v6 read it as
+# ggml_nelements() contiguous ints, which is the same memory only when
+# n_tokens == 1 — in a 5-token prompt row r came from token 0's slots 8r..8r+7.
+# That is round 32's `rel=1.052` with both ranks agreeing and both backends
+# wrong: the prompt pass filled the KV cache with ids the router never chose.
+# ggml_map_custom1's output is ggml_dup_tensor() = ggml_new_tensor(), i.e. packed,
+# so nb_in[1] != nb_out[1] is the normal case and both sides need nb[].
+MARK_V7 = "E3 R4 v7"
+
+V7_INC_ANCHOR = "#include <cassert>\n"
+V7_INC_ADD = "#include <cstdlib>\n"
+
+V7_INSERT_BEFORE = "// ids -> local ids. A foreign expert is redirected to local 0; its weight is\n"
+
+V7_HELPER = r'''// ─── E3 R4 v7: the router ids are a view — address them through nb[] ────────
+// ggml_argsort_top_k() returns a ggml_view_4d() of the full argsort result: a
+// token's n_expert_used slots are 4 bytes apart, two tokens are n_expert*4
+// apart, while ggml_nelements() counts only n_expert_used per token. v6 walked
+// that linearly, so with a 5-token prompt row r was read from token 0's slots
+// 8r..8r+7 — a different token's router choice, and the pass that fills the KV
+// cache. Nothing downstream could recover from it: round 32 measured rel=1.052
+// on both ranks and both backends.
+//
+// Both sides go through nb[] here because they are not laid out the same way:
+// ggml_map_custom1's output is created by ggml_dup_tensor(), which is
+// ggml_new_tensor() — packed — while the input keeps the view's strides.
+static void llama_tp_shard_map(const struct ggml_tensor * a, struct ggml_tensor * dst,
+                               const llama_tp_shard_mask * m, bool one_hot) {
+    for (int64_t i3 = 0; i3 < a->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < a->ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < a->ne[1]; ++i1) {
+                const int32_t * in = (const int32_t *) ((const char *) a->data
+                        + i3*a->nb[3] + i2*a->nb[2] + i1*a->nb[1]);
+                int32_t * out = (int32_t *) ((char *) dst->data
+                        + i3*dst->nb[3] + i2*dst->nb[2] + i1*dst->nb[1]);
+                for (int64_t i0 = 0; i0 < a->ne[0]; ++i0) {
+                    const bool own = in[i0] >= m->base && in[i0] < m->base + m->n_local;
+                    out[i0] = one_hot ? (int32_t) (own ? 1 : 0)
+                                      : (int32_t) (own ? in[i0] - m->base : 0);
+                }
+            }
+        }
+    }
+}
+
+// TP_SHARD_DBG=1 prints the first two *calls* of the id remap — two MoE layers
+// of the same graph, which already route differently. Two rows are the point:
+// the print carries nb_in[] and nb_out[], and rows 0 and 1 are two different
+// tokens, where the v6 walk would have taken two packed windows of one token.
+static void llama_tp_shard_dump(const struct ggml_tensor * a, const struct ggml_tensor * dst,
+                                const llama_tp_shard_mask * m) {
+    static int calls_left = -1;
+    if (calls_left < 0) {
+        calls_left = std::getenv("TP_SHARD_DBG") != nullptr ? 2 : 0;
+    }
+    if (calls_left == 0) {
+        return;
+    }
+    --calls_left;
+    std::string s = format("TP_SHARD_DBG ne=%lldx%lld nb_in=[%lld,%lld] nb_out=[%lld,%lld] "
+                           "base=%d n_local=%d",
+                           (long long) a->ne[0], (long long) a->ne[1],
+                           (long long) a->nb[0], (long long) a->nb[1],
+                           (long long) dst->nb[0], (long long) dst->nb[1],
+                           (int) m->base, (int) m->n_local);
+    if (a->ne[0] < 8) {
+        s += " (ne0 < 8, values skipped)";
+    }
+    for (int64_t r = 0; r < a->ne[1] && r < 2 && a->ne[0] >= 8; ++r) {
+        const int32_t * in  = (const int32_t *) ((const char *) a->data  + r*a->nb[1]);
+        const int32_t * out = (const int32_t *) ((const char *) dst->data + r*dst->nb[1]);
+        s += format(" r%lld in=%d,%d,%d,%d,%d,%d,%d,%d out=%d,%d,%d,%d,%d,%d,%d,%d",
+                    (long long) r,
+                    in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7],
+                    out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]);
+    }
+    LLAMA_LOG_INFO("%s\n", s.c_str());
+}
+
+'''
+
+V7_IDS_OLD = """    const auto * m = static_cast<const llama_tp_shard_mask *>(ud);
+    const int32_t * in  = static_cast<const int32_t *>(a->data);
+    int32_t       * out = static_cast<int32_t *>(dst->data);
+    const size_t n = (size_t) ggml_nelements(a);
+    for (size_t i = 0; i < n; ++i) {
+        const int32_t id = in[i];
+        out[i] = (id >= m->base && id < m->base + m->n_local) ? (id - m->base) : 0;
+    }
+}
+"""
+V7_IDS_NEW = """    const auto * m = static_cast<const llama_tp_shard_mask *>(ud);
+    llama_tp_shard_dump(a, dst, m);
+    llama_tp_shard_map(a, dst, m, false);
+}
+"""
+
+V7_IR_OLD = """    const auto * m = static_cast<const llama_tp_shard_mask *>(ud);
+    const int32_t * in  = static_cast<const int32_t *>(a->data);
+    int32_t       * out = static_cast<int32_t *>(dst->data);
+    const size_t n = (size_t) ggml_nelements(a);
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = (in[i] >= m->base && in[i] < m->base + m->n_local) ? 1 : 0;
+    }
+}
+"""
+V7_IR_NEW = """    const auto * m = static_cast<const llama_tp_shard_mask *>(ud);
+    llama_tp_shard_map(a, dst, m, true);
+}
+"""
+
+
+def patch_v7_gc(text: str) -> str:
+    """v6's two id callbacks -> the nb[]-aware pair (+ the one-shot dump)."""
+    if MARK_V7 in text:
+        return text
+    for old, new, what in ((V7_IDS_OLD, V7_IDS_NEW, "ids callback"),
+                           (V7_IR_OLD, V7_IR_NEW, "in-range callback")):
+        if text.count(old) != 1:
+            raise SystemExit("llama-graph.cpp: v7 %s body matched %d times"
+                             % (what, text.count(old)))
+        text = text.replace(old, new, 1)
+    if text.count(V7_INSERT_BEFORE) != 1:
+        raise SystemExit("llama-graph.cpp: v7 helper anchor matched %d times"
+                         % text.count(V7_INSERT_BEFORE))
+    text = text.replace(V7_INSERT_BEFORE, V7_HELPER + V7_INSERT_BEFORE, 1)
+    if text.count(V7_INC_ANCHOR) != 1:
+        raise SystemExit("llama-graph.cpp: v7 include anchor matched %d times"
+                         % text.count(V7_INC_ANCHOR))
+    # std::getenv lives in <cstdlib>, which this file does not include directly.
+    return text.replace(V7_INC_ANCHOR, V7_INC_ANCHOR + V7_INC_ADD, 1)
+
+
 H_V6 = """
     // E3 R4 v6: expert-dim sharding. Configure this BEFORE the model is loaded —
     // the loader decides, per tensor name, whether to create the full matrix or
@@ -1184,16 +1342,17 @@ def main() -> int:
               % (MARK_HDR in h, MARK_STRIDE in h, MARK_MOE_ARG in h,
                  "uint64_t * moe_sliced" in h, "llama_tp_shard_configure" in h))
         print("src/llama-graph.h   : decl=%s" % (MARK_GRAPH in g))
-        print("src/llama-graph.cpp : hook=%s impl=%s v3=%s v4=%s v5=%s v6=%s sites=%d/%d "
-              "moe_views=%d probe=%d shard_masks=%d"
+        print("src/llama-graph.cpp : hook=%s impl=%s v3=%s v4=%s v5=%s v6=%s v7=%s sites=%d/%d "
+              "moe_views=%d probe=%d shard_masks=%d nbwalk=%d"
               % (MARK_GRAPH in c, "struct llama_tp_state" in c,
                  MARK_V3 in c and "g_tp.stride" in c,
                  MARK_V4 in c and "g_tp.moe" in c and "llama_tp_tag_moe" in c,
                  MARK_V5 in c and "llama_tp_probe_kind" in c and "TP_MOE_DIFF" in c,
                  MARK_V6 in c and "g_tp_shard" in c,
+                 MARK_V7 in c and "llama_tp_shard_map" in c,
                  len(SITE_RE.findall(c)), SITES_EXPECTED,
                  c.count("tp_moe ? tp_"), c.count("TP_MOE_DIFF"),
-                 c.count("llama_tp_shard_ids_cb")))
+                 c.count("llama_tp_shard_ids_cb"), c.count("i1*a->nb[1]")))
         print("src/llama-model-loader.h   : shard=%s" % ("tp_shard_find" in lht))
         print("src/llama-model-loader.cpp : shard=%s reads=%d note=%s"
               % ("tp_is_expert_weight" in lct, lct.count("tp_off"),
@@ -1220,6 +1379,7 @@ def main() -> int:
     lh0, lc0 = read(lh), read(lc)
     h1, g1, c1 = patch_h(h0), patch_gh(g0), patch_gc(c0)
     c1 = patch_v6_gc(c1)
+    c1 = patch_v7_gc(c1)
     lh1, lc1 = patch_v6_loader_h(lh0), patch_v6_loader_cpp(lc0)
 
     pairs = (("include/llama.h", h0, h1),

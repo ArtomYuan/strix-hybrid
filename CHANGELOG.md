@@ -7,6 +7,16 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **`apply_tp.py` v7：R4 专家维装载的路由掩码修好，两个后端的 ids 闸门都过**：根因是
+  `ggml_argsort_top_k()` 返回 `ggml_view_4d()`（`nb[1] = n_expert*4 = 256` B，一个 token 的 8 个槽位只隔 4 B），
+  而 v6 用 `ggml_nelements()` 加线性下标去走它——5 token 的 prompt 里第 r 行读到的是 token 0 的排序位
+  `[8r, 8r+8)`（写侧是 `ggml_dup_tensor()` 打包，所以只坏读侧）。v7 的 `llama_tp_shard_map()` 两侧按 `nb[]`
+  寻址（`llama-graph.cpp` +69/−13 行），并加 `TP_SHARD_DBG=1` 一次性打印（`ne=8x5 nb_in=[4,256] nb_out=[4,32]`、
+  两 rank 掩码逐位互补）。实测：`moeshard` GPU 3 腿 + CPU 3 腿 ids **全 `48ed5e045be53d2f`**，与单机 GPU 参考、
+  单机 CPU 参考三者一致；`rel` 2.263e-02（GPU）/4.201e-02（CPU）、`RANK_LOGITS_BITWISE=1`；负向对照仍两端互不相同。
+  内存那一半不变：`weights_bytes_loaded=1,950,351,360` B/端，CPU 后端 VmRSS 4,476,896 → 2,578,768 kB（−42.4%）。
+  **速度是负结果**：同一二进制 GPU 上单机参考 4.976、v4 中维切片 4.947、v7 专家维装载 6.352 ms/token
+  （比单机 +27.7%、比 v4 +28.4%，p99 12.6–13.1）——这条轴不省算力（8 槽位照算、一半乘 0）。ADR-0018 附录 30、`e3/artifacts/r33-gates.md`。
 - **`libggml-hip` 两份的结案：一份源码、两个 libstdc++ 版本，GPU 后端解锁**：一个 tarball（`git archive HEAD`，
   sha256 `ea71b345…`、38,864,570 B）scp 到另一端并**解包前校验**，两端解到同一路径 `~/src/tp-r32`、同一行 cmake、
   `LC_ALL=C`、`-j32`（121/122 s、0 error）。CPU 侧四库逐字节相同，`libggml-hip` A `85b76cd2…` 83,676,544 B /
@@ -463,6 +473,10 @@
   以及 G12 的新证据：源侧 `SHA256SUMS`/`sizes.expected` **只有 5 片**，缺片在发布侧清单里就不存在。
 
 ### 修复
+- **R4 v6 的路由掩码把视图当连续张量**（round 32 的 `rel=1.052`、ids `b3bc34ea…`）：`selected_experts` 是
+  `ggml_view_4d()`，行距 256 B 而元素只有 8 个/token，v6 的线性遍历在 `n_tokens > 1` 时读到别的 token 的 id；
+  prompt 图正是填 KV cache 的那一遍，于是整条生成被污染（两 rank 错得对称、两后端各错一套）。
+  修法见上一条，判据与证据在 `e3/artifacts/r33-gates.md` §4。
 - 勘误（round 19 的读数）：`COMM_SLOW` 的 `slow_pct` **不是可比较的比例**。同一形状、同一二进制、同一天，
   默认档测到 **50.5% 与 61.4%**，round 19 是 44.6%；三者的差别不在代码或参数，而在"离开传输循环多久"
   （round 17 已量过 5%–50%）。因此 R3 报每层账时必须写测试时刻，且只允许与**同一次运行**的另一端对比；

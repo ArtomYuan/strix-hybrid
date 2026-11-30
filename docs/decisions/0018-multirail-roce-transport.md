@@ -1747,7 +1747,7 @@ archived its own tree, the build was never audited at object level, and "same fl
 fixes all three. One tarball, made on A (`git archive --format=tar HEAD`, sha256
 `ea71b3452bd579ee0d8e99f58683637d380af183aed9c1010723757c00aa4e8f`, 38,864,570 B, HEAD `79c69f4b…`), shipped
 to B by `scp`, and **verified on the far end before extraction** — so the inputs are byte-identical, not
-merely the same commit. Both extracted to `/home/artom/src/tp-r32`, both configured by the same `cmake` line
+merely the same commit. Both extracted to `~/src/tp-r32`, both configured by the same `cmake` line
 with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, both built with `LC_ALL=C TZ=UTC` and `-j32`: 121 s and 122 s,
 0 errors, 13 warnings each.
 
@@ -1841,3 +1841,59 @@ rank over 48 tensors (32 of 64 experts), and on the CPU backend `VmRSS` after lo
 while the loader and the collective are right. The negative control (`--tp-no-comm`) still disagrees between
 ranks. r32-gates.md §3.3 lists the three experiments that isolate it, starting with "mask only, no sharding":
 if an identity mask changes the ids, the fault is in the custom ops, not in the load.
+
+## Addendum 30 — v6's routing mask read a view as if it were packed; v7 passes the gate on both backends (2026-11-30, round 33)
+
+**1. The root cause, measured.** `build_moe_ffn()` gets `selected_experts` from `ggml_argsort_top_k()`, and
+that function returns `ggml_view_4d(argsort, k, …)` — the rows of a token are 4 bytes apart, two tokens are
+`n_expert*sizeof(int32) = 256` bytes apart, while `ggml_nelements()` counts only `k = 8` per token. v6's mask
+walked it with `ggml_nelements()` and a linear index, so in a 5-token prompt row `r` was read from byte
+`32r`, i.e. **token 0's sorted slots `[8r, 8r+8)`**: rows 1–4 read experts that are not even in token 0's
+top-8. The write side was fine — `ggml_map_custom1()` output is `ggml_dup_tensor()` = `ggml_new_tensor()`,
+packed — so only the read was broken, and only for `n_tokens > 1`. The prompt graph is exactly the pass that
+fills the KV cache, which is why round 32's failure was total (`rel=1.052`) yet symmetric (both ranks agreeing)
+and backend-specific (CPU and GPU each wrong in their own way).
+
+**2. The fix (`apply_tp.py` v7, +69/−13 lines of `llama-graph.cpp`).** `llama_tp_shard_map()` addresses both
+sides through `nb[0..3]`, so a strided view input and a packed dup output are both handled. `llama_tp_shard_dump()`
+prints the first two calls of the id remap under `TP_SHARD_DBG=1`, and that print is the evidence, not a claim:
+`ne=8x5 nb_in=[4,256] nb_out=[4,32] base=0/32`, rows `5,14,61,18,6,38,19,0` and `5,18,14,6,41,38,52,61` (two
+different tokens), and the two ranks' 0/1 masks are bitwise complements. `libllama a8ad09ef5e07a06b`,
+`runner d783b7f1a8a58221`, `llama-graph.cpp a33689e44ae39947` — byte-identical on both ends.
+
+**3. The gate passes on both backends.** `moeshard` (expert-dim load, no intermediate-dim slice): three GPU
+legs and three CPU legs, ids **`48ed5e045be53d2f`** on all of them, equal to the single-machine GPU reference
+and to the single-machine CPU reference (the two references agree on ids; their logits differ by backend:
+`c957eca747f7c90d` vs `d808a816dde28f5f`). `RANKS_AGREE=1`, `RANK_LOGITS_BITWISE=1`, `rel` 2.263e-02 (GPU) /
+4.201e-02 (CPU) against the same-backend reference — that gap is designed in: the eight slots' partial sums
+are now split by rank and added afterwards, which is a different re-association from v4's n_ff split (1.871e-02).
+The tightest top-1/top-2 margin moves from 0.282 (reference) to 0.228 (GPU shard) at step 9, and to 0.0926 on
+CPU: the 16 ids hold, the margin is thinner. The negative control still fails (`2813e27b…` vs `551bc526…`,
+`RANKS_AGREE=0`, `calls=0`, `rel=8.386e-01`).
+
+**4. The memory half is unchanged.** `weights_bytes_loaded=1,950,351,360` B per rank, `sharded_tensors=48`,
+`experts_total/local=64/32`; CPU-backend `VmRSS` (read from `/proc/self/status` at three named points)
+**4,476,896 → 2,578,768 kB at `after_load`** (−1,898,128 kB, −42.4%), 4,482,224 → 2,587,440 kB at `before_exit`.
+The program's own byte count and the kernel's delta agree to 0.34%. On the GPU backend `VmRSS` moves by +6 MB
+only — the weights live in VRAM, so this instrument cannot see the saving; a `rocm-smi` sampler is required
+before any GPU-memory claim.
+
+**5. The speed half is a negative result, and its mechanism is now measured rather than argued.** Same binary,
+same prompt: GPU single-machine reference **4.976** (3-leg median), `noslice` plumbing control 4.977 and
+**byte-identical to the reference** (`ndiff=0`), v4 intermediate-dim slice 4.947 (3 legs), **v7 expert-dim
+load 6.352** (3-leg median, p99 12.6–13.1 vs 10.2). CPU: 7.580 reference vs 7.678 load, i.e. indistinguishable
+(±0.5 ms across legs). So the expert-dim load is 27.7% slower than single machine (+1.377 ms) and 28.4% slower
+than the other two-machine split (+1.405 ms). Of that gap only 0.21–0.34 ms is collectives (decode `coll_us_p50`
+484–589 µs vs 245–279 µs); the rest is the two CPU-side nodes per layer (D2H/H2D, scheduling). The deeper
+reason is that this axis **does not remove arithmetic**: every rank still computes all eight slots and
+multiplies half of them by zero.
+
+**6. A new piece of evidence for Addendum 28.** The `noslice` leg ran rank 0 on 395-A and rank 1 on 395-B,
+each linked against its own `libggml-hip` (`85b76cd2…` vs `14f26248…`), and reproduced the single-machine
+395-A reference bit-for-bit (`ndiff=0`). "Functionally equivalent, not two implementations" now holds at the
+generation endpoint across two machines, not only within one.
+
+**7. Next.** R4's second half is the arithmetic: fold the non-local slots out of the graph instead of zeroing
+them, so each rank computes ~4 slots rather than 8. Until that exists, this axis is a memory win and a speed
+loss on GPU. Also worth making permanent: extend `TP_SHARD_DBG` into a per-layer reconciliation against
+`MOE_TRACE`'s global ids, so "the read is right" becomes a regression instead of a one-off inspection.
