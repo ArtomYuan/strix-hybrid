@@ -78,6 +78,16 @@ struct Args {
     size_t tp_staging_mib = 1;        // 1 MiB/rail x 2 rails << A's 8 MiB non-root cap
     int tp_poll_ms = 100;             // runner default (round 12): rail pull = 100 ms
     bool tp_no_comm = false;          // negative control
+    // Which axis the attention output projection is split on:
+    //   input  = head rows of the attention output  -> AllReduce(SUM) of partial
+    //            sums; re-associates every dot product, so it is not bit-exact.
+    //   output = head rows of the hidden dimension   -> AllGather of complete
+    //            dot products; bit-exact against the unsliced projection.
+    std::string tp_split = "input";
+    // Plumbing control: bring the transport up but leave the graph on the
+    // unsliced path, so "is the pipe innocent" gets its own run instead of being
+    // inferred from a difference that also contains the split.
+    bool tp_no_slice = false;
 };
 
 void usage(const char * argv0) {
@@ -109,6 +119,9 @@ void usage(const char * argv0) {
         "  --tp-staging-mib N  per-rail staging MiB (default 1)\n"
         "  --tp-poll-ms N      dead-rail deadline in ms (default 100)\n"
         "  --tp-no-comm        negative control: slice, do not communicate\n"
+        "  --tp-split input|output  split axis: input-head rows (AllReduce, not\n"
+        "                      bit-exact) or output channels (AllGather, bit-exact)\n"
+        "  --tp-no-slice       transport up, graph unsliced: plumbing control\n"
         "  -h, --help\n"
         "\n"
         "stdout: 'IDS: a,b,c' then 'TEXT_SHA256: <hex of the generation>'.\n",
@@ -163,6 +176,15 @@ Args parse(int argc, char ** argv) {
         else if (k == "--tp-staging-mib" && need_value(i, argc, argv[0])) { a.tp_staging_mib = (size_t) std::stoul(next()); }
         else if (k == "--tp-poll-ms" && need_value(i, argc, argv[0])) { a.tp_poll_ms = std::stoi(next()); }
         else if (k == "--tp-no-comm") { a.tp_no_comm = true; }
+        else if (k == "--tp-split" && need_value(i, argc, argv[0])) {
+            a.tp_split = next();
+            if (a.tp_split != "input" && a.tp_split != "output") {
+                std::fprintf(stderr, "%s: --tp-split wants input or output, got %s\n",
+                             argv[0], a.tp_split.c_str());
+                a.show_help = true;
+            }
+        }
+        else if (k == "--tp-no-slice") { a.tp_no_slice = true; }
         else if (k == "-h" || k == "--help") { a.show_help = true; }
         else {
             std::fprintf(stderr, "%s: unknown option %s\n", argv[0], k.c_str());
@@ -303,7 +325,12 @@ int main(int argc, char ** argv) {
                     "poll_slice_us=%llu no_comm=%d hooks=%s\n",
                     a.tp_world, a.tp_rank, a.tp_role.c_str(), rs.rails_up(),
                     rs.buf_len >> 20, (unsigned long long) (rs.poll_slice_ns / 1000ull),
-                    a.tp_no_comm ? 1 : 0, a.tp_no_comm ? "sliced-no-comm" : "sliced+allreduce");
+                    a.tp_no_comm ? 1 : 0,
+                    a.tp_no_slice ? "unsliced-plumbing-control"
+                                  : (a.tp_split == "output" ? "output-slice+allgather"
+                                                            : "input-slice+allreduce"));
+        std::printf("TP_SPLIT axis=%s no_slice=%d\n", a.tp_split.c_str(),
+                    a.tp_no_slice ? 1 : 0);
     }
 
     llama_backend_init();
@@ -336,7 +363,13 @@ int main(int argc, char ** argv) {
     llama_set_n_threads(ctx, a.n_threads, a.n_threads_batch);
 
     // The hook has to be installed before the first graph is built.
-    llama_tp_configure(a.tp_world, a.tp_rank, a.tp_no_comm, tp_on ? tp_allreduce : nullptr,
+    // --tp-no-slice passes world=1 on purpose: the graph then takes the plain
+    // build_lora_mm() path while the transport stays connected, which separates
+    // "the pipe disturbs the numbers" from "the split changes the arithmetic".
+    const int tp_cfg_world = a.tp_no_slice ? 1 : a.tp_world;
+    const int tp_cfg_mode = (a.tp_split == "output") ? 1 : 0;
+    llama_tp_configure(tp_cfg_world, a.tp_rank, a.tp_no_comm, tp_cfg_mode,
+                       tp_on ? tp_allreduce : nullptr,
                        tp_on ? &g_comm : nullptr);
 
     const llama_vocab * vocab = llama_model_get_vocab(model);

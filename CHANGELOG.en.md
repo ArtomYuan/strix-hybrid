@@ -7,7 +7,41 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
-- **R3 lands on the graph side**: `build_attn_out_tp()` replaces the attention **output projection** in all
+- **The slice axis decides whether the ids survive**: `llama_tp_configure()` gained `mode`, because `wo` has two
+  head-shaped axes and they are **not numerically interchangeable**. Mode 1 (`--tp-split output`) splits the
+  output *channels* (heads of the hidden dimension): every channel is computed by one rank from all n inputs with
+  the same weights and the same kernel, so **no dot product is re-associated**. The collective expresses AllGather
+  as a *masked* AllReduce — each rank fills its own block and zeros elsewhere, so the sum over ranks is the gather
+  (`x + 0 == x`, exact) — reusing an operator that already had a gate instead of adding a protocol. New
+  `--tp-no-slice`: transport connected, graph untouched (`world=1` to the hook), which separates "the pipe" from
+  "the split" into two runs.
+- **The criterion passes, and stronger than fp16**: both ends byte-identical (`runner` `1c299093…`,
+  `libllama` `d9aa5376…`), olMoE, `--ngl 0`, `-n 16` greedy, `ROCE_MIN_RNR=1`. Mode 1: all **256 `TP_DEBUG` rows
+  report `ndiff=0`, rel=0**, the logit dump is **byte-identical** to the single-machine reference (3,219,456 B),
+  ids `48ed5e045be53d2f` are **16/16 the reference**, router decisions 188/188 identical. Mode 0, same round, same
+  binary: rel up to 4.798e-07, logits differ from byte 1, ids 9/16. **Negative controls**: mode 1 with the
+  collective off gives two different wrong answers (`0488b09024c2de03` / `d0b79eb00cfab0b2`,
+  `COMM_OPS calls=0`); `--tp-no-slice` on two ranks reproduces the reference ids *and* logits byte for byte.
+- **Round 22's mechanism story is refuted**: `MOE_TRACE` now also emits `step` (ubatch index), so decisions are
+  keyed `(step, layer, token_pos)`. Re-done (`-n 8`, 188 comparable decisions): only **5 differ in expert set**,
+  the first at `(step 5, layer 15, pos 9)`; 30 differ only in top-k order (first at `(step 0, layer 15, pos 4)`,
+  experts 45/7 swapping at weights 0.045170 / 0.044314). **Layer 0 routing does not change at all.** Gate-weight
+  drift grows monotonically by layer — 1.0e-06 at l0–l1, 7.2e-05 at l2, 6.1e-04 at l3, 2e-03…6e-03 at l4–l15 —
+  and ends at 2e-02 relative in the logits. That is continuous amplification, not "one argmax at layer 0 flipped by
+  1e-7"; the old "132 of 316 differ" was the old key mixing different steps.
+- **One rail timeout is a deadline meeting the first-collective warm-up**: 3 of 15 two-rank runs this round aborted
+  (`completion timeout on rail enp101s0d1`). The runs that completed show `COMM_ALL max_us=93,089` on the run's
+  **first** collective (`blk.0.attn_tp`; also 39,273 and 17,446 µs) against `poll_slice_ns` = 100,000 µs;
+  `--tp-poll-ms 500` passes the identical command (125.6 tok/s, p50/p99 7.900/8.761 ms, ids and logits still the
+  reference). `allreduce_cb()` now prints `COMM_FAIL tag=… bytes=… polls_us=…` first, so the next occurrence names
+  its layer. The default stays 100 ms — that is the dead-rail detector round 12 asked for.
+- **The cost, stated as a cost**: mode 1 issues 16 collectives per token at 8,192 B each (twice mode 0's payload for
+  the same layer, because the masked gather ships the whole tensor). `COMM_ALL` p50 is 22–25 µs, ~4–5% of a 7.9 ms
+  step; the step itself is **not** faster: samples for one binary were 91.3 / 110.0 / 125.6 tok/s for mode 1
+  against 127.1 for the reference and 88.8 for mode 0 — "level with the single machine in the best sample, slower in
+  two of three", with run-to-run variance of the CPU pipeline on the same order as the effect. QKV and the whole
+  attention/MoE stack are still computed on both ranks; that is the known price of slicing only `wo`.
+  `e3/artifacts/r23-gates.md`, ADR-0018 addendum 19.- **R3 lands on the graph side**: `build_attn_out_tp()` replaces the attention **output projection** in all
   seven `build_attn` variants — rank `r` takes rows `[r·n/w, (r+1)·n/w)` of `wo` (on olMoE that is 1024 rows =
   8 heads), multiplies, and the **AllReduce(SUM)** after the attention output is the projection. libllama does
   not depend on `tools/roce`: `llama_tp_configure(world, rank, no_comm, fn, user)` hands the collective to the

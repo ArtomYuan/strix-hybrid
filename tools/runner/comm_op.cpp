@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 
 namespace {
 // Per-tag sample cap: 128 Ki calls * 4 B = 512 KiB per tag. A model with 48
@@ -160,7 +161,22 @@ void allreduce_cb(struct ggml_tensor * dst, const struct ggml_tensor * a, int it
     // SUM over the two ranks. Inactive comm keeps the copy only, so the exact
     // same graph runs as the single-machine reference.
     if (comm->active && comm->rs) {
-        roce::allreduce(*comm->rs, dst->data, bytes, roce::DType::F32);
+        try {
+            roce::allreduce(*comm->rs, dst->data, bytes, roce::DType::F32);
+        } catch (const std::exception & e) {
+            // A rail deadline expiring inside a graph node used to surface as an
+            // anonymous `terminate called after throwing` (round 23 saw three of
+            // them, all `completion timeout on rail enp101s0d1`, with no way to
+            // tell which layer or step stalled). Name the node and the payload,
+            // then let the abort happen: the peer is gone, the graph cannot finish.
+            const int tidx = arg->idx;
+            const char * tag = (tidx >= 0 && static_cast<size_t>(tidx) < comm->stats.size())
+                                   ? comm->stats[static_cast<size_t>(tidx)].tag : "?";
+            std::fprintf(stderr, "COMM_FAIL tag=%s bytes=%zu polls_us=%lld what=%s\n",
+                         tag, bytes, (long long) (ggml_time_us() - t0), e.what());
+            std::fflush(stderr);
+            throw;
+        }
     }
     account(comm, arg->idx, bytes, ggml_time_us() - t0);
 }

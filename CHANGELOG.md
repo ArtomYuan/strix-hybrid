@@ -7,7 +7,31 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
-- **R3 的图侧第一次落地**：fork 的 `build_attn_out_tp()` 取代 7 个 `build_attn` 变体里的注意力**输出投影**
+- **切分轴决定 ids 能不能活下来**：`llama_tp_configure()` 增加 `mode`，`wo` 有两条 head 形状的轴，二者**不数值等价**。
+  mode 1（`--tp-split output`）按 **hidden 维的 head** 切输出通道：每个输出通道由一个 rank 用全部 n 个输入、
+  同一份权重、同一个 kernel 算完整点积，所以**没有任何点积被重新结合**；集合算子用「掩码 AllReduce」表达 AllGather
+  （本 rank 填自己的块、别处填零，`x + 0 == x` 精确），复用了已验证的算子，不加新协议。
+  新增 `--tp-no-slice`：transport 连上、图不动（hook 收到 world=1），把"管道"和"切分"分成两次实验。
+- **判据过了，而且比 fp16 更强**：两端 `runner` `1c299093…` / `libllama` `d9aa5376…` 逐字节相同，olMoE、`--ngl 0`、
+  `-n 16` 贪心、`ROCE_MIN_RNR=1`。mode 1：`TP_DEBUG` 的 256 行**全部 `ndiff=0`、rel=0**，logits 转储与单机参考
+  **逐字节相同**（3,219,456 B），ids `48ed5e045be53d2f` **16/16 与参考一致**，路由决策 188/188 全同。
+  同一轮同一二进制的 mode 0：rel 最大 4.798e-07、logits 从第 1 字节就不同、ids 只对 9/16。
+  **负向对照**：mode 1 关通信两端各自给出不同的错答案（`0488b09024c2de03` / `d0b79eb00cfab0b2`，`COMM_OPS calls=0`）；
+  `--tp-no-slice` 两端 ids 与 logits 与参考逐字节相同（管道无罪）。
+- **round 22 的机制推论被否证**：`MOE_TRACE` 现在多一个 `step`（ubatch 序号），决策按 `(step, layer, token_pos)` 建键。
+  重做后（`-n 8`，188 条可比决策）：**专家集合不同只有 5 条**，首条在 `(step 5, layer 15, pos 9)`；仅顺序不同的是 30 条
+  （首条 `(step 0, layer 15, pos 4)`，专家 45/7 互换，权重 0.045170 / 0.044314）。层 0 的路由**没有任何变化**。
+  gate 权重漂移按层单调长大：l0–l1 1.0e-06 → l2 7.2e-05 → l3 6.1e-04 → l4–l15 2e-03…6e-03，最终 logits 2e-02 相对差。
+  也就是**连续放大**，不是"layer 0 的一次 argmax 被 1e-7 翻掉"；旧的「316 条里 132 条不同」是旧键跨步混比的产物。
+- **一条 rail 超时是 deadline 撞上首次集合算子的暖机**：本轮 15 次两机运行里 3 次 abort
+  （`completion timeout on rail enp101s0d1`）。已完成的运行里 `COMM_ALL max_us=93,089`（run 首调用 `blk.0.attn_tp`，
+  另有 39,273 / 17,446 µs），而 `poll_slice_ns` 是 100,000 µs；`--tp-poll-ms 500` 下同一命令通过（125.6 tok/s、
+  p50/p99 7.900/8.761 ms，ids 与 logits 仍是参考值）。`allreduce_cb()` 现会先打
+  `COMM_FAIL tag=… bytes=… polls_us=…`，让下一次发生能指到层。默认值仍留 100 ms（round 12 的坏 rail 判据）。
+- **代价照实写**：mode 1 每 token 16 次集合算子、每次 8,192 B（同一层是 mode 0 的 2 倍，因为掩码 gather 发送整张量），
+  `COMM_ALL` p50 22–25 µs ≈ 7.9 ms 步长的 4–5%；但步长没变快：同一二进制 mode 1 的 91.3 / 110.0 / 125.6 tok/s，
+  参考 127.1，mode 0 88.8 → 只能说"最好一次与单机持平，三次里两次更慢"，且 CPU 流水线的run间方差与待测效应同量级。
+  QKV 与整层注意力/MoE 仍两端各算一遍，这是只切 `wo` 的已知代价。`e3/artifacts/r23-gates.md`、ADR-0018 附录 19。- **R3 的图侧第一次落地**：fork 的 `build_attn_out_tp()` 取代 7 个 `build_attn` 变体里的注意力**输出投影**
   ——按 head 取 `wo` 的行段（rank r = 第 `[r·n/w, (r+1)·n/w)` 行，olMoE 上是 1024 行 = 8 头），
   乘出部分和，注意力输出后插 **AllReduce(SUM)**；libllama 不依赖 `tools/roce`，
   `llama_tp_configure(world, rank, no_comm, fn, user)` 把集合算子交给调用方，

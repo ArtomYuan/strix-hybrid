@@ -1073,3 +1073,95 @@ machine-bound, not build history — the round-21 question ("which build made th
 every library except the HIP one, which stays open with its section-level deltas recorded
 (`e3/state/r22-phase0-hashes.txt`).
 
+
+## Addendum 19 — the slice axis decides whether the ids survive; router flips are a symptom, not the cause (2026-11-30, round 23)
+
+Addendum 18 left a contradiction: the slice was exact to 1e-7 per layer, the greedy ids still diverged after 9
+tokens, and the explanation offered (a router argmax flipped by that 1e-7) could not be proven because the trace
+was keyed wrongly. This round closes it the other way: it makes the slice **bit-exact**, and it re-runs the trace
+on keys that can be trusted. The router is not the cause; re-associating a dot product is.
+
+**1. Two axes, and only one of them is free.** The attention output projection `wo` has two head-shaped axes, and
+they are not interchangeable:
+
+| mode | split | collective | per-dot-product arithmetic |
+|:--|:--|:--|:--|
+| 0 `input` (addendum 18) | head rows of the attention *output* (dimension `ne[0]`) | AllReduce(SUM) of partial sums | **changed**: full = one f32 sum over n inputs, slice = two f32 sums over n/2 plus an add |
+| 1 `output` (this round) | head rows of the *hidden dimension* (dimension `ne[1]`) | AllGather of complete dot products | **unchanged**: every output channel is computed by one rank from all n inputs, same weights, same kernel |
+
+Mode 1 is expressed with the AllReduce the runner already had: each rank fills its own channel block and leaves
+zeros in everyone else's, so the sum over ranks *is* the gather (`x + 0 == x` exactly). That keeps one collective
+operator, one transport call site, and no new protocol. `llama_tp_configure()` grew a `mode` argument;
+`--tp-split input|output` selects it. `--tp-no-slice` is new plumbing control: transport connected, graph
+untouched (`world=1` to the hook), so "the pipe disturbed the numbers" gets its own run instead of being inferred.
+
+**2. Mode 1 is bit-exact, measured.** Both boxes rebuilt from the same tree; `runner` `1c299093…` and `libllama`
+`d9aa5376…` byte-identical on both ends, `libggml-hip` **still not** (`2bcee880…` 83,676,560 B on A vs
+`38fad2dd…` 83,676,304 B on B — the same 256 B machine-bound delta as addendum 18 §5). olMoE `q4_k_m`, `--ngl 0`,
+`ROCE_MIN_RNR=1`, `--staging-mib 1`, `-n 16`, greedy; all numbers below are CPU-only, so the HIP delta does not
+enter them.
+
+| quantity | mode 0 `input` | mode 1 `output` |
+|:--|:--|:--|
+| `TP_DEBUG` rows with a nonzero gap (256 = 16 layers × 16 executions) | 256 / 256, rel up to **4.798e-07** | **0 / 256**, `ndiff=0` on all 10,240 elements |
+| logits vs single-machine reference (3,219,456 B dump) | differs from byte 1 | **byte-identical** |
+| ids FNV64 | `81adc6af9ac83e56` (9/16 tokens) | **`48ed5e045be53d2f` = the reference**, 16/16 |
+| router decisions vs reference (188 = 16 layers × 11.75 positions, `-n 8`) | 5 differ in expert set, 30 differ in order | **0 differ** |
+
+Id FNV64 is the same value addendum 18 recorded for the single-machine run, so "the reference" is stable across
+rounds. The criterion asked for ids within fp16 tolerance; what came out is stronger — identical ids and a
+byte-identical logit dump.
+
+**3. The negative controls both bite.** `--tp-no-comm` on mode 1: rank 0 keeps channels `[0,1024)` and zeros
+`[1024,2048)`, rank 1 the mirror, so the two ranks produce *different* wrong answers (A `0488b09024c2de03`,
+B `d0b79eb00cfab0b2`), `COMM_OPS calls=0`, and neither is the reference. `--tp-no-slice` on two ranks: transport
+up, `COMM_OPS calls=0`, ids and logits **byte-identical to the reference** — the plumbing is innocent, which is
+what makes the mode-0 difference attributable to the axis and not to "TP disturbs things".
+
+**4. The trace, re-keyed, refutes the addendum-18 hypothesis.** `llama-moe-trace.h` now also emits `step` (the
+0-based ubatch index), so a decision is keyed `(step, layer, token_pos)` and a comparison cannot mix steps. The
+earlier "132 of 316 decisions differ, first at layer 0 / token_pos 14" was an artifact of the old key: with
+`-n 8` the comparable population is 188 decisions and the picture is different —
+
+| measure | value |
+|:--|:--|
+| decisions compared (`-n 8`, ref vs mode 0) | 188 |
+| differing in *expert set* | **5**, first at `(step 5, layer 15, pos 9)` |
+| differing only in *top-k order* | 30 (first at `(step 0, layer 15, pos 4)`: experts 45 and 7 swap, weights 0.045170 / 0.044314) |
+| max gate-weight drift by layer | 1.0e-06 (l0–l1) → 7.2e-05 (l2) → 6.1e-04 (l3) → 2.1e-03…6.3e-03 (l4–l15) |
+
+So no routing decision at layer 0 changed; the router set stays identical through step 4 entirely, and the first
+set change is in the **last** layer at the sixth ubatch. What happens instead is monotone growth: a 1e-7 change in
+one projection becomes 1e-6 in the layer-1 gate weights, 7e-5 by layer 2, ~1e-3 from layer 3 on, and 2e-02
+relative in the final logits — a factor of ~10^5 across 15 layers at roughly x60 per layer early on. The router is
+an amplifier of that growth, not its origin; "a near tie flipped" was the wrong description of a continuous
+divergence, and the ids' 9/16 agreement was the tail of it.
+
+**5. A rail deadline, not a lost message.** Three of fifteen runs this round aborted with
+`terminate called after throwing roce::TransportError: completion timeout on rail enp101s0d1`. The mechanism is
+in the numbers that did complete: `COMM_ALL` reports `max_us=93,089` on the run's **first** collective
+(`blk.0.attn_tp`; also 39,273 µs and 17,446 µs in other runs), against a `poll_slice_ns` deadline of 100,000 µs
+(`rail.cpp` `wait_one`). The first entry into the collective after model load is the expensive one — round 20
+measured the same 15–23 ms warm-up on rank 0 — and this round measured it close enough to the deadline that an
+unlucky run crosses it. With `--tp-poll-ms 500` the identical run passes (125.6 tok/s, p50 7.900 / p99 8.761 ms,
+ids and logits still the reference). The abort is therefore a deadline setting on a warm-up cost, not a transport
+defect; `allreduce_cb()` now prints `COMM_FAIL tag=… bytes=… polls_us=… what=…` before the abort so a future
+occurrence names its layer instead of looking anonymous. Raising the default is left open: 100 ms is the
+dead-rail detector round 12 wanted, and a first-call exception would be the smaller change.
+
+**6. Cost, stated as a cost.** Per-token collectives are 16 (one per layer), payload 8,192 B each in mode 1
+(the full two-rank gather, i.e. 2x the bytes mode 0 needs for the same layer). `COMM_ALL` p50 is 22–25 µs,
+so ~0.35–0.40 ms of a 7.9 ms step — 4–5%. The step is nevertheless *not* faster than single-machine: samples for
+the same binary were 91.3, 110.0, 125.6 tok/s for mode 1 and 127.1 for the reference, with mode-0 at 88.8.
+The honest reading is "TP=2 with this slice is at best level with the single machine (125.6 vs 127.1, one run),
+worse in two of three samples, and run-to-run variance of the CPU pipeline is comparable to the effect being
+measured". Same-layer QKV and the whole attention and MoE stack are still computed twice; that is the known cost
+of slicing only `wo`, not a measurement error.
+
+**7. What is still open.** (a) `libggml-hip` is not one binary across the two boxes, so "same accelerator library"
+is still false; every number here is CPU-only. (b) The gather is 2x the necessary bytes — a real AllGather would
+halve it; the masked AllReduce was chosen because it reuses a verified operator. (c) Mode 0's 1e-7 is *not* a bug
+and should stay in the record: it is what a textbook row-parallel split costs, and it is enough to break greedy
+equality on this model. (d) `--tp-poll-ms` default remains 100 ms; the first-collective warm-up is the item that
+would make it safe.
+
