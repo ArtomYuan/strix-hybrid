@@ -1,7 +1,10 @@
 # 0018 — Dual-rail RoCE v2 with a self-built multirail transport (M1)
 
 **Date:** 2026-11-30
-**Status:** accepted (local only — the branch is not pushed)
+**Status:** accepted (local only — the branch is not pushed). Closed 2026-12-01 with a negative result on the
+TP=2 speed gate: the transport meets its corrected criterion, the two-machine form does not beat one box, and
+its value is restated as capacity. See §「收束（2026-12-01）」and Addenda 39–46 for the speed line, Addendum 47
+for the build unification.
 
 ## Context
 
@@ -59,6 +62,66 @@ Two hardware facts decided the design before any code was written (`e3/artifacts
   allreduce still completes after physically pulling one rail, then recovers when it comes back.
 - If x8 is ever restored, re-measure before restating any bandwidth target — the 50–60 Gb/s figure from
   the original plan was an estimate that the hardware contradicted.
+
+## 收束（2026-12-01）：状态 · 实测清单 · 负结果清单
+
+这一节不是新的论证，是把 47 条附录里**要长期被引用的那几张数**和**被否掉的那几条路**集中到一处。
+每条都指向产出它的附录或证据文件；本 ADR 自身不重算任何数字。
+
+### 实测（measured，每条的产出物都在内网笔记树 `e3/`）
+
+| 项 | 数 | 证据 |
+|:--|:--|:--|
+| 单 rail 带宽（1 MiB / 8 MiB，RC，1 QP） | **27.70–27.82 Gb/s**（Gen3 x4 上限 ≈31.5 的 88%） | `e3/artifacts/roce-bench.md` §2.1 |
+| 小消息延迟（2 B，20000 次，`ib_write_lat` t_avg） | **1.00–1.01 µs** | 同上 §2.2 |
+| 双 rail 并发（两进程） | 14.29 + 14.29 = **28.58 Gb/s**（不翻倍） | 同上 §5 |
+| 自研传输（8 MiB，depth 8，单进程分条） | 单 rail **27.76** / 双 rail **27.58** Gb/s | `e3/artifacts/roce-lib.md` §4 |
+| 内核 TCP 对照（同一根线） | 15.03–18.86 Gb/s（RDMA 1 MiB 26.67 ⇒ **1.77×**） | 同上；附录 6 |
+| RPC 路径字节闸门 | 请求方向 30 腿 / 390 连接全 rc=0、每块两端 digest 相同；响应方向每腿 17 笔 / 3,420,672 B 两端相同 | 附录 4/5/11 |
+| 拔 rail（物理 down） | allreduce 完成 → 恢复；`DETECT_MS` 4158/4292/4223 | 附录 3/11 |
+| R1 runner 与 CLI 逐 token 一致 | 120 B 文本 sha256 `eee3ff50…`、ids 32/32，七轮复验同一值 | `e3/artifacts/runner-r1.md`、`r18-r1-gate.txt` |
+| R2 集合算子进图 | 两机最大相对误差 **1.09e-7**（判据 1e-3），两端 digest 相同 | `e3/artifacts/runner-r2.md` |
+| TP=2 数值正确性 | 16/16 层 ids 一致（`48ed5e045be53d2f`）、两 rank logits 逐位相同、`rel` 1.87e-02 属重结合类 | 附录 19/36–41 |
+| TP=2 速度（8 个独立二进制） | 最好仍 **+19.72%**（p50 5.956 对 4.975 ms/token） | 附录 39–46、`e3/artifacts/r49-gates.md` §7 |
+| 差距的构成 | 集合算子**内部**只占 **11%**（+8.8 µs/层）；**72 µs/层在回调之外，未定位** | `r49-gates.md` §6 |
+| 双机容量（同一账本） | 专家分片 **53.692%** = 2,261,379,072 B、设备 **2,439.2 MiB**；单机 100% / **4,299.2 MiB** | `r49-gates.md` §8 |
+| 构建统一 | 五个库 + 150/150 目标文件逐字节相同；`libggml-hip` 两端 **`7d3242a150366052`**、83,676,552 B；跨机 GPU ids/logits **`rel_max=0.000000e+00`** | 附录 47、`e3/state/r50-libs-fold.txt` |
+
+### 构建不统一那条根因与修法（附录 47，写在这里因为它是所有跨机 GPU 数字的前提）
+
+两端 `libggml-hip` 从 round 32 起就不同（A `85b76cd2` / B `14f26248`）。round 32/34 用目标文件、ELF 段
+（31 段里 11 段相同，含 `.hip_fatbin`）、`.comment`、后端认领表判定为"一份实现、两次编译"——那是**判断**，
+不是同一性：那些树是补丁叠出来的，两端各自 `git archive`，没有一轮证明过**输入**逐字节相同。
+round 50 用构造消掉它，只有一个答案：
+
+- **根因**：**编译器解析到的 C++ 头不同**。用工具链自己的驱动量（不是从目标文件反推）——
+  `hipcc -E -x c++ -v /dev/null` 在一台解析 `/usr/include/c++/15`，另一台解析 **`c++/16`**
+  （那台同时装了 15 与 16 两套 GCC），于是同一个 `.cu`、同一绝对路径、逐字节相同的命令行，
+  两次 include 了**不同的 libstdc++**。
+- **修法**：`-DCMAKE_HIP_FLAGS=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15`，两端都钉到 `c++/15`。
+- 增量残留、CMake 缓存、构建时刻、路径嵌入、编译单元顺序这五类被构造排掉（新树、新构建目录、
+  `SOURCE_DATE_EPOCH=1764547200`、两端同一绝对路径、同一 `-j32`）。
+- 顺带修了两个只有从零构建才暴露的 bug：TP applier 的"从干净树打"入口从 v11 起坏了十四轮
+  （锚点写的是无守卫那句，而 v8 早就写带守卫的），以及两端 `MOE_TRACE` 基础头停在 round 23 之前。
+- **钉子不是改机器**：另一台仍装着 `c++/16`，任何漏掉该参数的构建会静默拿另一套头。
+  **耐久做法是两端装同一版 GCC，没做。** 部署树 `~/src/tp-r32` 也没重建（两端现役库仍是旧的一对）。
+
+### 负结果（照写，不许被后来的复述磨平成"待优化"）
+
+1. **没有带宽聚合**：双 rail 28.58 Gb/s 对单 27.70（+3.2%），共享同一条 PCIe x4。任何"50–60 Gb/s"的说法都是错的。
+2. **"1 MB ≥ 2× TCP" 判据未达**：实测 1.77×。缺口是 PCIe 宽度，不是传输层。
+3. **`timeout` 不是旋钮**：驱动把请求值报成 16，A/B 为负，已回退 12（附录 4）。
+4. **端口计数器证不了 RNR**：mlx4 不把重试暴露到 sysfs，42 个计数器只动了 4 个且全是流量（附录 14）。
+5. **`set_tensor_backend` 钉住消费者会静默算错**：布局全对、`Y` 相对误差 1.0e7、两端逐位相同 ⇒
+   跨机 digest 相等会误判通过（附录 8）。
+6. **TP=2 速度是负的**：八个二进制落在 +19.7–22.1%，最好 +19.72%；要 ≤5% 还得再 −45.77 µs/层。
+   `STOP_SPEED_LINE`。
+7. **两条装载期分片轴在两个 rank 上不成立**：叠加要四个 rank（算术不是 bug），`twoaxis` 的 31.262%
+   属于一条算不出模型的臂 ⇒ **53.692% 是地板**（附录 40）。
+8. **掩码 op 的价不是"过一次界"**：没人读的 op 免费（+3.06 µs/层，n.s.）；价在那次回程的 `cast`
+   （+12.09）与乘法（+6.03，n.s.）上（附录 42/44）。
+9. **"每 token 16 次同步"才是地板的主因**，不是单次往返的字节量：字节减半墙钟无反应（附录 20/23）。
+10. **回调外 72 µs/层未定位**：这只仪器（`TP_CALL_LOG`）看不到调度器与加速器那一侧（附录 46）。
 
 ## Evidence
 

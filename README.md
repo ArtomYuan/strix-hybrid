@@ -33,19 +33,21 @@
 src/ include/         2026-10 实验留下的引擎骨架（.sx 容器加载、KV、NPU 后端接口）——将被新引擎替换或复用为后端适配层
 tools/                39 个实验期工具（引擎子进程、selftest、打包与转换脚本），面向 395（HIP gfx1151 + XRT）
 Makefile              构建上述骨架；通用 GPU 路径由 ggml 适配层提供，不在这里
-engine/               E0+E1a 已落地：加载/Placement/LRU 缓存计量/字节不变性 + 命令行 + 单测（项数以 `make engine-test` 输出为准）；E3-min 离线件已铺（backend/trace 协议+统计器，见 engine/README.md）
+engine/               E0+E1+E2+E3-min 已落地并实测：加载/Placement/LRU 缓存计量/字节不变性/真路由 trace（45,855 条 / 16 层与 21,277 条 / 48 层）+ 命令行 + 单测（项数以 `make engine-test` 输出为准）；实测表见 engine/README.md
 docs/decisions/       ADR：架构决策与依据（索引见 docs/decisions/README.md；第一版只读 0009–0014 就够）
 docs/LESSONS.md       实验期的结论、口径与被否决的路
 ARCHIVE.md            实验记录外移的去处、锚点对照、重写与脱敏做了什么
 ROADMAP.md            引擎阶段计划（E0–E4，每阶段一个可测闸门）
 ```
 
-`engine/loader`、`engine/core/placement`（plan+cache）、`engine/cli`、`engine/tests`、`engine/backend/{trace,adapter}`（ADR-0015 草案的消费端）**已经落地**；
-`engine/parallel/{tp,ep}` 尚未创建，真 runner 在 `.tasks/TASK-001.md`（阻塞待指令），顺序与闸门见 [ROADMAP.md](ROADMAP.md)。
+`engine/loader`、`engine/core/placement`（plan+cache）、`engine/cli`、`engine/tests`、`engine/backend/{trace,adapter}`（[ADR 0015](docs/decisions/0015-e3min-backend-trace.md) 的消费端）**已经落地**；
+`engine/parallel/{tp,ep}` 尚未创建，TP/EP 的机器侧在 `tools/runner/`（R1/R2 过闸门，E3 双机速度判据未过，见 [ROADMAP.md](ROADMAP.md)）。
 
 ```bash
 make engine-test                                    # 纯标准库；通过项数以输出为准
 python3 -m engine.cli.scan_gguf 你的.gguf --vram 24 --ram 96 --json plan.json
+# A/B 与真 trace 消费要两个真件：ENGINE_GGUF_MOE=q4_k_m ENGINE_GGUF_MOE_ALT=q2_k
+#   权重不进 git；取件与校验的复现命令见 engine/README.md 的「真件资产」一节
 ```
 
 ## 提交前必须做的一件事

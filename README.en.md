@@ -37,20 +37,23 @@ the raw logs and the round-by-round process live in the archive repository.
 src/ include/         engine skeleton left over from the 2026-10 lab (.sx container loader, KV cache, NPU backend interface)
 tools/                39 lab-era tools (engine subprocess, selftest, pack/convert scripts), built for the 395 (HIP gfx1151 + XRT)
 Makefile              builds the skeleton above; the general GPU path comes from the ggml adapter layer, not from here
-engine/               E0+E1a landed: loading, placement, LRU cache metering, byte invariance + CLIs + unit tests (read the count from `make engine-test`); E3-min offline pieces (backend/trace protocol + stats CLI) are in place
+engine/               E0+E1+E2+E3-min landed and measured: loading, placement, LRU cache metering, byte invariance, real router traces (45,855 rows / 16 layers and 21,277 rows / 48 layers) + CLIs + unit tests (read the count from `make engine-test`); measured tables in engine/README.md
 docs/decisions/       ADRs: architecture decisions and the evidence behind them (index in docs/decisions/README.md; 0009-0014 are the v1 readings)
 docs/LESSONS.md       lab conclusions, measurement methodology, and the routes that were disproven
 ARCHIVE.md            where the experiment record went, the anchor cross-reference table, what the rewrite and redaction did
 ROADMAP.md            engine phases E0-E4, each ending in a measurable gate
 ```
 
-`engine/loader`, `engine/core/placement` (plan+cache), `engine/cli`, `engine/tests` and `engine/backend/{trace,adapter}` (the consumer side of draft ADR-0015) **are landed**;
-`engine/parallel/{tp,ep}` do not exist yet and the real runner lives in `.tasks/TASK-001.md` (blocked on owner instruction) — phases and gates are in
+`engine/loader`, `engine/core/placement` (plan+cache), `engine/cli`, `engine/tests` and `engine/backend/{trace,adapter}` (the consumer side of [ADR 0015](docs/decisions/0015-e3min-backend-trace.md)) **are landed**;
+`engine/parallel/{tp,ep}` do not exist yet and the machine side of TP/EP lives in `tools/runner/` (R1/R2 pass their gates; E3's two-machine speed gate did not) — phases and gates are in
 [ROADMAP.md](ROADMAP.md).
 
 ```bash
 make engine-test                             # standard library only; read the pass count from the output
 python3 -m engine.cli.scan_gguf model.gguf --vram 24 --ram 96 --json plan.json
+# the A/B sweep and the real-trace path need two checkpoints:
+#   ENGINE_GGUF_MOE=q4_k_m ENGINE_GGUF_MOE_ALT=q2_k
+#   weights stay out of git; the fetch-and-verify commands are in engine/README.md (section "真件资产")
 ```
 
 ## One thing to do before you push
