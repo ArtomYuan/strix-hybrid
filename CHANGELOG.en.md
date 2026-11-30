@@ -7,6 +7,31 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- **`libggml-hip` settled: one source tree, two libstdc++ versions — the GPU backend is unblocked**: one
+  tarball (`git archive HEAD`, sha256 `ea71b345…`, 38,864,570 B) was shipped and **verified before extraction**,
+  both ends extracted it to the same path `~/src/tp-r32`, configured with the same `cmake` line, built with
+  `LC_ALL=C -j32` (121/122 s, 0 errors). The four CPU-side libraries are byte-identical; `libggml-hip` is
+  `85b76cd2…` 83,676,544 B on A and `14f26248…` 83,676,296 B on B. **148 of 150 object files are
+  byte-identical**; the two that differ (`ggml-cuda.cu.o`, `mmq.cu.o`) were compiled with a **byte-identical
+  command line**. `.rodata` and `.hip_fatbin` (65,172,576 B) are identical; only three symbols change size, all
+  of them libstdc++ inlining sites (`ggml_cuda_init`, `ggml_cuda_device_description`, one
+  `std::rotate<ggml_tensor**>`), and mmq's entire 30-byte difference sits in `ggml_cuda_mmq_get_prec_env()`.
+  Cause: the same clang binary, but A resolves `include/c++/15` and B resolves `include/c++/16` (B has gcc-16
+  installed). One runner binary on both ends with each end's own library produces ids `48ed5e045be53d2f` and
+  logits `c957eca747f7c90d` on both — functionally equivalent. ADR-0018 addendum 28.
+- **First TP measurement on `--ngl 99`, plus a timing-instrument fix**: `llama_context::decode()` ends with its
+  `synchronize()` commented out, so on the GPU backend `PIPE` was measuring submission time (the first leg
+  reported 1435 tok/s). `runner` now calls `llama_synchronize` inside the timed window and prints
+  `TIMING_SYNC on=1 ngl=N`; it also gained `MEMSTAT` (VmRSS/VmHWM/VmSize/VmSwap from `/proc/self/status`),
+  `--tp-shard-experts`, and new `TP_MOESTAT` fields (`sharded_tensors`/`weights_bytes_loaded`/
+  `experts_total`/`experts_local`).
+- **`apply_tp.py` v6: R4's first memory step (expert-dim sharding)**: the loader registers the three expert
+  matrices by name suffix, `create_tensor()` builds them with `ne[2]/world`, all four read paths in
+  `load_all_data()` add `tp_off`, and `get_mapping_ranges()` follows the half. `build_moe_ffn()` maps global ids
+  into local numbering and multiplies foreign experts' weights by zero with two CPU-side custom ops. Measured
+  `weights_bytes_loaded` = 1,950,351,360 B per rank over 48 tensors, and CPU-backend `VmRSS` falls from
+  4,476,948 kB to 2,578,784 kB (−42.4%). **The correctness gate does not pass** yet — see
+  `e3/artifacts/r32-gates.md` §3.3 for the three isolating experiments.
 - **The preposted receive ring is now the default, because the slot is sized by the payload
   (`ROCE_RX_DEPTH` default 1 -> 2)**: `tools/roce`'s `RailSet::open(netdevs, blen, max_msg = 0)`
   derives the slot from `max_msg` (`align4096(max_msg)`) and **grows** the staging buffer to

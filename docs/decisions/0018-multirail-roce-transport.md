@@ -1598,7 +1598,8 @@ fifteen decode samples, not a percentile of thousands.
 ## Addendum 26 — the expert split's error is created by the router, not by the split (2026-11-30, round 30)
 
 **1. Addendum 25 left one number missing, on purpose.** It reported the expert-FFN split's
-end-to-end effect (el = 2.440e-02 on the logits, deterministic) and stated that the in-layer
+end-to-end effect (
+el = 2.440e-02 on the logits, deterministic) and stated that the in-layer
 error had not been measured, because `TP_DEBUG`'s probe only covered `build_attn_out_tp`. Without that
 number two very different stories fit the same data: a split that computes `rel 1e-2` per layer
 (wrong, and the ids would be surviving by luck) or a split whose per-layer error is `~1e-7` and
@@ -1731,3 +1732,112 @@ new binaries (`runner`, `comm_pair`, `roce-test`, `roce-bench`) are byte-identic
 `libggml-hip` is **still two binaries** (`2bcee8809ad3b5c6` 83,676,560 B vs `38fad2dda36a2d9e`
 83,676,304 B, the same 256 B delta as rounds 22–30), and every number above is a CPU-backend
 measurement (`--ngl 0`).
+
+## Addendum 28 — libggml-hip is two binaries because of libstdc++, not because of two implementations (2026-11-30, round 32)
+
+**1. The question this closes.** Every round from 21 to 31 shipped its numbers with the same caveat: the
+CPU-side libraries are byte-identical on both boxes, `libggml-hip` is not. Until round 31 that was harmless,
+because every TP leg was measured with `--ngl 0`. The moment a result is asked for on the GPU backend, the
+caveat becomes the answer's weakest link: is one of the two boxes running a different ggml, or the same ggml
+built twice?
+
+**2. Removing the variables that were still in play.** Round 22 already built both ends from `git archive HEAD`
+at the same absolute path with the same flags, so "different checkout" was out. What was not fixed: each end
+archived its own tree, the build was never audited at object level, and "same flags" was a memory. Round 32
+fixes all three. One tarball, made on A (`git archive --format=tar HEAD`, sha256
+`ea71b3452bd579ee0d8e99f58683637d380af183aed9c1010723757c00aa4e8f`, 38,864,570 B, HEAD `79c69f4b…`), shipped
+to B by `scp`, and **verified on the far end before extraction** — so the inputs are byte-identical, not
+merely the same commit. Both extracted to `/home/artom/src/tp-r32`, both configured by the same `cmake` line
+with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, both built with `LC_ALL=C TZ=UTC` and `-j32`: 121 s and 122 s,
+0 errors, 13 warnings each.
+
+**3. Still two files.** `libllama 5729afdb…`, `libggml 5ec78dac…`, `libggml-base 0b071956…`,
+`libggml-cpu bcabc6d9…` are identical on both ends. `libggml-hip` is **`85b76cd2…` 83,676,544 B on A and
+`14f26248…` 83,676,296 B on B** — a 248-byte delta, same family as the 256/408 B of rounds 22–31.
+
+**4. Object level: 148 of 150 are byte-identical.** The two that differ are `ggml-cuda/ggml-cuda.cu.o`
+(355,816 vs 355,416 B) and `ggml-cuda/mmq.cu.o` (same size, different bytes). Both were compiled with a
+**byte-identical command line** — the per-file command hashes in the two `compile_commands.json` files agree
+(`7180ae216a18c768` and `79688856953c9a15`). So neither the source, nor the compiler invocation, nor the
+build directory explains them.
+
+**5. ELF forensics: the GPU code is identical, the host glue is not.** In `ggml-cuda.cu.o`, `.rodata` is
+identical (1,872 B), `.hip_fatbin` is identical (11,160 B; the library-level `.hip_fatbin` is 65,172,576 B on
+both, also identical), and `.text` differs (102,482 vs 102,322 B). Only three symbols change size:
+`ggml_cuda_init` (3342→3178), `ggml_cuda_device_description` (2475→2473, and after normalising addresses its
+637 instructions are *the same*), and one `std::rotate<ggml_tensor**>` instantiation (1303→1347). The
+5,270 differing runs in `.text` are dominated by shifted relative jumps: two functions changed length, so
+everything after them moved. In `mmq.cu.o` the whole difference is **4 runs / 30 bytes, all inside
+`ggml_cuda_mmq_get_prec_env()`** — the function that does `getenv("GGML_CUDA_MMQ_PREC")` +
+`std::string` + `std::tolower()`.
+
+**6. The cause.** Same clang binary on both ends (`72967e6bb7977da4`, clang 24.0.0), same command line, but
+**different C++ standard library headers**: A resolves `/usr/lib/gcc/x86_64-linux-gnu/15/.../include/c++/15`,
+B resolves `.../16/.../include/c++/16`, because B has `gcc-16` installed and clang picks the newest. That is
+exactly why the two differing translation units are the two whose code inlines `std::string`/`std::tolower`/
+`std::rotate`. A second, unrelated host difference is worth recording because it shows up in the build: B has
+the OpenSSL development headers, so 75 `common/`/`app/`/`tools/` translation units get
+`-DCPPHTTPLIB_OPENSSL_SUPPORT` on B and not on A, and B generates three test translation units A does not
+(453 vs 450 compile commands). None of those are ggml.
+
+**7. Verdict: functionally equivalent, and now it is a measurement.** The evidence chain is: identical source
+bytes → identical compiler binary → identical command line for the differing units → 148/150 objects
+identical → **all GPU device code identical** → the differing host functions are libstdc++ inlining sites.
+To make "equivalent" something other than an inference, one runner binary (`a536eca1…`, byte-identical on
+both ends) was run on each box with **that box's own libggml-hip**, same prompt, `--ngl 99`, greedy `-n 16`:
+both produce ids `48ed5e045be53d2f` and both write a 3,219,456-byte logits dump with sha256
+`c957eca747f7c90d`. Bit-identical output from two builds whose `.text` is not bit-identical.
+
+**8. What this unlocks, and the standing rule.** The GPU backend is no longer a blocked axis: a differing
+`libggml-hip` hash is *expected* and harmless, and the honest way to report a GPU leg is to name the pair.
+Standing rule from here on: **every leg that uses the HIP backend records both `libggml-hip` hashes** — as of
+this round they are `85b76cd2…` (A) and `14f26248…` (B). The companion rule is the one this round had to
+learn the hard way: a GPU leg must also record that its timing synchronized (see addendum 29).
+
+**9. What this does not fix.** The two boxes still build different bytes. Making them identical means either
+installing `gcc-16` on A or pinning clang's `--gcc-toolchain`; neither is done, because with the verdict above
+the difference costs nothing measurable. If a future result ever needs byte-identical GPU libraries (e.g. a
+hash-based cache or a signed artifact), that is the lever.
+
+## Addendum 29 — TP runs on the GPU backend and passes the gate, and the GPU is where its win disappears (2026-11-30, round 32)
+
+**1. An instrument bug had to be fixed first, and it invalidated the first number.** The first `--ngl 99`
+single-machine leg reported **1435 tok/s** on a 7B-parameter MoE — physically impossible. Root cause:
+`llama_context::decode()` ends with its `synchronize();` **commented out**, so on the GPU backend
+`llama_process()` returns once the graph is submitted and `PIPE` was measuring submission time. `runner` now
+calls `llama_synchronize(ctx)` inside the timed window for the prompt graph and for every decode step, and
+prints `TIMING_SYNC on=1 ngl=<N>` so a run states its own discipline. The CPU reference was re-measured under
+the same rule, so the two arms are comparable; the R1 gate re-ran on the new binary and is unchanged
+(`eee3ff509317c630`, 120 B, 32/32 ids `da3c53107fa4cbf6`).
+
+**2. The gate passes on the GPU.** olMoE `q4_k_m`, `--ngl 99`, greedy `-n 16`, 16 threads: TP=2 with the expert
+FFN slice produces ids `48ed5e045be53d2f` on four clean legs — equal to the **GPU single-machine reference**
+and also equal to the **CPU single-machine reference** (the two backends agree on this model's greedy ids).
+The ranks agree bit-for-bit with each other; logits are `rel=2.949e-02` against the reference (rounds 29–31
+measured 2.440e-02 on CPU — same class, ids unchanged). The negative control still fails as required
+(cli `800dd82c…` vs srv `cab95a05…`, `RANKS_AGREE=0`, `calls=0`).
+
+**3. And the win does not transfer.** Three-leg medians (p50 ms/token): GPU single machine **4.973 / 4.977 /
+4.979**, GPU TP **4.939 / 4.936 / 4.924**, CPU single machine 7.964 / 7.588. TP is 0.04–0.06 ms better on p50
+and 3–5% *worse* on tok/s (174–179 vs 183–185), because mean/p99 carry the collectives: 256 calls,
+2,588,672 B, p50 17 µs, `coll_us_per_graph` 310–431 µs, 6.3–8.7% of the step. On CPU the same split bought
+1.47 ms/token of compute (round 29); on the GPU the compute it removes is small and the 16 collectives are not.
+This is a negative result about R4's *speed* claim on this backend, and it is the second time the arithmetic
+has said the lever is round trips, not bytes.
+
+**4. Two of five GPU TP legs aborted on the dead-rail deadline.** `COMM_FAIL tag=moe.blk.15.moe_tp
+bytes=8192 polls_us=100047…100086 what=completion timeout on rail enp101s0d1`, with the peer's prompt graph
+at 259–261 ms against 86 ms on the legs that survived, i.e. the 100 ms window cannot tell "the peer is slow"
+from "the rail is gone". `--tp-poll-ms 500` fixes the leg (`max_us` 937 / 550). Round 24's warm-up warms the
+transport, not the GPU's first-touch kernel cost, and the prompt graph's `step 0` lands inside the window.
+Next: either a 500 ms deadline for GPU legs, or one dummy decode before the real prompt.
+
+**5. R4's memory step: the accounting works, the routing mask is wrong.** `apply_tp.py` v6 loads only this
+rank's half of `up_exps`/`gate_exps`/`down_exps` — the expert axis is GGML's outermost, so the half is a
+contiguous byte range and the loader reads nothing else. Measured: `weights_bytes_loaded=1,950,351,360` B per
+rank over 48 tensors (32 of 64 experts), and on the CPU backend `VmRSS` after load falls from 4,476,948 kB to
+2,578,784 kB (−42.4%). The ids gate **fails** (`b3bc34ea…` on GPU, `6615e4d8…` on CPU, rank agreement intact,
+`rel=1.052`), so the routing rewrite — local ids + a 0/1 mask multiplied into the router weights — is wrong,
+while the loader and the collective are right. The negative control (`--tp-no-comm`) still disagrees between
+ranks. r32-gates.md §3.3 lists the three experiments that isolate it, starting with "mask only, no sharding":
+if an identity mask changes the ids, the fault is in the custom ops, not in the load.

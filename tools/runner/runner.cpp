@@ -43,6 +43,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -110,6 +111,9 @@ struct Args {
     // MoE block is 75.0%, so this is the split whose arithmetic can. Independent of
     // --tp-stride so the two axes can be measured one at a time.
     int tp_moe = 0;
+    // v6: load only this rank's half of the expert weights (needs --tp-world > 1
+    // and a fork patched with apply_tp.py v6).
+    int tp_shard_experts = 0;
     // Pay the first collective's cost before the graph instead of inside it. The
     // first call after model load measured 17-93 ms (round 23) against a 100 ms
     // dead-rail deadline, and 3 of 15 two-rank runs aborted on it. The warm-up is
@@ -172,6 +176,8 @@ void usage(const char * argv0) {
         "  --tp-stride K       slice only every K-th layer (default 1 = every layer,\n"
         "                      0 = none: transport up, no traffic in the graph)\n"
         "  --tp-moe 0|1        R4: also split the expert FFN intermediate dimension\n"
+        "  --tp-shard-experts 0|1  R4 v6: load only this rank's half of the\n"
+        "                      expert weights (memory axis; ids are remapped)\n"
         "                      (default 0). One collective per MoE layer, and the\n"
         "                      answer is no longer bit-exact against the reference\n"
         "  --tp-warmup N       0 disables the pre-graph warm-up collective (default 1)\n"
@@ -266,6 +272,14 @@ Args parse(int argc, char ** argv) {
                 a.show_help = true;
             }
         }
+        else if (k == "--tp-shard-experts" && need_value(i, argc, argv[0])) {
+            a.tp_shard_experts = std::stoi(next());
+            if (a.tp_shard_experts != 0 && a.tp_shard_experts != 1) {
+                std::fprintf(stderr, "%s: --tp-shard-experts wants 0 or 1, got %d\n",
+                             argv[0], a.tp_shard_experts);
+                a.show_help = true;
+            }
+        }
         else if (k == "--tp-warmup" && need_value(i, argc, argv[0])) { a.tp_warmup = std::stoi(next()); }
         else if (k == "--tp-warmup-poll-ms" && need_value(i, argc, argv[0])) {
             a.tp_warmup_poll_ms = std::stoi(next());
@@ -335,6 +349,34 @@ bool write_file(const std::string & path, const void * data, size_t n) {
     const bool ok = n == 0 || std::fwrite(data, 1, n, f) == n;
     std::fclose(f);
     return ok;
+}
+
+// ── memory, read from the kernel, not from our own accounting ────────────────
+// R4's memory claim is "each rank only holds its half of the expert weights".
+// mmap and the HIP allocator both make the process's real footprint something
+// only /proc knows, so the number is taken from /proc/self/status at named
+// points instead of being summed by hand. VmRSS is resident, VmHWM the high
+// water mark (which is what a "did the other half ever get touched" question
+// actually asks), VmSize the virtual size.
+void memstat(const char * when) {
+    int64_t vm_rss = -1, vm_hwm = -1, vm_size = -1, vm_swap = -1, threads = -1;
+    if (FILE * f = std::fopen("/proc/self/status", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f) != nullptr) {
+            long long v = 0;
+            if (std::sscanf(line, "VmRSS: %lld", &v) == 1)         { vm_rss   = v; continue; }
+            if (std::sscanf(line, "VmHWM: %lld", &v) == 1)         { vm_hwm   = v; continue; }
+            if (std::sscanf(line, "VmSize: %lld", &v) == 1)        { vm_size  = v; continue; }
+            if (std::sscanf(line, "VmSwap: %lld", &v) == 1)        { vm_swap  = v; continue; }
+            if (std::sscanf(line, "Threads: %lld", &v) == 1)       { threads  = v; continue; }
+        }
+        std::fclose(f);
+    }
+    std::printf("MEMSTAT when=%s pid=%d VmRSS_kb=%lld VmHWM_kb=%lld VmSize_kb=%lld "
+                "VmSwap_kb=%lld threads=%lld\n",
+                when, (int) getpid(), (long long) vm_rss, (long long) vm_hwm,
+                (long long) vm_size, (long long) vm_swap, (long long) threads);
+    std::fflush(stdout);
 }
 
 // One comm context for the process. Inactive (world == 1) it turns the collective
@@ -564,6 +606,11 @@ int main(int argc, char ** argv) {
 
     llama_backend_init();
 
+    // v6 has to be configured before the load: the loader decides per tensor
+    // whether to create the full expert matrix or only this rank's half.
+    llama_tp_shard_configure(tp_on ? a.tp_world : 1, a.tp_rank,
+                             tp_on ? a.tp_shard_experts : 0);
+
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = a.ngl;
 
@@ -590,6 +637,11 @@ int main(int argc, char ** argv) {
         return 1;
     }
     llama_set_n_threads(ctx, a.n_threads, a.n_threads_batch);
+
+    // Which timing discipline produced the numbers below, in the run's own words.
+    // Every round before 32 measured --ngl 0, where this line changes nothing.
+    std::printf("TIMING_SYNC on=1 ngl=%d\n", a.ngl);
+    memstat("after_load");
 
     // The hook has to be installed before the first graph is built.
     // --tp-no-slice passes world=1 on purpose: the graph then takes the plain
@@ -692,8 +744,17 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "runner: prompt decode failed\n");
         return 1;
     }
+    // Round 32: decode() ends with its synchronize() commented out, so on the GPU
+    // backend everything measured here would be *submission* time, not compute
+    // time — the first GPU leg reported 1435 tok/s on a 7B-MoE model, which is how
+    // that was caught. One synchronize inside the timed window makes the number
+    // the wall clock the objective asks for. On CPU it costs nothing measurable,
+    // and the CPU reference was re-measured with it so that the two arms are
+    // comparable (TIMING_SYNC says which discipline produced a given run).
+    llama_synchronize(ctx);
     const double prompt_ms = (double) (now_ms_us() - t_prompt0) / 1000.0;
     llama_batch_ext_clear(batch);
+    memstat("after_prompt");
 
     std::vector<llama_token> out_ids;
     std::string text;
@@ -761,6 +822,10 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "runner: decode failed at step %d\n", i);
             return 1;
         }
+        // Same reason as the prompt graph above: without this the GPU arm reports
+        // launch time. Every step, not just the last one, so no sample is a
+        // submission-only outlier.
+        llama_synchronize(ctx);
         step_ms.push_back((double) (now_ms_us() - t0) / 1000.0);
         llama_batch_ext_clear(batch);
         last_idx = idx;
@@ -848,13 +913,18 @@ int main(int argc, char ** argv) {
         // MoE blocks built, not MoE blocks executed: the context builds one graph per
         // shape and re-executes it, so a value of 32 with 16 MoE layers means the
         // prompt and decode shapes were both built.
+        uint64_t st_wload = 0, st_shard_t = 0, st_nexp = 0, st_nlocal = 0;
+        llama_tp_memstat(&st_wload, &st_shard_t, &st_nexp, &st_nlocal);
         std::printf("TP_MOESTAT moe_sliced=%llu moe_skipped=%llu moe_layers=%llu moe=%d "
-                    "calls=%llu calls_per_graph=%.2f\n",
+                    "calls=%llu calls_per_graph=%.2f sharded_tensors=%llu "
+                    "weights_bytes_loaded=%llu experts_total=%llu experts_local=%llu\n",
                     (unsigned long long) st_moe_sliced, (unsigned long long) st_moe_skipped,
                     (unsigned long long) (st_moe_sliced + st_moe_skipped), a.tp_moe,
                     (unsigned long long) g_comm.calls,
                     (step_ms.size() + 1) > 0
-                        ? (double) g_comm.calls / (double) (step_ms.size() + 1) : 0.0);
+                        ? (double) g_comm.calls / (double) (step_ms.size() + 1) : 0.0,
+                    (unsigned long long) st_shard_t, (unsigned long long) st_wload,
+                    (unsigned long long) st_nexp, (unsigned long long) st_nlocal);
         if (g_comm.wait_log != nullptr) {
             std::fclose(g_comm.wait_log);
             g_comm.wait_log = nullptr;
@@ -870,6 +940,7 @@ int main(int argc, char ** argv) {
     bool ok = write_file(a.ids_out, ids_blob.data(), ids_blob.size());
     ok = write_file(a.text_out, text.data(), text.size()) && ok;
     ok = write_file(a.logits_out, logit_dump.data(), logit_dump.size() * sizeof(float)) && ok;
+    memstat("before_exit");
 
     if (tp_on) {
         rs.close();

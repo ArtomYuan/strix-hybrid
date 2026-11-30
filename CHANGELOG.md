@@ -7,6 +7,25 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **`libggml-hip` 两份的结案：一份源码、两个 libstdc++ 版本，GPU 后端解锁**：一个 tarball（`git archive HEAD`，
+  sha256 `ea71b345…`、38,864,570 B）scp 到另一端并**解包前校验**，两端解到同一路径 `~/src/tp-r32`、同一行 cmake、
+  `LC_ALL=C`、`-j32`（121/122 s、0 error）。CPU 侧四库逐字节相同，`libggml-hip` A `85b76cd2…` 83,676,544 B /
+  B `14f26248…` 83,676,296 B（248 B）；**150 个目标文件 148 个逐字节相同**，差异只在 `ggml-cuda.cu.o` 与
+  `mmq.cu.o`，而这两个 TU 的编译命令行两端**逐字节相同**。段级：`.rodata`、`.hip_fatbin`（65,172,576 B）全同，
+  只有 3 个符号尺寸不同（全是 libstdc++ 内联点：`ggml_cuda_init`、`ggml_cuda_device_description`、
+  `std::rotate<ggml_tensor**>`），`mmq.cu.o` 的 30 B 全在 `ggml_cuda_mmq_get_prec_env()`。根因：clang 二进制相同，
+  但 A 解析 `include/c++/15`、B 解析 `include/c++/16`（B 装了 gcc-16）。运行期同一 runner 两端各用本机库：
+  ids 均 `48ed5e045be53d2f`、logits 均 `c957eca747f7c90d` ⇒ 功能等价。ADR-0018 附录 28。
+- **`runner --ngl 99` 上的 TP 首次测量 + 一个计时仪表修正**：`llama_context::decode()` 末尾的
+  `synchronize()` 是注释掉的，GPU 后端上 `PIPE` 量的其实是提交时间（首腿 1435 tok/s）。`runner` 现在在
+  计时窗口内显式 `llama_synchronize`，并打 `TIMING_SYNC on=1 ngl=N`；新增 `MEMSTAT`（读 `/proc/self/status`
+  的 VmRSS/VmHWM/VmSize/VmSwap）与 `--tp-shard-experts`、`TP_MOESTAT` 新字段
+  （`sharded_tensors`/`weights_bytes_loaded`/`experts_total`/`experts_local`）。
+- **`apply_tp.py` v6：R4 的省内存第一步（专家维装载）**：loader 按张量名后缀登记三张专家矩阵、
+  `create_tensor()` 按 `ne[2]/world` 建张量、`load_all_data()` 的四处读路径加 `tp_off`、`get_mapping_ranges()`
+  按半区；`build_moe_ffn()` 用两个 CPU 侧 custom op 把全局 id 映射成本地 id、把非本地专家的权重乘 0。
+  实测每端 `weights_bytes_loaded` = 1,950,351,360 B、`sharded_tensors=48`，CPU 后端 `VmRSS` 4,476,948 →
+  2,578,784 kB（−42.4%）。**正确性闸门未过**（ids 与参考不符，见 `e3/artifacts/r32-gates.md` §3.3 的定位实验）。
 - **预投递接收环成了默认，因为槽位现在按载荷定尺寸（`ROCE_RX_DEPTH` 默认 1 → 2）**：
   `tools/roce` 的 `RailSet::open(netdevs, blen, max_msg = 0)` 用 `max_msg` 定槽
   （`align4096(max_msg)`）、并把缓冲区**长大**到 `2 * max(blen/2, depth * slot)`——此前槽是从缓冲区

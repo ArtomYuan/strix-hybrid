@@ -650,6 +650,392 @@ MOE_PROBE_OUT = r'''    // E3 R5 v5: the in-layer measuring stick for the expert
 '''
 
 
+# ── v6 (round 32): expert-dim sharding — the memory axis ─────────────────────
+# v4/v5 split every expert matrix's *intermediate* dimension: half the arithmetic
+# per rank, one collective, all weights still resident. v6 is the other axis:
+# each rank loads only its own half of the experts. The expert axis is GGML's
+# outermost one, so "my half" is a contiguous byte range of the file tensor — the
+# loader reads that range and nothing else, and the untouched half never becomes
+# resident (mmap pages are not faulted, GPU copies never see them).
+#
+# The graph half of the patch is routing surgery: ids are remapped into local
+# numbering and the weights of foreign experts are multiplied by exactly 0.0f, so
+# a rank's slot sum only counts its own experts and the AllReduce(SUM) of the two
+# ranks is the full layer. x + 0.0f == x, so no dot product is re-associated by
+# the mask itself; the sum over ranks is a re-association, exactly as in v4.
+MOE_ANCHOR_V6 = ("    // compute the expert input before the slot lookup, so that the scheduler "
+                 "prefetches it for the CPU part (the router can read a different tensor)\n")
+
+MARK_V6 = "E3 R4 v6"
+
+H_V6 = """
+    // E3 R4 v6: expert-dim sharding. Configure this BEFORE the model is loaded —
+    // the loader decides, per tensor name, whether to create the full matrix or
+    // only this rank's half, and it cannot revisit that afterwards.
+    //
+    // The point is resident memory, not arithmetic: `up_exps`/`gate_exps`/
+    // `down_exps` of every MoE layer are loaded half-size, and the graph routes
+    // the other rank's experts into an exact zero contribution. Byte counts and
+    // tensor counts are exported so a run can report what it actually read
+    // instead of claiming it.
+    LLAMA_API void llama_tp_shard_configure(int world, int rank, int shard_experts);
+    LLAMA_API int  llama_tp_shard_active(int * world, int * rank);
+    LLAMA_API void llama_tp_shard_note(uint64_t bytes_loaded, uint64_t n_expert, uint64_t n_local);
+    LLAMA_API void llama_tp_memstat(uint64_t * weights_bytes_loaded, uint64_t * shard_tensors,
+                                    uint64_t * n_expert, uint64_t * n_local);
+"""
+
+GC_V6 = r'''// ─── E3 R4 v6: expert-dim sharding state ────────────────────────────────────
+// Unlike the v2-v5 hook this is not a graph-time option: it has to be known
+// before llama_model_load_from_file(), because the loader creates the expert
+// tensors half-size. Everything here is process-global for the same reason the
+// counters are — one model, one rank, one process.
+struct llama_tp_shard_state {
+    int      on      = 0;   // 0 = off (default): every rank loads every expert
+    int      world   = 1;
+    int      rank    = 0;
+    int64_t  n_expert = 0;  // global expert count, learned from the file
+    int64_t  n_local  = 0;  // experts this rank holds
+    uint64_t bytes_loaded = 0;
+    uint64_t tensors = 0;
+};
+
+static llama_tp_shard_state g_tp_shard;
+
+void llama_tp_shard_configure(int world, int rank, int shard_experts) {
+    g_tp_shard.on    = shard_experts;
+    g_tp_shard.world = world;
+    g_tp_shard.rank  = rank;
+    g_tp_shard.n_expert     = 0;
+    g_tp_shard.n_local      = 0;
+    g_tp_shard.bytes_loaded = 0;
+    g_tp_shard.tensors      = 0;
+    LLAMA_LOG_INFO("%s: expert shard on=%d world=%d rank=%d\n",
+                   __func__, shard_experts, world, rank);
+}
+
+int llama_tp_shard_active(int * world, int * rank) {
+    if (g_tp_shard.on == 0 || g_tp_shard.world <= 1) {
+        return 0;
+    }
+    if (world != nullptr) { *world = g_tp_shard.world; }
+    if (rank  != nullptr) { *rank  = g_tp_shard.rank;  }
+    return 1;
+}
+
+// Called once per sharded tensor, from the loader, after the bytes are read.
+void llama_tp_shard_note(uint64_t bytes_loaded, uint64_t n_expert, uint64_t n_local) {
+    g_tp_shard.bytes_loaded += bytes_loaded;
+    ++g_tp_shard.tensors;
+    if (n_expert > 0) { g_tp_shard.n_expert = (int64_t) n_expert; }
+    if (n_local  > 0) { g_tp_shard.n_local  = (int64_t) n_local;  }
+}
+
+void llama_tp_memstat(uint64_t * weights_bytes_loaded, uint64_t * shard_tensors,
+                      uint64_t * n_expert, uint64_t * n_local) {
+    if (weights_bytes_loaded != nullptr) { *weights_bytes_loaded = g_tp_shard.bytes_loaded; }
+    if (shard_tensors       != nullptr) { *shard_tensors       = g_tp_shard.tensors; }
+    if (n_expert            != nullptr) { *n_expert            = (uint64_t) g_tp_shard.n_expert; }
+    if (n_local             != nullptr) { *n_local             = (uint64_t) g_tp_shard.n_local; }
+}
+
+// Routing mask state: `base` is this rank's first expert id in the global
+// numbering, `n_local` how many it owns. One heap object per (layer, graph build)
+// because the id strings of a graph must stay alive as long as it can execute.
+struct llama_tp_shard_mask {
+    int32_t base    = 0;
+    int32_t n_local = 0;
+};
+
+static std::vector<std::unique_ptr<llama_tp_shard_mask>> g_tp_masks;
+static uint64_t g_tp_esh_layers = 0;
+
+// ids -> local ids. A foreign expert is redirected to local 0; its weight is
+// zeroed by the second op, so which local expert it names cannot matter.
+static void llama_tp_shard_ids_cb(struct ggml_tensor * dst, const struct ggml_tensor * a,
+                                  int ith, int nth, void * ud) {
+    (void) nth;
+    if (ith != 0) {
+        return;
+    }
+    const auto * m = static_cast<const llama_tp_shard_mask *>(ud);
+    const int32_t * in  = static_cast<const int32_t *>(a->data);
+    int32_t       * out = static_cast<int32_t *>(dst->data);
+    const size_t n = (size_t) ggml_nelements(a);
+    for (size_t i = 0; i < n; ++i) {
+        const int32_t id = in[i];
+        out[i] = (id >= m->base && id < m->base + m->n_local) ? (id - m->base) : 0;
+    }
+}
+
+// ids -> 1 when this rank owns the expert, else 0. I32 output because
+// ggml_map_custom1 gives the output the input's type; the graph casts to f32 and
+// multiplies it into the router weights.
+static void llama_tp_shard_inrange_cb(struct ggml_tensor * dst, const struct ggml_tensor * a,
+                                      int ith, int nth, void * ud) {
+    (void) nth;
+    if (ith != 0) {
+        return;
+    }
+    const auto * m = static_cast<const llama_tp_shard_mask *>(ud);
+    const int32_t * in  = static_cast<const int32_t *>(a->data);
+    int32_t       * out = static_cast<int32_t *>(dst->data);
+    const size_t n = (size_t) ggml_nelements(a);
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = (in[i] >= m->base && in[i] < m->base + m->n_local) ? 1 : 0;
+    }
+}
+
+'''
+
+MOE_V6 = r'''    // ─── E3 R4 v6: route into this rank's half of the experts ────────────────
+    // The three expert weight tensors were loaded half-size (see
+    // llama-model-loader.cpp), so the ids the GEMMs see must be *local* ids and a
+    // foreign expert's weight must be exactly 0.0f: otherwise the lookup either
+    // reads out of the local range or counts an expert twice.
+    //
+    // Cost: two CPU-hosted custom ops per MoE layer on [n_expert_used, n_tokens]
+    // ints — 128 elements for a one-token decode. They run in the CPU part of the
+    // graph, where the collective already runs, so a GPU backend pays the same
+    // kind of small D2H/H2D it already pays for the collective.
+    //
+    // Not bit-exact against the single machine, and for the same reason v4 is
+    // not: each rank sums only its own slots and the ranks' partials are added
+    // afterwards, so the order of the per-slot additions differs (round 22
+    // measured that class of re-association at 4.4e-09..4.8e-07 relative).
+    bool tp_esh = false;
+    if (g_tp.world > 1 && g_tp.fn != nullptr && g_tp_shard.on > 0 &&
+        g_tp_shard.n_expert > 0 && g_tp_shard.n_local > 0 &&
+        up_exps != nullptr && gate_exps != nullptr && down_exps != nullptr &&
+        gate_up_exps == nullptr && up_exps_b == nullptr && gate_exps_b == nullptr &&
+        down_exps_b == nullptr && moe_cache == nullptr && !cparams.moe_random_routing &&
+        !weight_before_ffn) {
+        if (n_expert == g_tp_shard.n_expert &&
+            up_exps->ne[2] == g_tp_shard.n_local &&
+            gate_exps->ne[2] == g_tp_shard.n_local &&
+            down_exps->ne[2] == g_tp_shard.n_local) {
+            g_tp_masks.emplace_back(new llama_tp_shard_mask());
+            llama_tp_shard_mask * tp_m = g_tp_masks.back().get();
+            tp_m->base    = (int32_t) (g_tp_shard.rank * g_tp_shard.n_local);
+            tp_m->n_local = (int32_t) g_tp_shard.n_local;
+            ggml_tensor * tp_ids = ggml_map_custom1(ctx0, selected_experts,
+                                                    llama_tp_shard_ids_cb, 1, tp_m);
+            ggml_tensor * tp_own = ggml_map_custom1(ctx0, selected_experts,
+                                                    llama_tp_shard_inrange_cb, 1, tp_m);
+            tp_own = ggml_cast(ctx0, tp_own, GGML_TYPE_F32);
+            tp_own = ggml_reshape_3d(ctx0, tp_own, 1, n_expert_used, n_tokens);
+            selected_experts = tp_ids;
+            weights = ggml_mul(ctx0, weights, tp_own);
+            cb(weights, "ffn_moe_weights_sharded", il);
+            ggml_build_forward_expand(gf, weights);
+            tp_esh = true;
+            ++g_tp_esh_layers;
+        } else {
+            LLAMA_LOG_WARN("%s: blk %d: expert shard shape mismatch: n_expert=%lld local=%lld "
+                           "up=%lld gate=%lld down=%lld — layer left whole\n",
+                           __func__, il, (long long) n_expert, (long long) g_tp_shard.n_local,
+                           (long long) up_exps->ne[2], (long long) gate_exps->ne[2],
+                           (long long) down_exps->ne[2]);
+        }
+    }
+
+'''
+
+LOADER_H_V6 = r'''    // E3 R4 v6: expert-dim sharding. The three per-expert weight tensors are the
+    // only ones created half-size, and only when llama_tp_shard_configure() said
+    // so before the load. The expert axis is GGML's outermost one, so "this
+    // rank's half" is a contiguous byte range of the file tensor: no strided
+    // reads, no per-expert loop, and the other half's pages are never faulted in.
+    struct tp_shard {
+        int64_t n_expert = 0;
+        int64_t n_local  = 0;
+        size_t  byte_off = 0;
+    };
+    std::unordered_map<std::string, tp_shard> tp_shards;
+    const tp_shard * tp_shard_find(const std::string & name) const;
+'''
+
+LOADER_CPP_MEMBERS = r'''// E3 R4 v6: the sharding decision is made from the tensor's own name and the
+// file's shape, so no model-architecture code (llama-model.cpp) has to know that
+// TP exists. Three suffixes, because those are the three per-expert matrices a
+// MoE layer has; a merged `ffn_gate_up_exps` is deliberately not sharded (the
+// loader cannot split one file range into two differently-ordered halves).
+const llama_model_loader::tp_shard * llama_model_loader::tp_shard_find(const std::string & name) const {
+    const auto it = tp_shards.find(name);
+    return it == tp_shards.end() ? nullptr : &it->second;
+}
+
+static bool tp_is_expert_weight(const std::string & name) {
+    static const char * suffixes[] = { ".ffn_up_exps.weight", ".ffn_gate_exps.weight",
+                                       ".ffn_down_exps.weight" };
+    for (const char * s : suffixes) {
+        const size_t n = std::strlen(s);
+        if (name.size() > n && name.compare(name.size() - n, n, s) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+'''
+
+LOADER_CPP_CREATE = r'''    // E3 R4 v6: expert-dim sharding. Registered lazily on the first sight of an
+    // expert weight name; every other tensor takes the untouched path below.
+    if (tp_shard_find(tn.str()) == nullptr && tp_is_expert_weight(tn.str())) {
+        int tp_w = 0;
+        int tp_r = 0;
+        if (llama_tp_shard_active(&tp_w, &tp_r)) {
+            const struct ggml_tensor * tp_full = get_tensor_meta(tn.str().c_str());
+            const size_t  tp_nbytes = tp_full == nullptr ? 0 : ggml_nbytes(tp_full);
+            const int64_t tp_nexp   = tp_full == nullptr ? 0 : tp_full->ne[2];
+            if (tp_nbytes > 0 && tp_nexp > 1 && tp_nexp % tp_w == 0 &&
+                tp_r >= 0 && tp_r < tp_w && tp_nbytes % (size_t) tp_w == 0) {
+                tp_shard tp_sh;
+                tp_sh.n_expert = tp_nexp;
+                tp_sh.n_local  = tp_nexp / tp_w;
+                tp_sh.byte_off = (size_t) tp_r * (tp_nbytes / (size_t) tp_w);
+                tp_shards.emplace(tn.str(), tp_sh);
+                LLAMA_LOG_INFO("%s: TP shard %s: experts [%lld,%lld) of %lld, reading %zu of %zu bytes\n",
+                               __func__, tn.str().c_str(),
+                               (long long) (tp_r * tp_sh.n_local),
+                               (long long) ((tp_r + 1) * tp_sh.n_local), (long long) tp_nexp,
+                               tp_nbytes / (size_t) tp_w, tp_nbytes);
+            } else {
+                LLAMA_LOG_WARN("%s: TP shard wants %s but cannot (%lld experts, %zu bytes, world %d)\n",
+                               __func__, tn.str().c_str(), (long long) tp_nexp, tp_nbytes, tp_w);
+            }
+        }
+    }
+    if (const tp_shard * tp_sh = tp_shard_find(tn.str())) {
+        const struct ggml_tensor * tp_full = get_tensor_meta(tn.str().c_str());
+        if (tp_full == nullptr) {
+            throw std::runtime_error(format("missing tensor '%s'", tn.str().c_str()));
+        }
+        ggml_tensor tp_meta = *tp_full;
+        // Only the expert axis. It is the last one, so nb[0], nb[1] and nb[2] are
+        // unchanged and the tensor stays a plain contiguous block — which is what
+        // makes "this rank's half" a single byte range in the file.
+        tp_meta.ne[2] = tp_sh->n_local;
+        ggml_set_name(&tp_meta, tn.str().c_str());
+        ggml_backend_buffer_type_t tp_buft = buft_for_tensor(&tp_meta);
+        if (tp_buft == nullptr) {
+            return nullptr;
+        }
+        ggml_context * tp_ctx = ctx_for_buft(tp_buft);
+        ggml_tensor * tp_tensor = ggml_dup_tensor(tp_ctx, &tp_meta);
+        ggml_set_name(tp_tensor, tn.str().c_str());
+        ++n_created;
+        return tp_tensor;
+    }
+
+'''
+
+LOADER_CPP_READ = r'''        // E3 R4 v6: a sharded expert tensor reads its own contiguous half of the
+        // file range and nothing else — the other half's pages are never touched,
+        // so they are never resident. Counted here, where the bytes are read, not
+        // computed from the model's sizes afterwards.
+        size_t tp_off = 0;
+        if (const tp_shard * tp_sh = tp_shard_find(ggml_get_name(cur))) {
+            tp_off = tp_sh->byte_off;
+            llama_tp_shard_note(ggml_nbytes(cur), (uint64_t) tp_sh->n_expert,
+                                (uint64_t) tp_sh->n_local);
+        }
+'''
+
+LOADER_CPP_RANGES = r'''        // E3 R4 v6: a sharded tensor is backed by its own half of the file range.
+        size_t tp_range_off = 0;
+        if (const tp_shard * tp_sh = tp_shard_find(ggml_get_name(tensor))) {
+            tp_range_off = tp_sh->byte_off;
+        }
+        own_ranges.push_back({ weight->offs + tp_range_off,
+                               weight->offs + tp_range_off + ggml_nbytes(tensor) });
+'''
+
+
+def patch_v6_loader_h(text: str) -> str:
+    if MARK_V6 in text:
+        return text
+    anchor = "    // release a weight's mmap pages\n"
+    if text.count(anchor) != 1:
+        raise SystemExit("llama-model-loader.h: unmap_weight anchor matched %d times, "
+                         "refusing to guess" % text.count(anchor))
+    return text.replace(anchor, LOADER_H_V6 + anchor, 1)
+
+
+def patch_v6_loader_cpp(text: str) -> str:
+    if MARK_V6 in text:
+        return text
+    anchor_members = "struct ggml_tensor * llama_model_loader::create_tensor(\n"
+    if text.count(anchor_members) != 1:
+        raise SystemExit("llama-model-loader.cpp: create_tensor definition matched %d times"
+                         % text.count(anchor_members))
+    text = text.replace(anchor_members, LOADER_CPP_MEMBERS + anchor_members, 1)
+
+    anchor_cur = ("    const struct ggml_tensor * cur = check_tensor_dims(tn.str(), ne, "
+                  "!(flags & TENSOR_NOT_REQUIRED), flags & TENSOR_ALLOW_RESHAPE);\n")
+    if text.count(anchor_cur) != 1:
+        raise SystemExit("llama-model-loader.cpp: check_tensor_dims anchor matched %d times"
+                         % text.count(anchor_cur))
+    text = text.replace(anchor_cur, LOADER_CPP_CREATE + anchor_cur, 1)
+
+    anchor_weight = ("        const auto * weight = get_weight(ggml_get_name(cur));\n"
+                     "        if (weight == nullptr) {\n"
+                     "            // this can happen with split experts models\n"
+                     "            continue;\n"
+                     "        }\n")
+    if text.count(anchor_weight) != 1:
+        raise SystemExit("llama-model-loader.cpp: get_weight anchor matched %d times"
+                         % text.count(anchor_weight))
+    text = text.replace(anchor_weight, anchor_weight + LOADER_CPP_READ, 1)
+
+    # every place that turns "the tensor's file offset" into a read offset
+    for old, new in (
+        ("            uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;",
+         "            uint8_t * data = (uint8_t *) mapping->addr() + weight->offs + tp_off;"),
+        ("                file->seek(weight->offs, SEEK_SET);",
+         "                file->seek(weight->offs + tp_off, SEEK_SET);"),
+        ("                    size_t offset = weight->offs;",
+         "                    size_t offset = weight->offs + tp_off;"),
+        ("                    const size_t aligned_offset = weight->offs & ~(align - 1);",
+         "                    const size_t aligned_offset = (weight->offs + tp_off) & ~(align - 1);"),
+        ("                    const size_t pad            = weight->offs - aligned_offset;",
+         "                    const size_t pad            = (weight->offs + tp_off) - aligned_offset;"),
+    ):
+        if text.count(old) != 1:
+            raise SystemExit("llama-model-loader.cpp: read offset anchor matched %d times: %s"
+                             % (text.count(old), old.strip()))
+        text = text.replace(old, new, 1)
+
+    anchor_ranges = ("        own_ranges.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });\n")
+    if text.count(anchor_ranges) != 1:
+        raise SystemExit("llama-model-loader.cpp: mapping range anchor matched %d times"
+                         % text.count(anchor_ranges))
+    text = text.replace(anchor_ranges, LOADER_CPP_RANGES, 1)
+    return text
+
+
+def patch_v6_gc(text: str) -> str:
+    """Shard state + routing mask, on top of the v5 text."""
+    if MARK_V6 in text:
+        return text
+    anchor_state = "static uint64_t g_tp_moe_nocomm   = 0;\n"
+    if text.count(anchor_state) != 1:
+        raise SystemExit("llama-graph.cpp: v6 state anchor matched %d times"
+                         % text.count(anchor_state))
+    text = text.replace(anchor_state, anchor_state + "\n" + GC_V6, 1)
+    anchor_moe = MOE_ANCHOR_V6
+    if text.count(anchor_moe) != 1:
+        raise SystemExit("llama-graph.cpp: v6 moe anchor matched %d times"
+                         % text.count(anchor_moe))
+    text = text.replace(anchor_moe, MOE_V6 + anchor_moe, 1)
+    # the collective after the slot sum now also completes an expert-dim split
+    old = "    if (tp_moe) {\n        if (g_tp.no_comm) {\n"
+    if text.count(old) != 1:
+        raise SystemExit("llama-graph.cpp: v6 moe_out anchor matched %d times" % text.count(old))
+    text = text.replace(old, "    if (tp_moe || tp_esh) {  // E3 R4 v6\n        if (g_tp.no_comm) {\n", 1)
+    return text
+
+
 def read(p: str) -> str:
     with open(p, "r", encoding="utf-8") as fh:
         return fh.read()
@@ -665,15 +1051,24 @@ def sha(text: str) -> str:
 
 
 def patch_h(text: str) -> str:
-    if MARK_MOE_ARG in text and MARK_HDR in text:
+    if MARK_V6 in text and MARK_MOE_ARG in text and MARK_HDR in text:
         return text
+    if MARK_MOE_ARG in text and MARK_HDR in text:
+        # v5 header in place, v6 declarations missing: append them after the stats
+        # declaration, which is the last block the v5 insert added.
+        anchor_stats = ("    LLAMA_API void llama_tp_stats(uint64_t * sliced, uint64_t * skipped,\n"
+                        "                                  uint64_t * moe_sliced, uint64_t * moe_skipped);\n")
+        if text.count(anchor_stats) != 1:
+            raise SystemExit("llama.h: v5 stats declaration matched %d times"
+                             % text.count(anchor_stats))
+        return text.replace(anchor_stats, anchor_stats + H_V6, 1)
     if MARK_HDR in text:
         raise SystemExit("llama.h already carries an older hook (no moe argument); "
                          "run `revert` first, then apply")
     if text.count(ANCHOR_H) != 1:
         raise SystemExit("llama.h: anchor matched %d times, refusing to guess"
                          % text.count(ANCHOR_H))
-    return text.replace(ANCHOR_H, ANCHOR_H + H_INSERT, 1)
+    return text.replace(ANCHOR_H, ANCHOR_H + H_INSERT + H_V6, 1)
 
 
 def patch_gh(text: str) -> str:
@@ -772,63 +1167,89 @@ def main() -> int:
     hp = os.path.join(root, "include", "llama.h")
     gh = os.path.join(root, "src", "llama-graph.h")
     gc = os.path.join(root, "src", "llama-graph.cpp")
-    for p in (hp, gh, gc):
+    lh = os.path.join(root, "src", "llama-model-loader.h")
+    lc = os.path.join(root, "src", "llama-model-loader.cpp")
+    # v6 touches the loader too: that is where "only this rank's half is read" is
+    # decided, and no graph-side patch can make a byte unresident.
+    files = (("llama.h", hp), ("llama-graph.h", gh), ("llama-graph.cpp", gc),
+             ("llama-model-loader.h", lh), ("llama-model-loader.cpp", lc))
+    for _, p in files:
         if not os.path.isfile(p):
             raise SystemExit("missing %s" % p)
 
     if a.mode == "check":
         h, g, c = read(hp), read(gh), read(gc)
-        print("include/llama.h     : hook=%s stride_arg=%s moe_arg=%s stats4=%s"
+        lht, lct = read(lh), read(lc)
+        print("include/llama.h     : hook=%s stride_arg=%s moe_arg=%s stats4=%s shard=%s"
               % (MARK_HDR in h, MARK_STRIDE in h, MARK_MOE_ARG in h,
-                 "uint64_t * moe_sliced" in h))
+                 "uint64_t * moe_sliced" in h, "llama_tp_shard_configure" in h))
         print("src/llama-graph.h   : decl=%s" % (MARK_GRAPH in g))
-        print("src/llama-graph.cpp : hook=%s impl=%s v3=%s v4=%s v5=%s sites=%d/%d moe_views=%d probe=%d"
+        print("src/llama-graph.cpp : hook=%s impl=%s v3=%s v4=%s v5=%s v6=%s sites=%d/%d "
+              "moe_views=%d probe=%d shard_masks=%d"
               % (MARK_GRAPH in c, "struct llama_tp_state" in c,
                  MARK_V3 in c and "g_tp.stride" in c,
                  MARK_V4 in c and "g_tp.moe" in c and "llama_tp_tag_moe" in c,
                  MARK_V5 in c and "llama_tp_probe_kind" in c and "TP_MOE_DIFF" in c,
+                 MARK_V6 in c and "g_tp_shard" in c,
                  len(SITE_RE.findall(c)), SITES_EXPECTED,
-                 c.count("tp_moe ? tp_"), c.count("TP_MOE_DIFF")))
+                 c.count("tp_moe ? tp_"), c.count("TP_MOE_DIFF"),
+                 c.count("llama_tp_shard_ids_cb")))
+        print("src/llama-model-loader.h   : shard=%s" % ("tp_shard_find" in lht))
+        print("src/llama-model-loader.cpp : shard=%s reads=%d note=%s"
+              % ("tp_is_expert_weight" in lct, lct.count("tp_off"),
+                 "llama_tp_shard_note" in lct))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)
 
     if a.mode == "revert":
-        for dst in ("llama.h", "llama-graph.h", "llama-graph.cpp"):
+        for dst, _ in files:
             bak = os.path.join(a.backup, dst + ".e3bak")
             if not os.path.isfile(bak):
+                if dst.startswith("llama-model-loader"):
+                    continue  # a tree patched by v5 only has no loader backup
                 raise SystemExit("no backup %s" % bak)
-        shutil.copyfile(os.path.join(a.backup, "llama.h.e3bak"), hp)
-        shutil.copyfile(os.path.join(a.backup, "llama-graph.h.e3bak"), gh)
-        shutil.copyfile(os.path.join(a.backup, "llama-graph.cpp.e3bak"), gc)
+        for dst, p in files:
+            bak = os.path.join(a.backup, dst + ".e3bak")
+            if os.path.isfile(bak):
+                shutil.copyfile(bak, p)
         print("reverted from %s" % a.backup)
         return 0
 
     h0, g0, c0 = read(hp), read(gh), read(gc)
+    lh0, lc0 = read(lh), read(lc)
     h1, g1, c1 = patch_h(h0), patch_gh(g0), patch_gc(c0)
+    c1 = patch_v6_gc(c1)
+    lh1, lc1 = patch_v6_loader_h(lh0), patch_v6_loader_cpp(lc0)
+
+    pairs = (("include/llama.h", h0, h1),
+             ("src/llama-graph.h", g0, g1),
+             ("src/llama-graph.cpp", c0, c1),
+             ("src/llama-model-loader.h", lh0, lh1),
+             ("src/llama-model-loader.cpp", lc0, lc1))
 
     if a.mode in ("diff", "apply"):
-        for name, x, y in (("include/llama.h", h0, h1),
-                           ("src/llama-graph.h", g0, g1),
-                           ("src/llama-graph.cpp", c0, c1)):
+        for name, x, y in pairs:
             sys.stdout.writelines(difflib.unified_diff(
                 x.splitlines(True), y.splitlines(True), "a/" + name, "b/" + name, n=3))
     if a.mode == "diff":
         return 0
 
-    if (h1, g1, c1) == (h0, g0, c0):
+    if all(x == y for _, x, y in pairs):
         print("already patched, nothing to do")
         return 0
 
-    for dst, text in (("llama.h", h0), ("llama-graph.h", g0), ("llama-graph.cpp", c0)):
+    for (dst, _), (_, x, y) in zip(files, pairs):
+        if x == y:
+            continue
         bak = os.path.join(a.backup, dst + ".e3bak")
-        write(bak, text)
-        print("backup %s (sha %s)" % (bak, sha(text)))
-    write(hp, h1)
-    write(gh, g1)
-    write(gc, c1)
-    print("patched: llama.h +%d, llama-graph.h +%d, llama-graph.cpp +%d bytes"
-          % (len(h1) - len(h0), len(g1) - len(g0), len(c1) - len(c0)))
+        write(bak, x)
+        print("backup %s (sha %s)" % (bak, sha(x)))
+    for (dst, p), (_, x, y) in zip(files, pairs):
+        if x != y:
+            write(p, y)
+    print("patched: " + ", ".join("%s +%d" % (d, len(y) - len(x))
+                                  for (d, _), (_, x, y) in zip(files, pairs) if x != y))
     return 0
 
 
