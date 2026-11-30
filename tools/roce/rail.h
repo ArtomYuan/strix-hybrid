@@ -40,6 +40,18 @@ class Rail {
     MrInfo peer_mr{};
     bool up = true;
 
+    // Preposted receive ring (round 27). A SEND that arrives while the receiver
+    // has no RECV WQE posted is answered with an RNR NAK and retried after
+    // min_rnr_timer — 10 us in this deployment — which is the same order as the
+    // whole collective, so the grader is *when the peer posted*, not the wire.
+    // Posting `rx_depth` RECVs at connect time and refilling one slot right
+    // after consuming it keeps a RECV outstanding across the peer's gaps.
+    // rx_depth == 1 means "post inside exchange()", i.e. the pre-round-27 path.
+    int rx_depth = 1;
+    size_t rx_slot = 0;   // bytes per slot; 0 = ring off
+    int rx_next = 0;      // slot the next SEND from the peer will land in
+    bool rx_armed = false;
+
     void open(int index, const std::string& nd, size_t buf_len);
     void close();
     void rebuild_qp();  // after link flap: fresh QP on the same PD/CQ
@@ -52,6 +64,22 @@ void post_recv(Rail& r, ibv_mr* mr, size_t off, size_t len);
 // 1 = a completion arrived, 0 = timeout.
 int poll_one(Rail& r, ibv_wc* wc, uint64_t deadline_ns);
 void wait_one(Rail& r, ibv_wc* wc, uint64_t timeout_ns);
+
+// Phase split of one exchange, filled only when the caller asks for it. The
+// wait log's `us` says how long the call took but not whether the time was the
+// local SEND completion (the peer's NIC ACKed late) or the peer's SEND arriving
+// (we were ready and it was still computing). Round 27 measures the floor with
+// no graph in the way, so those two have to be separable.
+struct ExchPhases {
+    int64_t post_ns = 0;     // host: post recv + post send
+    int64_t wait1_ns = 0;    // first completion to land (either direction)
+    int64_t wait2_ns = 0;    // the other one
+    int64_t move_ns = 0;     // copy out of the receive slot
+    // Which direction that first completion carried: true = the local SEND
+    // completed (peer's NIC ACKed), false = the peer's SEND arrived. The two mean
+    // opposite things (peer late vs wire slow), so a caller must not average them.
+    bool wait1_is_send = false;
+};
 
 class RailSet {
   public:
@@ -85,6 +113,10 @@ class RailSet {
     void sync_point(const char* what);  // 4-byte token round trip, keeps both ends in phase
     int ctrl_fd() const { return fd_; }
 
+    // Arm the preposted ring on every live rail (called from handshake/recover).
+    void arm_rx_rings();
+    int rx_depth() const { return rails.empty() ? 1 : rails[0]->rx_depth; }
+
     int pick() const;
     // The staging buffer of the rail that exchange()/write() will use. Collectives
     // copy into it before calling exchange(), so a failover retry re-fills the
@@ -98,9 +130,10 @@ class RailSet {
     // from the staging buffer at `off_send` and written to `off_recv` (the two
     // regions must not overlap: the send buffer has to survive until the SEND
     // completion). Returns the rail index that carried it.
-    int exchange(size_t off_send, size_t off_recv, size_t len);
+    int exchange(size_t off_send, size_t off_recv, size_t len, ExchPhases* ph = nullptr);
     // Same, with different lengths per direction (alltoallv).
-    int exchange2(size_t off_send, size_t send_len, size_t off_recv, size_t recv_len);
+    int exchange2(size_t off_send, size_t send_len, size_t off_recv, size_t recv_len,
+                  ExchPhases* ph = nullptr);
     // Control-plane byte exchange (counts, tags). Same size both ways.
     void ctrl_bytes(void* p, size_t n);
     // One-sided write: local staging[off..off+len) -> peer staging[off..).

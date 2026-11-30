@@ -108,6 +108,16 @@ struct Args {
     // by (step, seq), and the two ranks' logs pair up line for line because they
     // run the same graph. Empty = off.
     std::string tp_wait_log;
+    // ── R3 floor probe (round 27) ──
+    // Runs the collective the graph node calls, with no graph, no model and no
+    // thread pool, N times back to back, and splits each call into post / first
+    // completion / second completion. A wait-log number cannot separate "the wire
+    // is slow" from "the peer had not posted yet"; this can. `--tp-probe-delays`
+    // makes rank 1 sleep before each call, turning peer skew into a controlled
+    // input. 0 = off.
+    int tp_probe = 0;
+    size_t tp_probe_bytes = 4096;  // one rank's half of a layer's wo slice
+    std::vector<int> tp_probe_delays;  // µs, applied on rank 1 only
 };
 
 void usage(const char * argv0) {
@@ -148,6 +158,9 @@ void usage(const char * argv0) {
         "  --tp-warmup N       0 disables the pre-graph warm-up collective (default 1)\n"
         "  --tp-warmup-poll-ms N  deadline for the warm-up only (default 500)\n"
         "  --tp-wait-log FILE  one line per collective: step seq tag bytes us\n"
+        "  --tp-probe N        floor probe: N back-to-back collectives, no graph/model\n"
+        "  --tp-probe-bytes B  payload per rank for the probe (default 4096)\n"
+        "  --tp-probe-delays L comma list of rank-1 pre-call delays in us (default 0)\n"
         "  -h, --help\n"
         "\n"
         "stdout: 'IDS: a,b,c' then 'TEXT_SHA256: <hex of the generation>'.\n",
@@ -224,6 +237,15 @@ Args parse(int argc, char ** argv) {
             a.tp_warmup_poll_ms = std::stoi(next());
         }
         else if (k == "--tp-wait-log" && need_value(i, argc, argv[0])) { a.tp_wait_log = next(); }
+        else if (k == "--tp-probe" && need_value(i, argc, argv[0])) { a.tp_probe = std::stoi(next()); }
+        else if (k == "--tp-probe-bytes" && need_value(i, argc, argv[0])) {
+            a.tp_probe_bytes = (size_t) std::stoul(next());
+        }
+        else if (k == "--tp-probe-delays" && need_value(i, argc, argv[0])) {
+            for (const auto & s : split_devs(next())) {
+                if (!s.empty()) a.tp_probe_delays.push_back(std::stoi(s));
+            }
+        }
         else if (k == "-h" || k == "--help") { a.show_help = true; }
         else {
             std::fprintf(stderr, "%s: unknown option %s\n", argv[0], k.c_str());
@@ -322,6 +344,80 @@ int64_t now_ms_us() {
     return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+// ── R3 floor probe (round 27) ─────────────────────────────────────────────
+// Two explanations fit "21 us per 4 KiB collective" and they need different
+// fixes: (a) the exchange itself costs 21 us, so the only lever is the number of
+// round trips; (b) the exchange is cheap and the number is the wait for a peer
+// whose graph node started late, so the lever is the rendezvous. The wait log
+// cannot separate them — it only sees entry and exit of the same node. This runs
+// roce::allgather (the exact function the graph callback calls) in a bare loop
+// with no graph, no model load and no thread pool, and splits each call into
+// post / first completion / second completion / copy-out. `delays` adds a
+// controlled rank-1 pre-call sleep, which turns peer skew from an inference into
+// an input axis.
+static void tp_probe(roce::RailSet & rs, int n, size_t bytes, const std::vector<int> & delays,
+                     int rank) {
+    std::vector<uint8_t> in(bytes), out(bytes * (size_t) rs.size);
+    for (size_t i = 0; i < bytes; ++i) {
+        in[i] = (uint8_t) ((i * 131u + 7u) & 0xffu);
+    }
+    std::printf("TP_PROBE_CFG rank=%d n=%d bytes=%zu rx_depth=%d delays=%zu rails_up=%d\n", rank, n,
+                bytes, rs.rx_depth(), delays.size(), rs.rails_up());
+    std::fflush(stdout);
+    auto q = [](const std::vector<int64_t> & v, double f) {
+        if (v.empty()) return (int64_t) 0;
+        std::vector<int64_t> s = v;
+        std::sort(s.begin(), s.end());
+        const size_t i = (size_t) std::floor(f * (double) (s.size() - 1) + 0.5);
+        return s[std::min(i, s.size() - 1)];
+    };
+    for (int d : delays) {
+        std::vector<int64_t> tot, w1, w2, mv, post, wsend, wrecv;
+        int first_send = 0, first_recv = 0;
+        const int warm = 8;  // first-touch + the ring refill settles in()
+        for (int i = 0; i < n + warm; ++i) {
+            if (d > 0 && rank == 1) {
+                // Busy-wait, not sleep_us(): on these boxes a 5 us nanosleep costs
+                // ~2 ms of timer slack, which would be measured as transport.
+                const uint64_t until = roce::now_ns() + (uint64_t) d * 1000ull;
+                while (roce::now_ns() < until) {
+                }
+            }
+            roce::ExchPhases ph;
+            const uint64_t t0 = roce::now_ns();
+            roce::allgather(rs, in.data(), bytes, out.data(), &ph);
+            const uint64_t t1 = roce::now_ns();
+            if (i < warm) continue;
+            tot.push_back((int64_t) ((t1 - t0) / 1000));
+            post.push_back(ph.post_ns / 1000);
+            w1.push_back(ph.wait1_ns / 1000);
+            w2.push_back(ph.wait2_ns / 1000);
+            mv.push_back(ph.move_ns / 1000);
+            if (ph.wait1_is_send) {
+                ++first_send;
+                wsend.push_back(ph.wait1_ns / 1000);
+                wrecv.push_back(ph.wait2_ns / 1000);
+            } else {
+                ++first_recv;
+                wrecv.push_back(ph.wait1_ns / 1000);
+                wsend.push_back(ph.wait2_ns / 1000);
+            }
+        }
+        std::printf("TP_PROBE rank=%d rx_depth=%d delay_us=%d bytes=%zu n=%zu "
+                    "total_p50=%lld total_p99=%lld total_min=%lld total_max=%lld "
+                    "wait1_p50=%lld wait1_p99=%lld wait2_p50=%lld wait2_p99=%lld "
+                    "sendwait_p50=%lld sendwait_p99=%lld recvwait_p50=%lld recvwait_p99=%lld "
+                    "post_p50=%lld move_p50=%lld first_send=%d first_recv=%d\n",
+                    rank, rs.rx_depth(), d, bytes, tot.size(), (long long) q(tot, 0.50),
+                    (long long) q(tot, 0.99), (long long) q(tot, 0.0), (long long) q(tot, 1.0),
+                    (long long) q(w1, 0.50), (long long) q(w1, 0.99), (long long) q(w2, 0.50),
+                    (long long) q(w2, 0.99), (long long) q(wsend, 0.50), (long long) q(wsend, 0.99),
+                    (long long) q(wrecv, 0.50), (long long) q(wrecv, 0.99),
+                    (long long) q(post, 0.50), (long long) q(mv, 0.50), first_send, first_recv);
+        std::fflush(stdout);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -330,7 +426,7 @@ int main(int argc, char ** argv) {
         usage(argv[0]);
         return a.model.empty() ? 2 : 0;
     }
-    if (a.model.empty()) {
+    if (a.model.empty() && a.tp_probe == 0) {
         usage(argv[0]);
         return 2;
     }
@@ -400,6 +496,20 @@ int main(int argc, char ** argv) {
                 std::setvbuf(g_comm.wait_log, nullptr, _IOLBF, 0);
                 std::printf("TP_WAIT_LOG path=%s\n", a.tp_wait_log.c_str());
             }
+        }
+        // Floor probe: transport only, so it runs before the model load and exits.
+        // Both ranks have to be given it (the exchange is symmetric).
+        if (a.tp_probe > 0) {
+            const std::vector<int> delays =
+                a.tp_probe_delays.empty() ? std::vector<int>{0} : a.tp_probe_delays;
+            try {
+                tp_probe(rs, a.tp_probe, a.tp_probe_bytes, delays, a.tp_rank);
+            } catch (const std::exception & e) {
+                std::printf("TP_PROBE_FAIL what=%s\n", e.what());
+                std::fflush(stdout);
+                return 1;
+            }
+            return 0;
         }
     }
 

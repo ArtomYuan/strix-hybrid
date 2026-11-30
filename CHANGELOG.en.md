@@ -7,6 +7,31 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- **A preposted receive ring (`ROCE_RX_DEPTH`, default 1 = old behaviour) and a floor probe (`--tp-probe`)**:
+  `tools/roce` now posts `depth` RECVs per live rail after `handshake()`/`recover()` (slots at
+  `buf_len/2 + slot*slot_bytes`); `exchange2()` consumes one slot, copies it to the caller's `off_recv`, and
+  re-posts it before returning, so a RECV stays outstanding while the peer is behind. Two guards: a payload that
+  does not fit a slot **throws** instead of silently mixing the two receive schemes (mixing leaves an unconsumed
+  RECV ahead of the fresh one, so the payload would land in a slot nobody reads), and the completion's `wr_id`
+  must equal the expected slot, so a diverged exchange sequence fails where it diverged.
+  Same round: `ExchPhases` (post / first completion / second completion / copy-out, **recording whether the first
+  completion was the SEND or the RECV**) and `runner --tp-probe N --tp-probe-bytes --tp-probe-delays`, which calls
+  **the same `roce::allgather()` the graph node calls**, with no graph, no model and no thread pool; `delays`
+  makes rank 1 busy-wait L µs before each call. Measured, 200 exchanges, both ranks on the same command line
+  (µs p50/p99): the synchronised floor is **18 / 1296** (phases: post 0, first completion 16, second 1, copy 0;
+  the first completion was the RECV in 177 of 200), so **16–18 µs is the wire**; a peer that is 5 µs late gives
+  21 / **2112** and 10 µs late gives **2093** (no RECV posted yet -> RNR NAK -> the retry pushes the completion
+  past the 200 µs spin window -> `sleep_us(50)` with its ~2 ms timer slack); with `ROCE_RX_DEPTH=2` the same two
+  points are 20 / **22** and **26 / 31**, and the minimum drops from 17 to 3 µs.
+  On the real graph (olMoE q4_k_m, `--ngl 0`, `-n 16`, 16 threads, three legs per arm) the collective time summed
+  over both ranks and 16 graphs goes 43,158 / 86,149 / 26,653 -> **18,543 / 19,211 / 19,349 µs**, the per-node
+  maximum over paired nodes goes 3136 -> 427 µs, and the 2 ms-class outliers disappear — but p50/token is 8.075 vs
+  8.374 ms and tok/s 112.6 vs 115.8 in **opposite directions, so nothing is claimed for the median** (one leg
+  cannot resolve it). Paired per-node cost averages 139 -> 135 µs against a 16 µs floor, i.e. **the 8x gap is the
+  graph-side arrival difference**. Six legs reproduce ids `48ed5e045be53d2f` with logits byte-identical to the
+  reference; the negative control still gives all-`616` on rank 0 against `d0b79eb0…` on rank 1. The default stays
+  1: `comm_pair`/`bench` carry 512 KiB payloads, which leave only 256 KiB slots in a 1 MiB staging buffer, and the
+  sizing rule has to be settled first
 - **The arrival side of the collective (`entry_us` + `TP_STEPBUDGET`)**: the `--tp-wait-log` line goes from 5
   columns to 6 (`step seq tag bytes us entry_us`), where `entry_us` is microseconds from **this rank's own step
   origin** to the call's entry (the origin is stamped in `ggml_comm_set_step()`, i.e. before the graph is built).

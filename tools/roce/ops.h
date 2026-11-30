@@ -25,7 +25,9 @@ void allreduce(RailSet& rs, void* data, size_t bytes, DType dt);
 // out receives rank 0's `in` at [rank==0 ? 0 : 0] layout: out is the peer-ordered
 // concatenation, i.e. out[rank * in_bytes .. +in_bytes) is this rank's own input
 // and the other half is the peer's.
-void allgather(RailSet& rs, const void* in, size_t in_bytes, void* out);
+// `ph` (optional) receives the phase split of the one data-plane exchange, for
+// callers that need to say *why* a collective took what it took.
+void allgather(RailSet& rs, const void* in, size_t in_bytes, void* out, ExchPhases* ph = nullptr);
 
 // Variable-size blocks, int64 payload. Counts are exchanged, so the two ranks may
 // disagree on how much they send to each other.

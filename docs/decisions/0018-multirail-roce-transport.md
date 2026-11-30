@@ -1368,3 +1368,67 @@ hosts) reproduce ids `48ed5e045be53d2f`, `RANKS_AGREE=1`, `RANK_LOGITS_BITWISE=1
 `RANKS_AGREE=0`. The negative control also shows `TP_STEPBUDGET decode_graphs=0` when no collective runs, i.e.
 the per-graph table is driven by calls, not by the step counter. Fork untouched (`libllama d9aa537649f19ccc`);
 `libggml-hip` is still two binaries (`2bcee8809ad3b5c6` 83,676,560 B vs `38fad2dda36a2d9e` 83,676,304 B).
+
+## Addendum 23 — the floor is the wire, and the receive side was the cliff (2026-11-30, round 27)
+
+**1. Addendum 22 closed the cost model but left a fork in the next step.** Two mutually exclusive moves remained:
+make a round trip cheaper (transport) or make fewer of them (graph structure). Choosing between them required
+knowing how much of the 21 µs is the wire and how much is waiting for a peer that has not arrived. The wait log
+cannot answer that: it only sees its own entry and exit.
+
+**2. `--tp-probe`: the graph node's own function, without the graph.** `runner --tp-probe N` calls
+`roce::allgather()` — the exact function `allgather_cb()` calls — N times back to back, before the model is
+loaded, with no graph and no thread pool. `ExchPhases` splits every exchange into post / first completion /
+second completion / copy-out **and records whether the first completion was the SEND or the RECV**, because those
+two mean opposite things (the peer's NIC ACKed late vs the peer's send arrived late). `--tp-probe-delays` makes
+rank 1 busy-wait L µs before each call, turning peer skew into an input axis instead of something inferred.
+
+**3. The floor is real, and it is not the host.** delay 0, 200 exchanges, both ranks: total p50 **18 µs**
+(p99 1296, max 2221), with `post 0`, `first completion 16`, `second 1`, `copy 0`; the first completion was the
+RECV in 177 of 200. So the exchange is symmetric, the host posts in well under a microsecond, and 16 µs is the
+data arriving — the number is not an artefact of the graph or of the callback. Addendum 22's 21 µs is 16 µs of
+wire plus ~5 µs of graph-side arrival difference.
+
+**4. A peer that is 5–10 µs late turned 18 µs into 2.1 ms — and that is the old double peak.** delay 5:
+total p50 21 / p99 **2112**; delay 10: p50 **2093**. Mechanism: the receiver has not posted a RECV yet, the SEND
+is answered with an RNR NAK, the retry pushes the completion past `ROCE_SPIN_US` (200 µs), and `poll_one` falls
+into `sleep_us(50)`, which on these boxes costs ~2 ms of timer slack (measured in round 17). Addendum 15's
+"slow peak is a quantised step" and round 17's bimodal 34 µs / 2.2 ms are the same cliff seen from the caller.
+
+**5. New code: a preposted receive ring (`ROCE_RX_DEPTH`, default 1 = old behaviour).** After `handshake()` (and
+`recover()`), each live rail posts `depth` RECVs at `buf_len/2 + slot*slot_bytes`; `exchange2` consumes one slot,
+copies it to the caller's `off_recv`, and re-posts that slot before returning, so `depth` RECVs stay outstanding
+across the peer's gaps. Two guards: the payload must fit a slot, otherwise the call **throws** instead of
+silently mixing the two receive schemes (a leftover RECV ahead of a fresh one in the CQ would put the payload in
+a slot nobody reads), and the completion's `wr_id` must equal the expected slot, so a diverged exchange sequence
+fails at the point of divergence. Depth 1 is the default because `comm_pair`/`bench` carry 512 KiB payloads,
+where a 1 MiB staging buffer only leaves 256 KiB slots; the sizing rule has to be settled before the ring can be
+the default.
+
+**6. The ring removes the cliff.** Same probe, `ROCE_RX_DEPTH=2`: delay 0 → 16 µs (p99 35, min 3); delay 5 →
+20 µs (p99 **22**); delay 10 → **26 µs** (p99 31, max 67). The cost becomes linear in the peer's lateness instead
+of quantised to 2 ms, and the symmetric minimum drops from 17 to 3 µs.
+
+**7. On the real graph it buys the tail, not the median.** Three independent legs per arm, olMoE `q4_k_m`,
+`--ngl 0`, `-n 16`, 16 threads, `ROCE_MIN_RNR=1`: the collective time summed across both ranks over 16 graphs
+goes **43,158 / 86,149 / 26,653 µs → 18,543 / 19,211 / 19,349 µs** (2.2–4.5×, and all three ring legs are below
+the best non-ring leg), the per-node maximum over paired nodes goes **3136 → 427 µs**, and the 2 ms-class
+outliers disappear. But p50/token is 8.075 ms (mean of three) without the ring against 8.374 ms with it, and
+tok/s 112.6 against 115.8 — the two directions disagree, so nothing is claimed for wall clock. The reason is in
+the pairing: per-node cost (max of the two ranks) averages **139 µs without / 135 µs with** the ring, against a
+16 µs floor. **The 8× difference is the two processes reaching the same node at different times** — graph node
+plus thread pool plus logging — not the transport.
+
+**8. Consequence: R3's speed line is closed as a negative.** At batch 1 any layer-wise split costs one round trip
+per layer; 16 × 16 µs = 256 µs is the arithmetic floor of this form, and the measured body of the cost is the
+per-node arrival difference, which flips between legs (56%/40% and 1%/99% of nodes in the two wait legs) and
+therefore cannot be compensated by an asymmetric split (Addendum 22 §3). The next move is fewer synchronisations,
+i.e. R4's local-first expert routing, where a layer whose chosen experts are all local needs no exchange at all.
+
+**9. Correctness unchanged.** Six TP legs (three per arm) reproduce ids `48ed5e045be53d2f` with
+`RANKS_AGREE=1`, `RANK_LOGITS_BITWISE=1`, `REF_VS_CLI_BITWISE=1`, `COMM_OPS 256 calls / 1,310,720 B`; the
+negative control with the ring on (`--tp-no-comm`) still returns all-`616` on rank 0 (`0488b09024c2de03`) against
+`d0b79eb00cfab0b2`, `RANKS_AGREE=0`, `COMM_OPS calls=0`. The ring changes where bytes land, not which bytes or
+in what order they are summed, so bit-exactness was the expected outcome — this is its regression, not new
+evidence for it. Fork untouched (`libllama d9aa537649f19ccc`); `libggml-hip` is still two binaries
+(`2bcee8809ad3b5c6` 83,676,560 B vs `38fad2dda36a2d9e` 83,676,304 B).

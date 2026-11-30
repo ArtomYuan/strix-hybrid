@@ -81,7 +81,7 @@ void allreduce(RailSet& rs, void* data, size_t bytes, DType dt) {
     }
 }
 
-void allgather(RailSet& rs, const void* in, size_t in_bytes, void* out) {
+void allgather(RailSet& rs, const void* in, size_t in_bytes, void* out, ExchPhases* ph) {
     if (rs.rank < 0) fail("allgather before handshake");
     if (rs.size != 2) fail("allgather: M1 supports exactly 2 ranks");
     const size_t k = half(rs);
@@ -93,7 +93,7 @@ void allgather(RailSet& rs, const void* in, size_t in_bytes, void* out) {
     with_failover(rs, [&] {
         Rail& r = rs.staging();
         std::memcpy(r.buf.addr, in, in_bytes);
-        rs.exchange(/*off_send=*/0, /*off_recv=*/k, in_bytes);
+        rs.exchange(/*off_send=*/0, /*off_recv=*/k, in_bytes, ph);
         std::memcpy(o + peer_off, static_cast<uint8_t*>(r.buf.addr) + k, in_bytes);
     });
 }

@@ -7,6 +7,23 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **预投递接收环（`ROCE_RX_DEPTH`，默认 1 = 旧行为）与地板探针（`--tp-probe`）**：`tools/roce` 在
+  `handshake()`/`recover()` 之后给每个在线的 rail 预挂 `depth` 个 RECV（槽在 `buf_len/2 + slot*slot_bytes`），
+  `exchange2()` 消费一个槽、拷到调用方的 `off_recv`、返回前把该槽补挂，于是对端迟到时总有一个 RECV 挂着。
+  两条保护：载荷超出槽就**显式抛错**（不悄悄退回单 RECV 路径——混用时 CQ 里会留着没人消费的 RECV，载荷会落进
+  没人读的槽），以及完成事件的 `wr_id` 必须等于期望槽号（交换序列分叉当场失败）。
+  同轮新增 `ExchPhases`（一次交换拆成 post / 第一笔完成 / 第二笔完成 / 拷出，并记**第一笔是 SEND 还是 RECV**）
+  与 `runner --tp-probe N --tp-probe-bytes --tp-probe-delays`：无图、无模型、无线程池地反复调用**图节点用的同一个**
+  `roce::allgather()`，`delays` 让 rank 1 每次忙等 L µs。实测（200 次，两 rank 同参数，µs p50/p99）：同步地板
+  **18 / 1296**（相位 post 0、第一笔完成 16、第二笔 1、拷出 0；第一笔是 RECV 的 177/200）⇒ **16–18 µs 是真传输**；
+  对端迟 5 µs → 21 / **2112**、迟 10 µs → **2093**（接收方没挂 RECV → RNR NAK → 重试出 200 µs 自旋窗 →
+  `sleep_us(50)` 的 ~2 ms slack）；`ROCE_RX_DEPTH=2` 下同样两点是 20 / **22** 与 **26 / 31**，最小值 17 → 3 µs。
+  真图（olMoE q4_k_m、`--ngl 0`、`-n 16`、16 线程，每臂三腿）：集合时间总和（cli+srv，16 图）
+  43,158 / 86,149 / 26,653 → **18,543 / 19,211 / 19,349 µs**、每节点最大 3136 → 427 µs、2 ms 级离群消失，
+  但 p50/token 8.075 vs 8.374 ms、tok/s 112.6 vs 115.8 **方向相反 ⇒ 中位无可判定变化**（单腿分辨率不够）。
+  配对每节点均值 139 → 135 µs 而地板 16 µs ⇒ **8 倍差额在图侧到达差**。六腿 ids 全 `48ed5e045be53d2f`、
+  logits 逐字节同参考；负向对照仍 A 全 `616`/B `d0b79eb0…`。默认值保持 1：`comm_pair`/`bench` 有 512 KiB 载荷，
+  1 MiB staging 下槽只有 256 KiB，尺寸规则想清楚之前不把它设成默认
 - **集合算子的到达侧口径（`entry_us` + `TP_STEPBUDGET`）**：`--tp-wait-log` 的行从 5 列变 6 列
   （`step seq tag bytes us entry_us`），`entry_us` 是从**本 rank 自己的 step origin**到该集合算子入口的微秒数
   （origin 在 `ggml_comm_set_step()` 打戳，即图构建之前）。有了它，`u_a−u_b = (S_b−S_a)+(e_b−e_a)` 里的

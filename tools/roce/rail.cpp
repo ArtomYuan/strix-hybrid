@@ -239,6 +239,23 @@ void RailSet::open(const std::vector<std::string>& netdevs, size_t blen) {
         }
     }
     if (poll_slice_ns == 0) poll_slice_ns = kPollSlice;
+    // Preposted receive ring depth. 1 = historical behaviour (post the RECV
+    // inside exchange, i.e. only after this rank got here). See Rail::rx_depth.
+    // Preposted receive ring depth. 1 = historical behaviour (post the RECV
+    // inside exchange, i.e. only once this rank got here). Opt-in: a depth > 1
+    // changes what the receiver has outstanding on the wire, so the default
+    // stays 1 until the R3 gate has run with it.
+    int depth = 1;
+    bool depth_env = false;
+    if (const char * e = std::getenv("ROCE_RX_DEPTH")) {
+        const long long d = std::atoll(e);
+        if (d >= 1 && d <= 8) {
+            depth = static_cast<int>(d);
+            depth_env = true;
+        } else {
+            std::fprintf(stderr, "INFO rx_depth=%lld ignored (out of [1,8])\n", d);
+        }
+    }
     if (const char * e = std::getenv("ROCE_SPIN_US")) {
         const long long us = std::atoll(e);
         if (us >= kSpinMinUs && us <= kSpinMaxUs) {
@@ -253,10 +270,18 @@ void RailSet::open(const std::vector<std::string>& netdevs, size_t blen) {
     for (size_t i = 0; i < netdevs.size(); ++i) {
         auto rail = std::make_unique<Rail>();
         rail->open(static_cast<int>(i), netdevs[i], buf_len);
+        rail->rx_depth = depth;
+        // Slot size: the receive half carved into `depth` pieces. A payload that
+        // fits the historical path still fits a slot when depth <= 2; anything
+        // larger is refused rather than silently mixing the two receive schemes
+        // (see the guard in exchange2).
+        rail->rx_slot = depth > 1 ? (buf_len / 2) / static_cast<size_t>(depth) : 0;
         rails.push_back(std::move(rail));
     }
     bytes_.assign(rails.size(), 0);
     size = static_cast<int>(rails.size());
+    std::fprintf(stderr, "INFO rx_depth=%d slot_bytes=%zu source=%s\n", depth,
+                 rails.empty() ? 0 : rails[0]->rx_slot, depth_env ? "env" : "default");
 }
 
 void RailSet::close() {
@@ -413,7 +438,32 @@ void RailSet::connect_rail(size_t i, bool peer_up) {
          (active ? "ok" : "timeout") + ")");
 }
 
-void RailSet::handshake() { exchange_tables(); }
+void RailSet::handshake() {
+    exchange_tables();
+    // Only after every QP is RTS: a RECV posted on a QP that is not yet ready
+    // is rejected by the driver. Both ranks arm here, before either can send a
+    // graph node's payload, so the ring is outstanding for the first SEND too.
+    arm_rx_rings();
+}
+
+void RailSet::arm_rx_rings() {
+    for (auto& r : rails) {
+        if (!r->up) {
+            r->rx_armed = false;
+            continue;
+        }
+        if (r->rx_slot == 0 || r->rx_depth <= 1) {
+            r->rx_armed = false;
+            continue;
+        }
+        const size_t k = buf_len / 2;
+        for (int s = 0; s < r->rx_depth; ++s) {
+            post_recv(*r, r->buf.mr, k + static_cast<size_t>(s) * r->rx_slot, r->rx_slot);
+        }
+        r->rx_next = 0;
+        r->rx_armed = true;
+    }
+}
 
 void RailSet::send(void* p, size_t n, const char* what) {
     try {
@@ -458,6 +508,7 @@ void RailSet::recover() {
     (void)any;
     sync_point("recover");
     exchange_tables();
+    arm_rx_rings();
 }
 
 int RailSet::pick() const {
@@ -469,25 +520,67 @@ int RailSet::pick() const {
 
 Rail& RailSet::staging() { return *rails[static_cast<size_t>(pick())]; }
 
-int RailSet::exchange(size_t off_send, size_t off_recv, size_t len) {
-    return exchange2(off_send, len, off_recv, len);
+int RailSet::exchange(size_t off_send, size_t off_recv, size_t len, ExchPhases* ph) {
+    return exchange2(off_send, len, off_recv, len, ph);
 }
 
-int RailSet::exchange2(size_t off_send, size_t send_len, size_t off_recv, size_t recv_len) {
+int RailSet::exchange2(size_t off_send, size_t send_len, size_t off_recv, size_t recv_len,
+                       ExchPhases* ph) {
     const int idx = pick();
     Rail& r = *rails[static_cast<size_t>(idx)];
     ibv_wc wc_s{}, wc_r{};
+    const size_t k = buf_len / 2;
+    // Ring path: the RECV for this message was already posted (at handshake or
+    // by the refill after the previous exchange), so the peer's SEND finds a
+    // matching WQE even when it arrives before this rank finishes its own
+    // compute. The payload lands in a slot; it is copied to off_recv and the
+    // slot is re-posted before returning, so exactly rx_depth RECVs stay
+    // outstanding.
+    const bool ring = r.rx_armed && r.rx_depth > 1 && r.rx_slot > 0 &&
+                      recv_len <= r.rx_slot && send_len <= r.rx_slot && off_recv == k;
+    if (!ring && r.rx_armed) {
+        // Mixing the two schemes would leave unconsumed RECVs ahead of the fresh
+        // one in the CQ, so the payload would land in a slot nobody reads.
+        throw TransportError(idx, IBV_WC_GENERAL_ERR,
+                             "exchange: payload " + std::to_string(recv_len) + "/" +
+                                 std::to_string(send_len) + " exceeds the preposted ring slot " +
+                                 std::to_string(r.rx_slot) + " (rail " + r.netdev +
+                                 "); run with ROCE_RX_DEPTH=1 for payloads this large");
+    }
+    const size_t slot_off = ring ? k + static_cast<size_t>(r.rx_next) * r.rx_slot : off_recv;
     // Paired stamps (round 18): splits the call into "did the host post" vs
-    // "did the NIC complete". Off unless ROCE_LAT_HIST is set.
+    // "did the NIC complete". Off unless ROCE_LAT_HIST is set or the caller
+    // asked for the phases.
     const bool L = lat_on();
-    const uint64_t t0 = L ? now_ns() : 0;
-    post_recv(r, r.buf.mr, off_recv, recv_len);
+    const bool P = ph != nullptr;
+    const uint64_t t0 = (L || P) ? now_ns() : 0;
+    if (!ring) {
+        post_recv(r, r.buf.mr, off_recv, recv_len);
+    }
     post_send(r, IBV_WR_SEND, r.buf.mr, off_send, send_len, 0, 0, 0, true);
-    const uint64_t t1 = L ? now_ns() : 0;
+    const uint64_t t1 = (L || P) ? now_ns() : 0;
     wait_one(r, &wc_s, poll_slice_ns);
-    const uint64_t t2 = L ? now_ns() : 0;
+    const uint64_t t2 = (L || P) ? now_ns() : 0;
     wait_one(r, &wc_r, poll_slice_ns);
-    const uint64_t t3 = L ? now_ns() : 0;
+    const uint64_t t3 = (L || P) ? now_ns() : 0;
+    uint64_t t4 = t3;
+    ibv_wc* wc_recv = wc_s.opcode == IBV_WC_RECV ? &wc_s : &wc_r;
+    if (ring) {
+        // The slot the next RECV lands in is a function of the call count, so a
+        // mismatched wr_id means the two ranks' exchange sequences diverged —
+        // fail here instead of silently copying the wrong slot.
+        if (wc_recv->wr_id != slot_off) {
+            throw TransportError(idx, IBV_WC_GENERAL_ERR,
+                                 "exchange: recv landed in wr_id " +
+                                     std::to_string(wc_recv->wr_id) + ", expected " +
+                                     std::to_string(slot_off) + " (rail " + r.netdev + ")");
+        }
+        std::memcpy(static_cast<uint8_t*>(r.buf.addr) + off_recv,
+                    static_cast<uint8_t*>(r.buf.addr) + slot_off, recv_len);
+        post_recv(r, r.buf.mr, slot_off, r.rx_slot);
+        r.rx_next = (r.rx_next + 1) % r.rx_depth;
+        t4 = (L || P) ? now_ns() : 0;
+    }
     if (L) {
         // Both WRs share the CQ, so wait_one() returns whichever completion came
         // first. Attribute the two intervals by opcode, not by call order.
@@ -497,7 +590,14 @@ int RailSet::exchange2(size_t off_send, size_t send_len, size_t off_recv, size_t
         lat_set(kLatExchPre, t1 - t0);
         lat_set(first_is_send ? kLatExchSend : kLatExchRecv, t2 - t1);
         lat_set(first_is_send ? kLatExchRecv : kLatExchSend, t3 - t2);
-        lat_set(kLatExchAll, t3 - t0);
+        lat_set(kLatExchAll, t4 - t0);
+    }
+    if (P) {
+        ph->post_ns = static_cast<int64_t>(t1 - t0);
+        ph->wait1_ns = static_cast<int64_t>(t2 - t1);
+        ph->wait2_ns = static_cast<int64_t>(t3 - t2);
+        ph->move_ns = static_cast<int64_t>(t4 - t3);
+        ph->wait1_is_send = wc_s.opcode == IBV_WC_SEND;
     }
     bytes_[static_cast<size_t>(idx)] += send_len + recv_len;
     return idx;
