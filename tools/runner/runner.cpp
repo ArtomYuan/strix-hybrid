@@ -32,6 +32,8 @@
 
 #include "llama.h"
 
+#include "ggml-backend.h"
+
 #include "comm_op.h"
 #include "rail.h"
 
@@ -379,6 +381,49 @@ void memstat(const char * when) {
     std::fflush(stdout);
 }
 
+// ── device memory, from the backend, not from our own accounting ─────────────
+// VmRSS cannot answer R4's question on the GPU backend: with --ngl 99 the
+// weights live in device memory and the process's resident set barely moves
+// (round 32 measured 409,648 -> 415,824 kB while 4.2 GB of model was loaded).
+// So the same three sampling points also report what the *device* allocator
+// sees, straight from ggml_backend_dev_memory() — for the ROCm backend that is
+// hipMemGetInfo(), i.e. the driver's own free/total, with no bookkeeping of
+// ours in the path.
+//
+// Caveats that belong next to the number, not in a footnote:
+//   * `used = total - free` is the whole device, so it includes the graph
+//     buffers, the allocator's cache and anything else on the box. Every leg is
+//     run with no other runner and an idle GPU (checked before each leg), and
+//     what is compared is the delta between two runs of the same shape.
+//   * the ROCm backend on an APU reports the GTT/UMA carve-out the driver
+//     exposes, not "physical VRAM"; it is a driver number, not a die number.
+//   * dev_count == 0 means the backend registry was not loaded at this point;
+//     that is printed instead of a fake zero.
+void vramstat(const char * when) {
+    const size_t ndev = ggml_backend_dev_count();
+    std::printf("VRAMSTAT when=%s pid=%d devs=%zu\n", when, (int) getpid(), ndev);
+    for (size_t i = 0; i < ndev; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (dev == nullptr) {
+            continue;
+        }
+        ggml_backend_dev_props props{};
+        ggml_backend_dev_get_props(dev, &props);
+        size_t free_b = 0, total_b = 0;
+        ggml_backend_dev_memory(dev, &free_b, &total_b);
+        const char * name = props.name != nullptr ? props.name : "?";
+        const char * desc = props.description != nullptr ? props.description : "";
+        std::printf("VRAMSTAT when=%s idx=%zu type=%d name=%s free_mib=%.1f total_mib=%.1f "
+                    "used_mib=%.1f props_free_mib=%.1f props_total_mib=%.1f desc=%s\n",
+                    when, i, (int) props.type, name,
+                    (double) free_b / 1048576.0, (double) total_b / 1048576.0,
+                    (double) (total_b - free_b) / 1048576.0,
+                    (double) props.memory_free / 1048576.0,
+                    (double) props.memory_total / 1048576.0, desc);
+    }
+    std::fflush(stdout);
+}
+
 // One comm context for the process. Inactive (world == 1) it turns the collective
 // into a local copy, which is how the single-machine reference can run the very
 // same graph — see ggml_comm in comm_op.h.
@@ -606,6 +651,13 @@ int main(int argc, char ** argv) {
 
     llama_backend_init();
 
+    // Baseline before a single weight byte is touched: on this APU the driver
+    // reports unified memory, so "used" at this point is whatever the desktop,
+    // other processes and the driver's own pools already hold. Without it the
+    // after_load number cannot be attributed (round 34 found 3.4 GiB "used" even
+    // with --ngl 0, where no weight is a VRAM buffer).
+    vramstat("before_load");
+
     // v6 has to be configured before the load: the loader decides per tensor
     // whether to create the full expert matrix or only this rank's half.
     llama_tp_shard_configure(tp_on ? a.tp_world : 1, a.tp_rank,
@@ -642,6 +694,7 @@ int main(int argc, char ** argv) {
     // Every round before 32 measured --ngl 0, where this line changes nothing.
     std::printf("TIMING_SYNC on=1 ngl=%d\n", a.ngl);
     memstat("after_load");
+    vramstat("after_load");
 
     // The hook has to be installed before the first graph is built.
     // --tp-no-slice passes world=1 on purpose: the graph then takes the plain
@@ -755,6 +808,7 @@ int main(int argc, char ** argv) {
     const double prompt_ms = (double) (now_ms_us() - t_prompt0) / 1000.0;
     llama_batch_ext_clear(batch);
     memstat("after_prompt");
+    vramstat("after_prompt");
 
     std::vector<llama_token> out_ids;
     std::string text;
@@ -941,6 +995,7 @@ int main(int argc, char ** argv) {
     ok = write_file(a.text_out, text.data(), text.size()) && ok;
     ok = write_file(a.logits_out, logit_dump.data(), logit_dump.size() * sizeof(float)) && ok;
     memstat("before_exit");
+    vramstat("before_exit");
 
     if (tp_on) {
         rs.close();

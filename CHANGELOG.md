@@ -7,6 +7,26 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **`libggml-hip` 结案到 ELF 段级：同一份实现，GPU 后端解锁**：不重编，只读两端现役的两份库
+  （A `85b76cd2…`/83,676,544 B、B `14f26248…`/83,676,296 B）。31 个段里 **11 个可取出内容的段逐字节相同**，
+  含 `.hip_fatbin` 设备代码、`.hipFatBinSegment`、`.data.rel.ro`；`.shstrtab`/`.symtab` 取不出但段表尺寸相同，
+  `.strtab` 差 126 B（即下面 ① 那七个改名符号的影子）；`.comment` **逐字符相同**（`AMD clang 24.0.0git` + `AMD LLD 24.0.0`，同 commit）；
+  RUNPATH/NEEDED/SONAME 相同，**301 条内嵌绝对路径集合相同**，无调试段、无 build-id。13 个差异段只有两个成因：
+  ① 七个 `std::` 算法实例的比较器类型改名（一份是 `__gnu_cxx::__ops::_Iter_less_iter`、另一份是 `std::less<void>`，
+  libstdc++ 16 换的），它投影成 `.dynstr`/`.strtab`(+126 B)/`.dynsym`/`.gnu.hash`/`.rela.*` 等 8 个段，同名符号
+  尺寸差 0 个；② 三个字符串只在一份里（`"Device %d: %s"`、缺 tensor cores 的告警、Pascal 提示），三处都在
+  `ggml_cuda_init()` 的 `turing_devices_without_mma` 块里，而那个 vector 只在 `#if !defined(GGML_USE_HIP)` 下被填
+  ⇒ HIP 构建里永不执行，一份编译器把死块连同字符串删掉（`.rodata` −256 B、`.text` −112 B）。判定与三条常设
+  条件（每腿记录哈希对、解锁按构建而非永久、排查顺序）写进 ADR-0018 附录 31。
+- **GPU 侧设备内存仪表 `VRAMSTAT`，R4 的省内存第一次在显存上有数**：`runner` 用
+  `ggml_backend_dev_memory()`（ROCm 后端即 `hipMemGetInfo()`）在 `before_load`/`after_load`/`after_prompt`/
+  `before_exit` 四个时刻打印每个设备的 free/total/used，并打 `ggml_backend_dev_get_props()` 的 name/type。
+  `--ngl 99`、同模型同 prompt：`before_load` 4.0 MiB → 单机全专家 **4299.2 MiB**、TP 全专家 4299.2 MiB、
+  每端半专家 **2439.2 MiB** ⇒ **−1860.0 MiB/端**，与自报的 `weights_bytes_loaded=1,950,351,360` B（1860.0 MiB）
+  **差 <1 MiB**，三腿同值。`VmRSS` 三臂都在 409–416 MB（对显存没有分辨力）。同一二进制 3 腿/臂的 p50 中位
+  （ms/token）：单机 **4.979**（184.2 tok/s）、TP 全专家 **4.929**（176–180）、专家维装载 **6.415**（138–142，
+  p99 12.3–13.5）、CPU 参考 7.644；装载 ids 三腿全 `48ed5e045be53d2f`（＝GPU 参考＝CPU 参考）、
+  `RANKS_AGREE=1`、负向对照 `800dd82c…`/`cab95a05…` 成立。**速度仍是负结果**（+28.8%，这条轴不省算力）。
 - **`apply_tp.py` v7：R4 专家维装载的路由掩码修好，两个后端的 ids 闸门都过**：根因是
   `ggml_argsort_top_k()` 返回 `ggml_view_4d()`（`nb[1] = n_expert*4 = 256` B，一个 token 的 8 个槽位只隔 4 B），
   而 v6 用 `ggml_nelements()` 加线性下标去走它——5 token 的 prompt 里第 r 行读到的是 token 0 的排序位

@@ -1897,3 +1897,78 @@ generation endpoint across two machines, not only within one.
 them, so each rank computes ~4 slots rather than 8. Until that exists, this axis is a memory win and a speed
 loss on GPU. Also worth making permanent: extend `TP_SHARD_DBG` into a per-layer reconciliation against
 `MOE_TRACE`'s global ids, so "the read is right" becomes a regression instead of a one-off inspection.
+
+## Addendum 31 — the two `libggml-hip` builds are one implementation: an ELF-level verdict, and the GPU backend is unlocked (2026-11-30, round 34)
+
+**1. Why this addendum exists at all.** Addendum 28 concluded "functionally equivalent, not two
+implementations" from the object level (148 of 150 objects byte-identical, the two that differ being the TUs
+that inline libstdc++ headers) plus one same-machine generation endpoint that matched bit for bit. The round
+objective asked for the missing piece by name: compare the *section tables*, `.comment`, and the *embedded
+absolute paths* of the two shipped libraries, and only then decide. Addendum 29/30 kept printing a hash pair
+next to every GPU number without a written rule for what the pair means; this addendum supplies the rule.
+
+**2. Method.** Nothing was rebuilt: both boxes still carry the tree produced in round 32 from one tarball at
+one path, and both libraries are the ones the legs actually link. For each library: `readelf -SW` parsed into
+(name, type, addr, off, size, entry size, flags, alignment); sha256 of every section's bytes via `objcopy
+--only-section` (so "differs" is measured per section, not inferred from the file hash); `.comment` of the
+library and of the two differing objects; note sections; `readelf -dW` (NEEDED/SONAME/RPATH/RUNPATH);
+`nm -D --defined-only` (exported name + size); every absolute path string; debug-section presence. Then the
+same dumps are diffed here. Script: `e3/scripts/r34_hipmeta.py`, `e3/scripts/r34_hipdeep.py`.
+
+**3. What is identical.** `.comment` (same `AMD clang version 24.0.0git` and same `AMD LLD 24.0.0`, same commit
+id), the dynamic table's NEEDED list and SONAME, the runpath (byte-identical, because the build directory is the
+same directory name on both ends), all 301 embedded absolute path strings (identical *sets*, so no build-path
+variable leaked into one of the two), zero debug sections in both, and no build-id note in either. Of the 31
+sections, 11 can be extracted with `objcopy` and are byte-identical — `.hip_fatbin` (the device code),
+`.hipFatBinSegment`, `.data.rel.ro`, `.got`, `.plt`, the init/fini arrays, `.gnu.version` — while `.shstrtab`
+and `.symtab` cannot be extracted but carry the same size on both ends, and `.strtab` is 126 B larger on one of
+them, which is the shadow of the renamed symbols under §4 (a).
+
+**4. What differs, and the two causes.** 13 sections differ, all of them traceable to one of two things:
+
+* **(a) seven template instantiations got a new comparator type.** The exported name sets each have seven
+  members the other lacks, and they are the same seven `std::` algorithms: `__introsort_loop`,
+  `__final_insertion_sort`, `__unguarded_partition_pivot`, `__adjust_heap`, `__make_heap` over
+  `vector<int>` and `vector<pair<long long,long long>>`. On one box the last template argument is
+  `__gnu_cxx::__ops::_Iter_less_iter`, on the other it is `std::less<void>` — libstdc++ 16 replaced the internal
+  comparator type with `std::less<>` in these algorithms. Same algorithm, same ordering, different spelling.
+  This single fact accounts for `.dynstr` (+126 B), `.strtab` (+126 B), `.dynsym`, `.gnu.hash`, `.dynamic`,
+  `.rela.dyn`, `.rela.plt`, `.got.plt` and `.gnu.version_r`: same entry counts, same sizes, different bytes —
+  references to renamed symbols, not new code.
+* **(b) three string literals exist in one build and not the other.** They are `"Device %d: %s"`,
+  `"The following devices will have suboptimal performance due to a lack of tensor cores:"` and the
+  `"Consider compiling with CMAKE_CUDA_ARCHITECTURES=61-virtual;80-virtual …"` hint. All three sit in
+  `ggml_cuda_init()` inside a block guarded by
+  `ggml_cuda_highest_compiled_arch(TURING) >= TURING && !turing_devices_without_mma.empty()`, and
+  `turing_devices_without_mma` is only ever filled under `#if !defined(GGML_USE_HIP)` — i.e. **in a HIP build the
+  block can never execute**. One compiler proved the vector empty and dropped the block and its literals
+  (`.rodata` −256 B, `.text` −112 B, `.gcc_except_table` −16 B, `.eh_frame` −8 B); the other kept dead strings.
+  No warning is lost that this build could ever have printed.
+
+**5. Verdict.** One implementation. Every difference is either a renamed template argument from the libstdc++
+version that each box's clang happens to resolve (c++/15 vs c++/16) or dead-code elimination of an NVIDIA-only
+branch in a HIP build. There is no third category: no differing `.hip_fatbin`, no differing device-code
+segment, no build-path variable, no debug info, no new or missing exported *semantics*. The empirical half was
+already in place and is now redundant rather than load-bearing: bitwise-identical logits at the GPU generation
+endpoint within one machine (Addendum 28) and across the two machines, each running its own library
+(Addendum 30 §6).
+
+**6. The GPU backend is unlocked.** From this round on, GPU-backend results are citable without a
+"but the libraries differ" caveat, under three standing conditions:
+* every GPU leg records the `libggml-hip` pair it resolved. Since round 34 the gate script prints
+  `LIBGGML_HIP_SHA` plus the resolved `libstdc++` from `ldd` on the actual binary, so the pair is evidence
+  rather than recollection (round 34: `85b76cd2…`/83,676,544 B on one box, `14f26248…`/83,676,296 B on the
+  other, `libstdc++` `5bb0d213…`);
+* the unlock is per *build*, not permanent: these are the hashes of one clean build of one tarball. A rebuild
+  can produce a new pair, and the pair is then the thing to re-check first if two ends ever disagree;
+* if a future leg produces a bitwise difference, the order of suspicion is: (1) the hash pair, (2) the
+  compiler's libstdc++ include path, (3) the source. Never the reverse.
+An optional way to make the pair collapse to one hash is to pin `--gcc-toolchain` to the older headers on one
+box (or install the newer ones on the other); it is cosmetic for this project and is not done, because the
+identity argument no longer depends on it.
+
+**7. What this addendum does *not* claim.** It does not say the two files are interchangeable artifacts — they
+are not byte-equal, and a packaging story that assumes one hash across both machines would be wrong. It says
+the *behaviour* of the shared library, on every path these runs execute, is the same implementation, and that
+the places where the bytes differ are named above rather than averaged away.
+

@@ -7,6 +7,35 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- **The two `libggml-hip` builds settled at the ELF-section level: one implementation, and the GPU backend
+  is unlocked.** Nothing was rebuilt; the two shipped libraries were read in place (A `85b76cd2…`/83,676,544 B,
+  B `14f26248…`/83,676,296 B). Of the 31 sections, 11 can be extracted with `objcopy` and are byte-identical —
+  `.hip_fatbin` (the device code), `.hipFatBinSegment`, `.data.rel.ro`, `.got`, `.plt`, the init/fini arrays;
+  `.shstrtab` and `.symtab` cannot be extracted but carry the same size, and `.strtab` is 126 B larger, which is
+  the renamed symbols below; `.comment` is byte-identical (`AMD clang 24.0.0git` and `AMD LLD 24.0.0`, same commit);
+  RUNPATH/NEEDED/SONAME are identical; all 301 embedded absolute path strings form the same set; neither file
+  contains debug sections or a build-id. The 13 sections that differ have exactly two causes: (a) seven `std::`
+  algorithm instantiations whose comparator type was renamed (one build spells it `__gnu_cxx::__ops::_Iter_less_iter`,
+  the other `std::less<void>` — a libstdc++ 16 change), which projects onto `.dynstr`/`.strtab` (+126 B)/
+  `.dynsym`/`.gnu.hash`/`.rela.*` and eight sections in total, with zero size difference on any shared symbol
+  name; (b) three string literals that exist in only one build (`"Device %d: %s"`, the missing-tensor-cores
+  warning, the Pascal hint), all inside `ggml_cuda_init()`'s `turing_devices_without_mma` block — and that
+  vector is only ever filled under `#if !defined(GGML_USE_HIP)`, so the block can never execute in a HIP build;
+  one compiler proved it dead and dropped the block with its literals (`.rodata` −256 B, `.text` −112 B). The
+  verdict, and the three standing conditions for quoting GPU results (record the hash pair per leg; the unlock
+  is per build, not permanent; check the pair before suspecting the source), are in ADR-0018 addendum 31.
+- **Device-memory instrument `VRAMSTAT`, and the first VRAM number for R4's memory half.** `runner` now prints,
+  at `before_load`/`after_load`/`after_prompt`/`before_exit`, each device's free/total/used from
+  `ggml_backend_dev_memory()` (which is `hipMemGetInfo()` on the ROCm backend) plus name/type from
+  `ggml_backend_dev_get_props()`. With `--ngl 99`, same model and prompt: `before_load` 4.0 MiB → single machine
+  with all experts **4299.2 MiB**, TP with all experts 4299.2 MiB, half the experts per rank **2439.2 MiB**,
+  i.e. **−1860.0 MiB per rank**, against the program's own `weights_bytes_loaded=1,950,351,360` B (=1860.0 MiB):
+  the two agree to under 1 MiB, on all three legs. `VmRSS` sits in 409–416 MB for all three arms, which is why
+  the instrument was needed. p50 medians over three legs per arm on one binary (ms/token): single machine
+  **4.979** (184.2 tok/s), TP all-experts **4.929** (176–180), expert-sharded **6.415** (138–142, p99 12.3–13.5),
+  CPU reference 7.644; the sharded ids are `48ed5e045be53d2f` on all three legs (equal to both references),
+  `RANKS_AGREE=1`, and the negative control disagrees (`800dd82c…` vs `cab95a05…`). The speed result stays
+  negative: +28.8%, because this axis removes no arithmetic.
 - **`apply_tp.py` v7: R4's expert-dim routing mask is fixed and the ids gate now passes on both backends**:
   `ggml_argsort_top_k()` returns a `ggml_view_4d()` (`nb[1] = n_expert*4 = 256` B, one token's 8 slots 4 B
   apart) while v6 walked it with `ggml_nelements()` and a linear index — in a 5-token prompt row `r` read
