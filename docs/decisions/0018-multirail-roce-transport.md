@@ -697,3 +697,67 @@ host buffer are the same physical memory; a discrete GPU would pay more. `calls=
 in seven runs today with identical digests. No throughput conclusion is drawn from the staged pipeline;
 the only throughput numbers here are the bench curve. Nothing in this addendum says "TP=2 is faster" — that
 question is R3's and it now has a measured reason to be asked as a whole-pipeline question.
+
+## Addendum 13 — the round-16 "coupling" is a bimodal distribution, not the GPU (2026-11-30, round 17)
+
+Addendum 12 left one mandatory item before R3: separate the coupling (a GPU `mul_mat` in the same process
+making the following collective ~40x slower), naming three one-line experiments. This round ran them, and
+they all came back negative — because the premise was wrong. The 40x was a **sampling artifact of a bimodal
+distribution**, and the slow mode has nothing to do with the GPU.
+
+**1. The p50 is not a comparable statistic here.** Same payload (64 KiB/rank), same pair of machines, same
+binary, one session: the collective's p50 read **34 µs** in one leg and **1663 µs** in another — 49x, inside
+one hour. The distribution is bimodal: a fast peak at 35–50 µs and a slow peak at **2048–2470 µs**
+(20 legs, the slow peak moves by <20 %). The fraction of slow calls swings between ~5 % and ~50 %, and p50
+flips sides with it. Addendum 12's "p50 1606 µs" and this round's "p50 50 µs" are two samples of the same
+distribution. What is comparable is the slow-peak position, the slow-call fraction (estimable from the mean
+and the two peaks) and the mean — not the p50, not across days, not across legs.
+
+**2. It is not the GPU.** With `--skip-compute` (buffers still allocated, no `mul_mat` executed) the slow
+peak is still there (mean 839 µs, p99 2091 µs). With `--first-probe 50`, which runs 50 collectives *before
+the process has ever launched GPU work*, the tail is there too (max 1539 / 4204 µs, p50 35 µs). Both of
+Addendum 12's candidates — GPU/runtime threads contending with the spin-wait, and a copy completion deferred
+into the next stage — are ruled out by these two legs alone.
+
+**3. It is not the yield path either.** `rail.cpp` yields after 200 µs of hot spinning with a 50 µs
+`nanosleep`, and its own comment already says a 1 µs nanosleep really costs 1–2 ms of timer slack on these
+boxes — the same order as the slow peak, so this was the first suspect. `ROCE_SPIN_US` (new, default 200 µs =
+the old constant, clamped [0, 2 s]) raises that budget to 20 ms, which makes the sleep branch unreachable.
+The slow peak survives: p99 2048–2166 µs, mean 458–683 µs.
+
+**4. Nor is it core count, ROCr queues/interrupts, or the CPU pool.** `taskset -c 0-3` (p50 1418/1434,
+p99 2230/2254), `taskset -c 0-11` (1446/1465, 2225/2259), `HSA_ENABLE_INTERRUPT=0` (1564/1495, 2242/2232),
+`GPU_MAX_HW_QUEUES=1` (1449/1433, 2222/2111) and `--cpu-threads 1` (1404/318 — the two ranks landed on
+opposite sides of the median in the same run, which is itself the measurement error this addendum is about).
+Pinning made the host work slower (the CPU reference went from 1.1 ms to 23.3 ms on 4 cores) without moving
+the slow peak.
+
+**5. What it does correlate with: leaving the transport loop.** `bench` (one allreduce node, 200
+back-to-back calls, no accel context) at 64 KiB reads p50 35 µs, **p99 51 µs**, one 1.65 ms outlier in 201.
+The same op, same binary, placed between matmul/D2H and H2D/matmul, shows the slow peak in ~40 % of calls.
+Across the four gated shapes the slow-call fraction tracks the time the process spends outside the
+transport loop: 92 µs → ~5 %, 289 µs → ~22 %, 360–811 µs → ~44–46 %, ~0 → ~0.2 %. The slow peak position
+is payload-independent (2.24 ms at 1 KiB, 2.29–2.43 ms at 64 KiB), so it is a fixed-latency event, not a
+bandwidth term.
+
+**6. The localising experiment.** New `--double-comm` runs the identical collective twice per iteration,
+timing each. First: p50 **52 µs**, mean 860 µs, p99 2247 µs. Second, immediately after the first
+`synchronize`: p50 **34 µs**, mean 450 µs, p99 2112 µs. The slow peak attaches to the first re-entry into
+the transport path after host work; the immediate repeat is ~35 µs. So the cost is **entering**, not
+moving bytes — and no knob tried here moves it.
+
+**7. What is deliberately not claimed.** No mechanism is named. The next measurement is paired timestamps on
+the send/completion path (`post_ns` → first CQE) per rank, because the remaining question is whether the
+post is late (host side) or the completion is late (NIC/PCIe side), and no environment variable can answer
+that. Nothing here says TP=2 is or is not faster.
+
+**8. Consequences that are now binding.**
+- R3 must report the collective as {fast peak, slow peak, slow-call fraction, mean, p99}. A single p50
+  is not admissible, and per-stage p50s still must not be summed (Addendum 12 §4).
+- The correctness criterion is unchanged and re-proved a third time: `--skip-compute` produced
+  `Z_FNV64 c8a6259ce7a13383` **identical on both ranks** with `MAX_REL_ERR 1`. Cross-rank digest equality
+  is never a correctness gate; the single-machine CPU reference is.
+- Defaults did not change: `ROCE_SPIN_US` unset = 200 µs = the previous literal, and all new `comm_pair`
+  flags are opt-in. The four-shape staged gate on the final binary reproduces Addendum 12's digests
+  byte for byte (`c851900768bcad79`, `77fb377c9e8705e2`, `ff600f28960f4e6a`, `c47bda5e783771ba`) and the
+  1 KiB / 16 KiB p50s exactly (58 / 264 µs).

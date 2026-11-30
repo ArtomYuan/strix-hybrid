@@ -7,6 +7,27 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- Four diagnostic switches in `tools/runner/comm_pair.cpp` (`--cpu-threads` / `--pre-d2h-us` /
+  `--first-probe` / `--double-comm`), `ROCE_SPIN_US` in `tools/roce/rail.cpp` (default 200 us = the previous
+  constant, clamped to [0, 2 s]), three drivers (`e3/scripts/r17_matrix.py` / `r17_spin.py` / `r17_double.py`)
+  and `--wrap` / `--env` / `--expect-fail` in `r2_gate.py` — same binary, different process environment, so a
+  leg never means "a different build". `e3/artifacts/r17-gates.md` holds all 20 legs with their conventions,
+  and it **revises round 16**: the 64 KiB collective is bimodal (fast peak 35-50 us, slow peak
+  2048-2470 us), the slow-call fraction swings between 5 % and 50 %, and p50 read 34 us in one leg and
+  1663 us in another inside the same hour on the same binary (49x). The slow peak is **not the GPU**
+  (`--skip-compute`, and a probe run before the process ever launched GPU work, both have it), **not the
+  yield path** (`ROCE_SPIN_US=20000` makes the `sleep_us(50)` branch unreachable and the slow peak stays),
+  and not core count / `HSA_ENABLE_INTERRUPT` / `GPU_MAX_HW_QUEUES` / the CPU pool. It does track how long
+  the process spends outside the transport loop (200 back-to-back calls: p99 51 us; the same op after ~300 us
+  of host work: 2.1 ms), and `--double-comm` pins it to the first re-entry after host work — the immediate
+  repeat is 34 us. Also here: the R3 precondition re-check on the `llama-k1` tree (13 of 14 tracked files
+  byte-identical to the round-12 backup; only the deliberately replaced `transport.cpp` differs, plus a
+  ` D build-xcframework.sh` on one box that is in no build target) and a fresh diff backup `.pre-r3b`
+  (`git apply --check --reverse` rc=0 on both, 9 untracked entries round-tripped with 0 mismatches).
+- `docs/decisions/0018-multirail-roce-transport.md` addendum 13: the falsification list, the
+  "time outside the transport loop" correlation, the `--double-comm` localisation, and the constraints that
+  now bind R3 (report the collective as {fast peak, slow peak, slow fraction, mean, p99} — a single p50 is
+  inadmissible; the criterion stays the single-machine CPU reference).
 - `e3/scripts/r15_deploy.sh` / `r15_matrix.py` / `r15_aggregate.py` / `r15_recon.sh`: the two-end
   deployment of the new default (verify the staged sha, never overwrite an existing backup, install,
   rebuild, print the before/after shas), a byte gate that restarts the server per leg (30 default legs,

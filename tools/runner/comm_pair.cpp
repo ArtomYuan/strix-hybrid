@@ -45,6 +45,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <time.h>
 #include <vector>
 
 namespace {
@@ -79,6 +80,22 @@ struct Args {
     // the matmuls inside the loop. Separates 'the allocation exists' from 'the GPU
     // is executing' when the collective's in-pipeline cost is being accounted.
     bool skip_compute = false;
+    // staged mode only: the three knobs round 16 asked for, one per candidate
+    // mechanism. All three are diagnostic, none changes what is computed.
+    //   cpu_threads  ggml_backend_cpu_set_n_threads()   -> is it the CPU pool?
+    //   pre_d2h_us   sleep between the accel matmul and the D2H copy
+    //                -> does the collective recover when the GPU gets time to
+    //                   finish whatever the synchronise did not wait for?
+    //   first_probe  N collectives *before* any accel work
+    //                -> is the cost a function of the collective, or of the
+    //                   process having run GPU work already?
+    int cpu_threads = 0;  // 0 = backend default (one per core)
+    int pre_d2h_us = 0;   // 0 = no gap (round 16 behaviour)
+    int first_probe = 0;  // 0 = no pre-compute probe
+    // Run the collective twice per iteration and time both. If the second one is
+    // fast, the ~2 ms band is a per-call cold path (something sleeps between
+    // calls); if both are slow, it is the peer or the transport.
+    bool double_comm = false;
     // problem sizes for the graph mode
     int64_t K = 512;  // in-features
     int64_t M = 256;  // out-features (per-rank partials sum to the same M)
@@ -91,6 +108,8 @@ void usage(const char * p) {
         "          [--peer IP] [--port N] [--devs a,b] [--staging-mib N]\n"
         "          [--no-comm] [--iters N] [--bench-mib N|--bench-kib N] [--K N] [--M N] [--L N]\n"
         "          [--check-every N] [--report-every N] [--poll-ms N] [--pin-accel] [--verbose]\n"
+        "          [--skip-compute] [--cpu-threads N] [--pre-d2h-us N] [--first-probe N] "
+        "[--double-comm]\n"
         "        (--poll-ms defaults to 100; 2000 restores the old 2 s behaviour)\n",
         p);
 }
@@ -128,6 +147,10 @@ Args parse(int argc, char ** argv) {
         else if (k == "--poll-ms" && i + 1 < argc) a.poll_ms = std::stoi(val());
         else if (k == "--pin-accel") a.pin_accel = true;
         else if (k == "--skip-compute") a.skip_compute = true;
+        else if (k == "--cpu-threads" && i + 1 < argc) a.cpu_threads = std::max(0, std::stoi(val()));
+        else if (k == "--pre-d2h-us" && i + 1 < argc) a.pre_d2h_us = std::max(0, std::stoi(val()));
+        else if (k == "--first-probe" && i + 1 < argc) a.first_probe = std::max(0, std::stoi(val()));
+        else if (k == "--double-comm") a.double_comm = true;
         else if (k == "--verbose") a.verbose = true;
         else { usage(argv[0]); std::exit(2); }
     }
@@ -787,6 +810,12 @@ int run_staged_mode(const Args & a) {
         std::printf("STAGED_NO_CPU\n");
         return 1;
     }
+    // Candidate 3 of the round-16 coupling: the CPU backend pool competes with the
+    // collective's single-threaded completion path. A graph this small does not
+    // need nproc threads.
+    if (a.cpu_threads > 0) {
+        ggml_backend_cpu_set_n_threads(cpu, a.cpu_threads);
+    }
 
     ggml_backend_dev_t accdev = nullptr;
     const size_t nd = ggml_backend_dev_count();
@@ -931,8 +960,33 @@ int run_staged_mode(const Args & a) {
     ggml_backend_tensor_set(hIn, std::vector<float>((size_t) M, 0.0f).data(), 0,
                             ggml_nbytes(hIn));
 
-    std::vector<double> t_mm1, t_d2h, t_comm, t_h2d, t_mm2, t_all;
+    std::vector<double> t_mm1, t_d2h, t_comm, t_h2d, t_mm2, t_all, t_comm2;
     int fail_stage = -1;
+
+    // Pre-compute probe: the same collective, same buffers, before this process has
+    // ever launched GPU work. If these are fast, the 40x is a function of the
+    // process state (runtime threads/queues), not of the payload or the op.
+    if (a.first_probe > 0) {
+        std::vector<double> tp;
+        for (int i = 0; i < a.first_probe; ++i) {
+            const int64_t p0 = ggml_time_us();
+            if (ggml_backend_graph_compute(cpu, gC) != GGML_STATUS_SUCCESS) {
+                std::printf("STAGED_PREPROBE_FAIL\n");
+                break;
+            }
+            ggml_backend_synchronize(cpu);
+            tp.push_back((double) (ggml_time_us() - p0));
+        }
+        if (!tp.empty()) {
+            std::vector<double> s = tp;
+            std::sort(s.begin(), s.end());
+            double sum = 0.0;
+            for (double v : tp) sum += v;
+            std::printf("STAGED_PREPROBE n=%zu p50=%.1f mean=%.1f min=%.1f max=%.1f\n", tp.size(),
+                        s[(size_t) (0.5 * (double) (s.size() - 1) + 0.5)], sum / (double) tp.size(),
+                        s.front(), s.back());
+        }
+    }
 
     // it == -1 is the untimed warm-up: first ROCm launch loads kernels, first
     // transport call touches QP caches, and neither belongs in a p50.
@@ -944,6 +998,14 @@ int run_staged_mode(const Args & a) {
         }
         ggml_backend_synchronize(acc);
         const int64_t t1 = ggml_time_us();
+        // Candidate 2: give the runtime time to finish anything the synchronise did
+        // not wait for. Only the D2H/collective boundary moves; the payload does not.
+        if (a.pre_d2h_us > 0) {
+            struct timespec ts;
+            ts.tv_sec = a.pre_d2h_us / 1000000;
+            ts.tv_nsec = (long) (a.pre_d2h_us % 1000000) * 1000L;
+            nanosleep(&ts, nullptr);
+        }
         // D2H straight into the CPU tensor the collective will read.
         ggml_backend_tensor_get(yA, hIn->data, 0, payload);
         ggml_backend_synchronize(acc);
@@ -955,6 +1017,16 @@ int run_staged_mode(const Args & a) {
         }
         ggml_backend_synchronize(cpu);
         const int64_t t3 = ggml_time_us();
+        // Second identical collective, back to back: the difference between the two
+        // is the part of the cost that is per-call rather than per-byte.
+        if (a.double_comm) {
+            if (ggml_backend_graph_compute(cpu, gC) != GGML_STATUS_SUCCESS) {
+                fail_stage = 4;
+                break;
+            }
+            ggml_backend_synchronize(cpu);
+            if (it >= 0) t_comm2.push_back((double) (ggml_time_us() - t3));
+        }
         // H2D straight out of the collective's output tensor.
         ggml_backend_tensor_set(yH, yC->data, 0, payload);
         ggml_backend_synchronize(acc);
@@ -1054,6 +1126,16 @@ int run_staged_mode(const Args & a) {
     std::printf("MODE staged BLOCK 1\n");
     std::printf("RANK %d ACTIVE %d\n", rank, g_comm.active ? 1 : 0);
     std::printf("STAGED_ACCEL %s\n", ggml_backend_name(acc));
+    if (a.cpu_threads > 0 || a.pre_d2h_us > 0 || a.first_probe > 0) {
+        std::printf("STAGED_KNOBS cpu_threads=%d pre_d2h_us=%d first_probe=%d\n", a.cpu_threads,
+                    a.pre_d2h_us, a.first_probe);
+    }
+    if (a.double_comm && !t_comm2.empty()) {
+        std::printf("STAGE_COMM2_P50_US %.1f STAGE_COMM2_MEAN_US %.1f STAGE_COMM2_P99_US %.1f "
+                    "STAGE_COMM2_MAX_US %.1f n=%zu\n",
+                    quant(t_comm2, 0.50), mean(t_comm2), quant(t_comm2, 0.99),
+                    *std::max_element(t_comm2.begin(), t_comm2.end()), t_comm2.size());
+    }
     std::printf("PROBLEM K=%lld M=%lld L=%lld PAYLOAD_BYTES %zu ITERS %d\n", (long long) K,
                 (long long) M, (long long) L, payload, iters);
     std::printf("STAGE_P50_US matmul1=%.1f d2h=%.1f comm=%.1f h2d=%.1f matmul2=%.1f total=%.1f\n",

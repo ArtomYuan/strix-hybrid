@@ -26,6 +26,17 @@ constexpr uint64_t kPollSlice = 2000000000ull;  // 2 s per completion by default
 // rail; above the default there is no point in being configurable.
 constexpr long long kPollSliceMinUs = 50;
 constexpr long long kPollSliceMaxUs = 60000000;
+// How long poll_one spins hot before it starts yielding (ROCE_SPIN_US). Round 17
+// measured why this matters: the 50 us nanosleep below really costs 1-2 ms of
+// timer slack on these boxes, so any wait that crosses this budget is quantised
+// to ~2 ms. A collective that arrives early (skew from the work between ops)
+// therefore either shows ~40 us or ~2.2 ms and almost nothing in between. The
+// default is unchanged; raising it is how the sleep path is taken out of the
+// picture without changing the transport.
+constexpr long long kSpinDefaultUs = 200;
+constexpr long long kSpinMinUs = 0;
+constexpr long long kSpinMaxUs = 2000000;
+uint64_t g_spin_ns = static_cast<uint64_t>(kSpinDefaultUs) * 1000ull;
 
 struct __attribute__((packed)) Hdr {
     uint32_t magic;
@@ -198,7 +209,7 @@ int poll_one(Rail& r, ibv_wc* wc, uint64_t deadline_ns) {
         ++spins;
         // Spin hot first: a 1 us nanosleep really costs 1-2 ms of timer slack on
         // these boxes, which would dominate every small-message measurement.
-        if (now - start > 200000ull && spins % 4096 == 0) sleep_us(50);
+        if (now - start > g_spin_ns && spins % 4096 == 0) sleep_us(50);
     }
 }
 
@@ -226,6 +237,16 @@ void RailSet::open(const std::vector<std::string>& netdevs, size_t blen) {
         }
     }
     if (poll_slice_ns == 0) poll_slice_ns = kPollSlice;
+    if (const char * e = std::getenv("ROCE_SPIN_US")) {
+        const long long us = std::atoll(e);
+        if (us >= kSpinMinUs && us <= kSpinMaxUs) {
+            g_spin_ns = static_cast<uint64_t>(us) * 1000ull;
+            std::fprintf(stderr, "INFO spin_us=%lld source=env\n", us);
+        } else {
+            std::fprintf(stderr, "INFO spin_us=%lld ignored (out of [%lld,%lld])\n", us, kSpinMinUs,
+                         kSpinMaxUs);
+        }
+    }
     rails.clear();
     for (size_t i = 0; i < netdevs.size(); ++i) {
         auto rail = std::make_unique<Rail>();

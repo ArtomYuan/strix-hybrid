@@ -7,6 +7,23 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- `tools/runner/comm_pair.cpp` 的四个诊断开关（`--cpu-threads` / `--pre-d2h-us` / `--first-probe` /
+  `--double-comm`）、`tools/roce/rail.cpp` 的 `ROCE_SPIN_US`（默认 200 µs = 原常量，钳位 [0, 2 s]），
+  `e3/scripts/r17_matrix.py` / `r17_spin.py` / `r17_double.py` 三条驱动，以及 `r2_gate.py` 的
+  `--wrap` / `--env` / `--expect-fail`（同一二进制、不同进程环境，不改被跑的二进制）。
+  `e3/artifacts/r17-gates.md` 收全部 20 条腿的数字与口径：**round 16 那条"GPU 计算把集合算子拖慢 40 倍"
+  的结论要改**——64 KiB 集合算子是双峰（快峰 35–50 µs、慢峰 2048–2470 µs），慢峰占比在 5%–50% 之间摆动，
+  同一小时、同一二进制，p50 从 34 µs 到 1663 µs（49×）；慢峰**与 GPU 无关**（`--skip-compute` 与
+  "任何 accel 工作之前"的 pre-probe 都有）、**与让出路径无关**（`ROCE_SPIN_US=20000` 让 `sleep_us(50)`
+  分支进不去，慢峰仍在）、与核数 / `HSA_ENABLE_INTERRUPT` / `GPU_MAX_HW_QUEUES` / CPU 池都无关；
+  它跟"离开传输循环多久"相关（背靠背 200 次 p99 只有 51 µs，隔约 300 µs 再来就是 2.1 ms），
+  `--double-comm` 把它钉在"主机工作之后第一次回到传输路径"的那一次上（紧接着重做是 34 µs）。
+  另含 R3 前置的复验：`llama-k1` 的 13/14 个已跟踪文件与 round 12 备份逐字节相同（只有 round 15 有意
+  替换的 `transport.cpp` 不同，A 另有一条 ` D build-xcframework.sh`，不在任何构建 target 里），
+  以及新的差备份 `.pre-r3b`（两端 `git apply --check --reverse` rc=0、解包回比 9 条目 0 不符）。
+- `docs/decisions/0018-multirail-roce-transport.md` 附录 13：把上面的否证清单、"离开传输循环"这条相关性、
+  `--double-comm` 的定位实验，以及**对 R3 现在生效的约束**（集合算子必须报 {快峰, 慢峰, 慢峰占比, mean, p99}，
+  单个 p50 不可采信；判据仍是单机 CPU 参考）写成决策记录。
 - `e3/scripts/r15_deploy.sh` / `r15_matrix.py` / `r15_aggregate.py` / `r15_recon.sh`：分条默认的两端部署
   （stage sha 校验 → 不覆盖已有备份 → 安装 → 重建 → 打印前后 sha）、每腿重启 server 的字节闸门驱动
   （30 腿默认 + 5 腿 `GGML_RPC_NO_STRIPE=1` + 3 腿真拔 rail，带 HCA 计数器前后差与两端 digest）、
