@@ -2321,3 +2321,89 @@ The route leg is therefore a measurement leg, never a timing leg (+0.81 ms / +0.
 median, intervals overlap) - only the median and the total moved. The 90 µs/layer is a
 difference of two arms and `moe` is one leg. The prompt rows of the route check do not
 join. One model, one prompt, 16-token greedy generations.
+
+## 37. Addendum 37 - p99 was step 0 all along, and the start-up transient gets its own knob (2026-11-30, round 40, local)
+
+**Why this round is code, not a re-check.** Addendum 36's item 7 kept "`nff`'s p99 is still
+not better" as an open negative. It is not a property of the split: with `-n 16` there are
+fifteen decode samples, so `p99` *is* the largest of fifteen, and the largest one was always
+decode step 0. `runner.cpp` has printed `DECODE_MS` since round 32; round 39's gate filter
+dropped that line, so the samples sat in the host's `/tmp` for a round. Reading them
+(`e3/state/r40-steps-A.txt`) answered the question without touching a machine:
+
+```
+ref w0   6.7 10.3  5.0 5.0 ... (flat)    nff w0   9.7 8.4  4.6 4.6 ... (flat)
+moeshard 12.9 10.9 6.1 ... (flat)        refcpu   8.3 8.1  7.7 ... (flat)
+```
+
+**1. v15: `--warm-decode N`.** N decode-shaped passes run before the prompt, outside every
+timed window: one token at position 0 on sequence 0, `llama_synchronize()` after each, then
+`llama_memory_seq_rm(mem, 0, 0, 1)` drops the cell so the prompt rewrites `[0, n_p)` as if
+nothing had run. Opt-in, default 0, prints `WARM_DECODE want= done= first_ms= total_ms=
+token= seq_rm=`. It is `runner.cpp` only: no fork patch, so the tree stays at v14, both ends
+rebuild `runner 987b57d1` (172,840 B) in 2-3 s with 0 warnings, and `libggml-hip` is
+unchanged by the build on each end (A `85b76cd2` / 83,676,544 B, B `14f26248` / 83,676,296 B)
+- Addendum 31's verdict is not disturbed by this round.
+
+**2. The claim is a comparison, not an argument.** `ref` w0 vs w2 logits are byte-identical
+(`c957eca747f7c90d`) and identical to round 39's single-machine reference file; ids
+`48ed5e045be53d2f` and text `db7f535faf5883ab` in all eleven positive legs including the CPU
+one; the negative control still diverges (`800dd82cc4188b83` / `cab95a059f730597`,
+`RANKS_AGREE=0`); `seq_rm=1` everywhere; the ledger (2,261,379,072 B, 48 sharded tensors,
+53.692% of the file held) and the 2439.2 MiB device footprint are unchanged.
+
+**3. What the knob buys, and what it does not.** Three legs per arm, one binary (client side;
+round 39's w0 medians in brackets for the same arms):
+
+| arm | wd | prompt_ms | p50_ms | p99_ms | tok_s |
+|:--|--:|--:|--:|--:|--:|
+| `ref` GPU | 0 | 80.962 | 4.971 | 9.006 | 185.52 |
+| `ref` GPU | 2 | 36.03 | 4.973 | 5.469 | 198.81 | (w0: 4.979 / 9.916 / 184.246) |
+| `nff` | 0 | 84.853 | 4.641 | 9.669 | 186.09 |
+| `nff` | 2 | 33.71 | 4.696 | 5.693 | 205.14 | (w0: 4.663 / 9.898 / 185.752) |
+| `moeshard` | 2 | 35.769 | 6.433 | 7.767 | 153.27 |
+| `nffneg` | 2 | 31.691 | 3.929 | 4.422 | 250.62 |
+
+The steady state (median of steps 2-14) does not move: `ref` 5.00 ms/step at w0 and at w2. So
+the whole `ref` difference is the transient, and **on equal footing `nff` is −0.277 ms p50
+(−5.6%), +0.224 ms p99 (+4.1%) and +3.2% tok/s against the single machine** - the tail is
+smaller than it looked but it is not gone. One pass is not enough: `ref` wd=1 keeps step 1 at
+9.709 ms, because the decode shape is built again after the prompt evicts the cached graph
+(three builds, see point 5).
+
+**4. It is a measurement discipline, not a speed-up.** End to end for this 16-token
+generation: `nff` w0 = 84.85 prompt + 80.61 decode = 165.5 ms, w2 = 72.24 warm + 33.71 prompt
++ 71.84 decode = 177.8 ms, i.e. **+12.3 ms (+7.4%) slower**. The warm passes do pay for
+themselves in the prompt (84.85 → 33.71 ms, −60.3%; single machine 80.96 → 36.03, −55.4%; CPU
+31.35 → 22.70), because the prompt graph's own first-execution cost is paid before the window
+starts. Fixed overhead ≈ +20 ms against ≈ 0.65 ms saved per decode step puts the break-even
+near `-n 32`. Below that, quote `PIPE` without the knob; the latch exists so both numbers can
+be produced from one binary.
+
+**5. Two instrument facts, both found by the gates failing to read what they expected.**
+(a) `moe_load_split` counts *graph builds*: 2 shapes = 32 MoE-layer decisions normally, 48
+with `--warm-decode` (decode built for the warm pass, prompt, decode again). The first matrix
+expected 32 and printed `MOE_GATE=0` on an arm whose split was right (`0 + 48 == 48` held);
+re-run with `EXPECT_LOAD=48` gives 1/1/1. **A warm-decode leg's `moe_layers` is 48, not 32.**
+(b) `bash -s` over SSH: the gate's collect phase runs `ssh user@host-b "..."` without
+redirecting stdin, so the inner ssh ate the outer script's remaining bytes and the first leg
+matrix stopped silently after the first two-rank leg, exit 0. The harness now uploads the
+script and runs `bash <file> </dev/null`.
+
+**6. The mask's price, from a second direction.** Steady state gives `moeshard` 6.40 ms/step
+against `ref` 5.00, i.e. `(6.40 - 5.00)/16 = 87.5 µs` per MoE layer, versus Addendum 36's
+`(6.383 - 4.936)/16 = 90.4 µs` derived from medians. **Two independent 口径 agree within 3%**,
+which is as far as this can be pushed without the `TP_NO_MASK` arm (still not run): the
+number is solid, the mechanism ("two D2H/H2D round trips per layer") is still a hypothesis.
+
+**7. Reading rule added.** A percentage over `-n 16` is a percentage over fifteen samples, and
+the first two of them are start-up. From now on a decode timing is quoted either with
+`--warm-decode 2` (steady state, and then the warm cost is stated) or with the step-0/step-1
+samples named. Silent p99 over fifteen samples is how "the tail did not improve" was written
+down in round 39 when the tail was the graph being built for the first time.
+
+**8. Not established.** `nff`'s tail is reduced, not removed (5.693 vs 5.469 ms, worst step
+5.7-6.1 against a 4.6 steady state); where those extra 1.0-1.4 ms come from is unknown, with
+the same two candidates as before. The 87.5 µs/layer is still a difference of two arms.
+`moeshard` is one leg. Round 39's route-check gap - the 75 prompt rows that only obey the
+remap identity - is untouched. One model, one prompt, one machine pair.

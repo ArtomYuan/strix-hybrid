@@ -7,6 +7,27 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **`p99` 一直是第 0 步：起振两次被移出计时窗（round 40，新代码 `runner.cpp` v15 + 负结果）**：round 39 把
+  「`nff` 的 p99 没变好」当开口留着；它其实是**样本数造成的**——`-n 16` 只有 15 个 decode 样本，`p99` 就是十五个里
+  最大那个，而最大的永远是 decode 第 0 步。`runner.cpp` 从 round 32 起就打印 `DECODE_MS`，只是 round 39 的 gate
+  过滤器把这行丢了，样本躺在宿主 `/tmp` 里一轮（本轮从 round 39 自己的原始日志取回）：`ref` w0
+  `6.7 10.3 5.0 5.0 …`、`nff` w0 `9.7 8.4 4.6 …`、`moeshard` `12.9 10.9 6.1 …`、CPU `8.3 8.1 7.7 …`
+  ——**第 0、1 步是起振，第 2–14 步平到 ±0.1 ms**。新开关 `--warm-decode N`：进 prompt 之前跑 N 次 decode 形状的
+  真图（pos 0、seq 0、每步 `llama_synchronize()`），随后 `llama_memory_seq_rm(mem,0,0,1)` 把那个 cell 丢掉，prompt
+  照原样重写 `[0,n_p)`；默认关，打 `WARM_DECODE want= done= first_ms= total_ms= token= seq_rm=`。**transparency 是比出来
+  的**：`ref` w0 与 w2 的 logits 逐字节相同（`c957eca747f7c90d`）且等于 round 39 的单机参考文件，11 条正腿 ids 全
+  `48ed5e045be53d2f`、text 全 `db7f535faf5883ab`，负向对照仍 `800dd82cc4188b83`/`cab95a059f730597`、
+  `RANKS_AGREE=0`，`seq_rm=1`，账本与 2439.2 MiB 设备足迹不变。**收益（每臂 3 腿，同二进制
+  `runner 987b57d1`）**：`ref` p99 9.916→**5.469**、tok/s 184.246→**198.81**；`nff` p99 9.898→**5.693**、
+  tok/s 185.752→**205.14**；同口径下 `nff` 对单机 **p50 −0.277 ms（−5.6%）、p99 +0.224 ms、tok/s +3.2%**
+  ——尾巴变小了但没消失。**负结果照写**：它不缩短整条运行，只把工作量移出计时窗（`nff` 端到端
+  165.5→177.8 ms，+7.4%），固定开销约 +20 ms 对每步省 0.65 ms ⇒ 约 `-n 32` 以上才划算；`wd=1` 不够
+  （`ref` 第 1 步仍 9.709 ms，因为 prompt 挤掉了缓存的 decode 图，共 3 次构图）。
+- **两条仪表事实（round 40，实测）**：① `moe_load_split` 数的是**构图次数**：正常 2 个形状 = 32 个 MoE 层决策，
+  带 `--warm-decode` 是 **48**（decode 为预热建一次、prompt、再建一次）。第一轮矩阵按 32 断言，于是对一个切分
+  完全正确的臂打了 `MOE_GATE=0`（`0 + 48 == 48` 本身成立）；按 48 重跑三腿 1/1/1。② 用 `bash -s` 走 SSH 会丢
+  脚本剩余字节：gate 的 collect 阶段那条 `ssh user@host-b "..."` 没有重定向 stdin，内层 ssh 把外层脚本吃掉了，
+  第一轮矩阵在第一条双 rank 腿之后静默结束（exit 0）。harness 改成上传脚本后 `bash <file> </dev/null`。
 - **路由打点变成脚本判据，v6 掩码第一次有价（round 39，新代码 `apply_tp.py` v14 + 负结果）**：① v7 的
   `TP_SHARD_DBG` 在 `llama_tp_shard_map()` **之前**打印目标张量，所以自 round 33 起每一列 `out=` 都是分配器残留；
   v14 把顺序改成 map → dump，并让行里带 `(step, layer, row)`——`step` 取自 `llama_moe_trace::ubatch_seq()`，与

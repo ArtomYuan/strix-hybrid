@@ -154,6 +154,17 @@ struct Args {
     // makes rank 1 sleep before each call, turning peer skew into a controlled
     // input. 0 = off.
     int tp_probe = 0;
+    // ── v15 (round 40): the decode shape's first executions are not steady state ──
+    // Round 39 left "nff's p99 did not improve" open. DECODE_MS in those same legs
+    // answers it: step 0 and step 1 are 2x the other thirteen, in the single-machine
+    // reference too (ref 6.8/9.9 against a flat 5.0; nff 9.7/8.4 against a flat 4.6).
+    // With fifteen samples the "p99" is literally the largest of fifteen, so the tail
+    // was a two-step start-up transient and the arms were being compared on it.
+    // This knob pays those first executions before the timed window: N decode-shaped
+    // passes on one token at position 0, after which the cell is dropped again so the
+    // prompt rewrites [0, n_p) exactly as in a run without it. The token ids and the
+    // logits must therefore be unchanged — the gates check that, not the comment.
+    int warm_decode = 0;
     size_t tp_probe_bytes = 4096;  // one rank's half of a layer's wo slice
     std::vector<int> tp_probe_delays;  // µs, applied on rank 1 only
 };
@@ -212,6 +223,9 @@ void usage(const char * argv0) {
         "  --tp-probe N        floor probe: N back-to-back collectives, no graph/model\n"
         "  --tp-probe-bytes B  payload per rank for the probe (default 4096)\n"
         "  --tp-probe-delays L comma list of rank-1 pre-call delays in us (default 0)\n"
+        "  --warm-decode N     v15: N decode-shaped passes on a throwaway cell before\n"
+        "                      the prompt, outside every timed window (default 0). The\n"
+        "                      cell is dropped again, so ids and logits are unchanged\n"
         "  -h, --help\n"
         "\n"
         "stdout: 'IDS: a,b,c' then 'TEXT_SHA256: <hex of the generation>'.\n",
@@ -330,6 +344,14 @@ Args parse(int argc, char ** argv) {
             a.tp_warmup_poll_ms = std::stoi(next());
         }
         else if (k == "--tp-wait-log" && need_value(i, argc, argv[0])) { a.tp_wait_log = next(); }
+        else if (k == "--warm-decode" && need_value(i, argc, argv[0])) {
+            a.warm_decode = std::stoi(next());
+            if (a.warm_decode < 0 || a.warm_decode > 64) {
+                std::fprintf(stderr, "%s: --warm-decode wants 0..64, got %d\n",
+                             argv[0], a.warm_decode);
+                a.show_help = true;
+            }
+        }
         else if (k == "--tp-probe" && need_value(i, argc, argv[0])) { a.tp_probe = std::stoi(next()); }
         else if (k == "--tp-probe-bytes" && need_value(i, argc, argv[0])) {
             a.tp_probe_bytes = (size_t) std::stoul(next());
@@ -953,6 +975,47 @@ int main(int argc, char ** argv) {
         llama_model_free(model);
         llama_backend_free();
         return 1;
+    }
+
+    // ─── v15 (round 40): the decode shape's first executions, outside timing ────
+    // One token at position 0 on sequence 0, then the cell is removed again: the
+    // prompt immediately below writes [0, n_p) itself, so a run with N warm passes
+    // must end with the same ids and the same logits as a run with N = 0. That is
+    // asserted by the gate (ids + logits byte comparison), not by this comment.
+    if (a.warm_decode > 0) {
+        // Its own bucket: -1 lands in ggml_comm_step_budget's non-positive row, and
+        // the real prompt graph (step 0) closes after it, so prompt_graph_us keeps
+        // meaning the prompt. These collectives are warm-up, not a decode step.
+        ggml_comm_set_step(&g_comm, -1);
+        double w_first = 0.0, w_total = 0.0;
+        int w_done = 0;
+        for (int w = 0; w < a.warm_decode; ++w) {
+            const int32_t idx = llama_batch_ext_add_token(batch, /*seq_id=*/0, ptoks[0]);
+            if (idx < 0) {
+                std::fprintf(stderr, "runner: warm decode add failed at %d (%d)\n", w, idx);
+                break;
+            }
+            llama_pos p = 0;
+            llama_batch_ext_set_pos(batch, idx, &p);
+            llama_batch_ext_set_output_logits(batch, idx, true);
+            const int64_t t0 = now_ms_us();
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
+                std::fprintf(stderr, "runner: warm decode failed at %d\n", w);
+                break;
+            }
+            llama_synchronize(ctx);   // same discipline as the timed steps
+            const double ms = (double) (now_ms_us() - t0) / 1000.0;
+            if (w == 0) w_first = ms;
+            w_total += ms;
+            llama_memory_seq_rm(llama_get_memory(ctx), 0, 0, 1);
+            llama_batch_ext_clear(batch);
+            ++w_done;
+        }
+        std::printf("WARM_DECODE want=%d done=%d first_ms=%.3f total_ms=%.3f token=%d "
+                    "seq_rm=%d\n", a.warm_decode, w_done, w_first, w_total,
+                    (int) ptoks[0], w_done == a.warm_decode ? 1 : 0);
+        std::fflush(stdout);
+        memstat("after_warm_decode");
     }
 
     llama_pos pos = 0;
