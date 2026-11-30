@@ -7,6 +7,30 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **路由打点变成脚本判据，v6 掩码第一次有价（round 39，新代码 `apply_tp.py` v14 + 负结果）**：① v7 的
+  `TP_SHARD_DBG` 在 `llama_tp_shard_map()` **之前**打印目标张量，所以自 round 33 起每一列 `out=` 都是分配器残留；
+  v14 把顺序改成 map → dump，并让行里带 `(step, layer, row)`——`step` 取自 `llama_moe_trace::ubatch_seq()`，与
+  `MOE_TRACE` 同一计数器，于是「路由读对了」可以按 `e3/scripts/r39_route_check.py` 对账。一腿 `moeshard` 实测：
+  **241/241 单行（decode）打点的 `in` 等于路由选的 ids，316/316 行满足 `out[i]=in[i]-base`（本人专家）否则 0**
+  （本人槽 1,232 / 外来槽 1,296），`verdict=1`。**留一条不成立项**：5 token 的 prompt ubatch 里 dump 的第 1–4 行
+  与 trace 的 `token_pos` 1–4 对不上（第 0 行对得上），所以行号不是多 token ubatch 的合法 join 键，那 75 行只被
+  「remap 恒等式」覆盖；下一步是把 ubatch 的 pos 打进 dump。为此先补一个前提：构建树的 `llama-moe-trace.h` 还是
+  round 23 之前的旧版（没有 `step`/`ubatch_seq`），两端换成仓库里那份（`2b6a488e`，只观测、不启用时零副作用）。
+  ② **两个计数器分开**：`moe_sliced` 只记图侧切片、`moe_load_split` 记 v8 装载期半份、`moe_layers` 为两者之和；
+  round 38 那种 `moe=0 moe_sliced=32` 的读法不再可能，新增 `MOE_GATE` 15/15 通过。③ **冗余组合改成报错**：
+  `--tp-moe 1 --tp-shard-nff 1` 在解析处 `rc=2`（实测 0.084 s，未起传输、未装载），因为 round 38 已证明它就是
+  nff 多打一个字段。④ `WEIGHTS.shard_pct` 改名 `shard_share_of_held`（86.246 是「切法占已装载的份额」），与
+  `held_pct_of_file`（53.692 是「一个 rank 占整个模型的份额」）并排不再能被互换。ADR-0018 附录 36。
+- **`moeshard` 比 `nff` 慢 1.72 ms 的原因：掩码约 90 µs/层（round 39，实测 + 算术）**：同账本
+  （2,261,379,072 B / 48 张分片张量）、同设备足迹（2439.2 MiB）、每臂 3 腿：`nff` **4.663** ms/token
+  → `moeshard` **6.383**（+1.72），而单机 **4.979** → `moeshard` **+1.40 ms**，即它在做单机自己的整份算术时更慢；
+  `moe`（图侧 n_ff 视图、整份权重）**4.936**，离参考只有 0.04 ms。于是
+  `(6.383 − 4.936) / 16 = 90.4 µs` 每 MoE 层就是那两次 `ggml_map_custom1`（`[8, n_tokens]` 整数）的价
+  ——作对比，附录 24 给一次图侧集合算子的价是 40.6 µs。机制读作「每层多两次 D2H/H2D 往返」，是带数的假设，
+  未证明；能拆开它的实验是 `TP_NO_MASK` 臂（ids 原样传过去、结果故意错）。ADR-0018 附录 36 §5。
+- **插桩本身有价（round 39，实测）**：同一 `nff` 臂 p50 **4.663**（干净）对 **5.471**（开 `MOE_TRACE` +
+  `TP_SHARD_DBG=1`），`moeshard` 6.414 对 6.828（全层 dump）⇒ 路由腿是测量腿，不能当计时腿（+0.81/+0.41 ms 是
+  256–316 行日志的价）。ADR-0018 附录 36 §6。
 - **账本补上「计划侧」：`shard_file` / `shard_resident` / `held_pct_of_file`（round 38，新代码 `apply_tp.py` v13）**：
   v12 的分母只回答了「这个进程装了多少」，回答不了 R4 的那句话——多少是半份、多少是两端各一份。v13 在
   `create_tensor()` 登记分片计划处**每张量调用一次** `llama_tp_weights_note_plan(file, resident)`（整张量字节 vs

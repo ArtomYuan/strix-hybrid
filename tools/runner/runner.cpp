@@ -73,6 +73,10 @@ struct Args {
     std::string logits_out;
     bool verbose = false;
     bool show_help = false;
+    // v14: an argument combination that would silently measure something else.
+    // `show_help` prints the usage and returns 0 when a model was given, which is
+    // the right exit for `-h` and the wrong one for a refused combination.
+    bool fatal_args = false;
     // Print the per-token wall clock. Off by default so the R1 gate's output
     // stays byte-comparable with the pre-R3 binary.
     bool timing = false;
@@ -340,6 +344,22 @@ Args parse(int argc, char ** argv) {
             std::fprintf(stderr, "%s: unknown option %s\n", argv[0], k.c_str());
             a.show_help = true;
         }
+    }
+    // ─── v14 (round 39): the redundant combination is now an error ────────────
+    // Round 37 let `--tp-moe 1 --tp-shard-nff 1` through with a warning. The graph's
+    // v4 slice is disabled under v8 (`g_tp_shard.axis != 2`), so the pair ran the
+    // nff arm and only added `moe=1` to a log line: round 38 measured the two legs
+    // with logits identical to nff byte for byte, the same ledger and p50 4.643 vs
+    // 4.646 ms/token. A flag that decorates a log line is worse than no flag, since
+    // a reader can quote `moe=1` from a run whose graph never sliced.
+    if (a.tp_moe > 0 && a.tp_shard_nff) {
+        std::fprintf(stderr,
+            "%s: --tp-moe %d and --tp-shard-nff 1 are mutually exclusive\n"
+            "  --tp-shard-nff loads this rank's half of every expert matrix, so the\n"
+            "  graph-side --tp-moe slice has nothing left to cut (round 38: identical\n"
+            "  logits and ledger against plain nff). Drop one of the two.\n",
+            argv[0], a.tp_moe);
+        a.fatal_args = true;
     }
     return a;
 }
@@ -685,6 +705,9 @@ int main(int argc, char ** argv) {
     sigaction(SIGABRT, &sa, nullptr);
     sigaction(SIGBUS,  &sa, nullptr);
     const Args a = parse(argc, argv);
+    if (a.fatal_args) {
+        return 2;
+    }
     if (a.show_help) {
         usage(argv[0]);
         return a.model.empty() ? 2 : 0;
@@ -1144,15 +1167,26 @@ int main(int argc, char ** argv) {
         const uint64_t st_wres = llama_tp_weights_shard_resident();
         const uint64_t st_wun = st_wall > st_wres ? st_wall - st_wres : 0;
         const uint64_t st_wsaved = st_wfile > st_wres ? st_wfile - st_wres : 0;
-        std::printf("TP_MOESTAT moe_sliced=%llu moe_skipped=%llu moe_layers=%llu moe=%d "
+        // v14: two splits, two counters. `moe_sliced` is the graph slice (v4/v5);
+        // `moe_load_split` is the load-time half (v8), where the tensors already are
+        // the half and nothing was cut in the graph. Round 38 printed `moe=0` next to
+        // `moe_sliced=32` on every nff leg — the layer count was the sum of two
+        // different events. `moe_layers` stays the number of blocks whose expert FFN
+        // was split by either mechanism, which is the question it was meant to answer.
+        const uint64_t st_moe_load = llama_tp_moe_load_layers();
+        std::printf("TP_MOESTAT moe_sliced=%llu moe_skipped=%llu moe_load_split=%llu "
+                    "moe_layers=%llu moe=%d "
                     "calls=%llu calls_per_graph=%.2f sharded_tensors=%llu "
-                    "weights_bytes_loaded=%llu weights_bytes_all=%llu shard_pct=%.3f "
+                    "weights_bytes_loaded=%llu weights_bytes_all=%llu "
+                    "shard_share_of_held=%.3f "
                     "weights_shard_file=%llu weights_shard_resident=%llu "
                     "weights_unsharded=%llu weights_saved=%llu "
                     "experts_total=%llu experts_local=%llu "
                     "shard_axis=%d nff_shard=%d ffn_local=%llu ffn_total=%llu\n",
                     (unsigned long long) st_moe_sliced, (unsigned long long) st_moe_skipped,
-                    (unsigned long long) (st_moe_sliced + st_moe_skipped), a.tp_moe,
+                    (unsigned long long) st_moe_load,
+                    (unsigned long long) (st_moe_sliced + st_moe_skipped + st_moe_load),
+                    a.tp_moe,
                     (unsigned long long) g_comm.calls,
                     (step_ms.size() + 1) > 0
                         ? (double) g_comm.calls / (double) (step_ms.size() + 1) : 0.0,
@@ -1195,7 +1229,11 @@ int main(int argc, char ** argv) {
         const uint64_t w_res = llama_tp_weights_shard_resident();
         const uint64_t w_un = w_all > w_res ? w_all - w_res : 0;
         const uint64_t w_saved = w_file > w_res ? w_file - w_res : 0;
-        std::printf("WEIGHTS bytes_all=%llu bytes_sharded=%llu shard_pct=%.3f "
+        // v14: the two ratios are not the same question and shared one word. This one
+        // is "what share of what this rank holds did the cut produce" (86.246 on nff);
+        // `held_pct_of_file` below is "what share of the model this rank holds"
+        // (53.692). Both are printed, now with names a reader cannot swap.
+        std::printf("WEIGHTS bytes_all=%llu bytes_sharded=%llu shard_share_of_held=%.3f "
                     "tensors_sharded=%llu shard_file=%llu shard_resident=%llu "
                     "unsharded=%llu saved=%llu held_pct_of_file=%.3f\n",
                     (unsigned long long) w_all, (unsigned long long) w_shard,

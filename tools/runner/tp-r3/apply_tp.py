@@ -2167,6 +2167,238 @@ def patch_v13_loader_cpp(text: str) -> str:
     return text
 
 
+# ── v14 (round 39): the router dump becomes checkable, the counters stop lying ─
+# Three lines of work, all of them prompted by round 38's own report:
+#
+#  (a) TP_SHARD_DBG printed the destination tensor *before* llama_tp_shard_map()
+#      wrote it, so every `out=` column of round 33's dump was allocator leftovers.
+#      The call order is swapped here, and the line now carries `step` and `layer`
+#      — `step` from llama_moe_trace::ubatch_seq(), i.e. the same counter MOE_TRACE
+#      stamps, so "the routing was read correctly" becomes a join over
+#      (step, layer, row) instead of a human comparing two files.
+#  (b) `TP_SHARD_DBG=all` (or a number) dumps every layer; the old value 1 keeps
+#      round 33's "first two calls". The route check needs every layer.
+#  (c) `moe_sliced` counted the v8 load-time half as a graph slice, so every nff
+#      leg printed `moe=0` beside `moe_sliced=32`. The two events get two counters
+#      (`moe_sliced` stays the graph slice, `moe_load_split` is the loader's), and
+#      the runner prints both plus `moe_layers` as their sum.
+MARK_V14 = "E3 R39"
+
+V14_STRUCT_OLD = """struct llama_tp_shard_mask {
+    int32_t base    = 0;
+    int32_t n_local = 0;
+};
+"""
+V14_STRUCT_NEW = """struct llama_tp_shard_mask {
+    int32_t base    = 0;
+    int32_t n_local = 0;
+    int32_t layer   = -1;  // E3 R39: the block this mask belongs to (TP_SHARD_DBG)
+};
+"""
+
+V14_DBG_STATE_OLD = """static std::vector<std::unique_ptr<llama_tp_shard_mask>> g_tp_masks;
+static uint64_t g_tp_esh_layers = 0;
+"""
+V14_DBG_STATE_NEW = """static std::vector<std::unique_ptr<llama_tp_shard_mask>> g_tp_masks;
+static uint64_t g_tp_esh_layers = 0;
+
+// E3 R39: TP_SHARD_DBG's budget, parsed once. -2 = not parsed, 0 = off, -1 =
+// unlimited ("all"), N > 0 = the first N calls. `TP_SHARD_DBG=1` keeps round 33's
+// two calls; the route check needs every layer, which is what "all" is for.
+static long long g_tp_shard_dbg_left = -2;
+"""
+
+V14_CB_OLD = """    const auto * m = static_cast<const llama_tp_shard_mask *>(ud);
+    llama_tp_shard_dump(a, dst, m);
+    llama_tp_shard_map(a, dst, m, false);
+}
+"""
+V14_CB_NEW = """    const auto * m = static_cast<const llama_tp_shard_mask *>(ud);
+    // E3 R39: the dump goes *after* the map. v7 printed dst before it was written,
+    // so round 33's `out=` columns were whatever the allocator had left there.
+    llama_tp_shard_map(a, dst, m, false);
+    llama_tp_shard_dump(a, dst, m);
+}
+"""
+
+V14_CTOR_OLD = """            tp_m->base    = (int32_t) (g_tp_shard.rank * g_tp_shard.n_local);
+            tp_m->n_local = (int32_t) g_tp_shard.n_local;
+"""
+V14_CTOR_NEW = """            tp_m->base    = (int32_t) (g_tp_shard.rank * g_tp_shard.n_local);
+            tp_m->n_local = (int32_t) g_tp_shard.n_local;
+            tp_m->layer   = il;  // E3 R39: so the dump can be joined to MOE_TRACE
+"""
+
+V14_DUMP_RE = re.compile(
+    r"static void llama_tp_shard_dump\(const struct ggml_tensor \* a, "
+    r"const struct ggml_tensor \* dst,\n"
+    r"                                const llama_tp_shard_mask \* m\) \{.*?\n\}\n", re.S)
+
+V14_DUMP_NEW = r'''static void llama_tp_shard_dump(const struct ggml_tensor * a, const struct ggml_tensor * dst,
+                                const llama_tp_shard_mask * m) {
+    if (g_tp_shard_dbg_left == -2) {
+        const char * e = std::getenv("TP_SHARD_DBG");
+        if (e == nullptr || e[0] == '\0') {
+            g_tp_shard_dbg_left = 0;
+        } else if (e[0] == 'a' || e[0] == '*') {
+            g_tp_shard_dbg_left = -1;              // "all" / "*"
+        } else {
+            g_tp_shard_dbg_left = std::atoll(e);
+            if (g_tp_shard_dbg_left == 1) {
+                g_tp_shard_dbg_left = 2;           // round 33's value
+            }
+            if (g_tp_shard_dbg_left < 0) {
+                g_tp_shard_dbg_left = -1;
+            }
+        }
+    }
+    if (g_tp_shard_dbg_left == 0) {
+        return;
+    }
+    if (g_tp_shard_dbg_left > 0) {
+        --g_tp_shard_dbg_left;
+    }
+    // `ubatch_seq()` is the counter MOE_TRACE prints as `step`, and it is still
+    // this ubatch's index here: the trace increments it when it dumps, after the
+    // graph has run. Without MOE_TRACE it is never incremented and reads 0, which
+    // is why the check treats a step mismatch as "no trace", not as a failure.
+    const long long step = llama_moe_trace::ubatch_seq();
+    std::string s = format("TP_SHARD_DBG step=%lld layer=%d ne=%lldx%lld base=%d n_local=%d",
+                           step, (int) m->layer,
+                           (long long) a->ne[0], (long long) a->ne[1],
+                           (int) m->base, (int) m->n_local);
+    const int64_t n_slots = a->ne[0];
+    for (int64_t r = 0; r < a->ne[1]; ++r) {
+        const int32_t * in  = (const int32_t *) ((const char *) a->data  + r*a->nb[1]);
+        const int32_t * out = (const int32_t *) ((const char *) dst->data + r*dst->nb[1]);
+        s += format(" row=%lld in=", (long long) r);
+        for (int64_t i = 0; i < n_slots; ++i) {
+            s += format("%s%d", i == 0 ? "" : ",", (int) in[i]);
+        }
+        s += " out=";
+        for (int64_t i = 0; i < n_slots; ++i) {
+            s += format("%s%d", i == 0 ? "" : ",", (int) out[i]);
+        }
+    }
+    LLAMA_LOG_WARN("%s\n", s.c_str());
+}
+'''
+
+# The runner sets a log sink that forwards WARN and above; libllama's INFO never
+# reaches a leg's log. First v14 draft used INFO and printed nothing — both the
+# natural level for a debug dump and a silent failure in a gate. WARN it is.
+V14_LEVEL_OLD = '''    LLAMA_LOG_INFO("%s\\n", s.c_str());
+}
+'''
+V14_LEVEL_NEW = '''    // WARN, not INFO: the runner's log sink forwards WARN and above only, and a
+    // dump that prints nothing is worse than no dump (it looks like "no calls").
+    LLAMA_LOG_WARN("%s\\n", s.c_str());
+}
+'''
+
+V14_COUNTER_OLD = """static uint64_t g_tp_moe_sliced   = 0;
+static uint64_t g_tp_moe_skipped  = 0;
+static uint64_t g_tp_moe_nocomm   = 0;
+"""
+V14_COUNTER_NEW = """static uint64_t g_tp_moe_sliced   = 0;
+static uint64_t g_tp_moe_skipped  = 0;
+static uint64_t g_tp_moe_nocomm   = 0;
+// E3 R39: the load-time half is a different event from the graph-side slice. Under
+// --tp-shard-nff the tensors already are the half, nothing is cut in the graph, and
+// counting it in `moe_sliced` made every nff leg print `moe=0 moe_sliced=32`.
+static uint64_t g_tp_moe_load     = 0;
+"""
+
+V14_RESET_OLD = """    g_tp_moe_nocomm  = 0;
+"""
+V14_RESET_NEW = """    g_tp_moe_nocomm  = 0;
+    g_tp_moe_load    = 0;
+"""
+
+V14_BRANCH_OLD = """            moe_out = g_tp.fn(ctx0, moe_out, llama_tp_tag_moe(il), g_tp.user);
+            ggml_build_forward_expand(gf, moe_out);
+            ++g_tp_moe_sliced;
+"""
+V14_BRANCH_NEW = """            moe_out = g_tp.fn(ctx0, moe_out, llama_tp_tag_moe(il), g_tp.user);
+            ggml_build_forward_expand(gf, moe_out);
+            // E3 R39: `tp_pre` means the v8 loader already handed us the half, so the
+            // graph did not slice anything — the collective is what puts the halves
+            // back together, and the counter says which of the two mechanisms ran.
+            if (tp_pre) { ++g_tp_moe_load; } else { ++g_tp_moe_sliced; }
+"""
+
+V14_API_ANCHOR = """uint64_t llama_tp_weights_shard_resident(void) {
+    return g_tp_shard.shard_resident;
+}
+"""
+V14_API_ADD = """
+// E3 R39: how many MoE blocks got the v8 load-time half. Separate from
+// llama_tp_stats' moe_sliced, which is the graph-side v4/v5 slice: one run can only
+// have one of them (`--tp-moe` with `--tp-shard-nff` is refused by the runner), so
+// the two numbers together say which mechanism the leg measured.
+uint64_t llama_tp_moe_load_layers(void) {
+    return g_tp_moe_load;
+}
+"""
+
+V14_H_OLD = """    LLAMA_API uint64_t llama_tp_weights_shard_resident(void);
+"""
+V14_H_NEW = """    LLAMA_API uint64_t llama_tp_weights_shard_resident(void);
+    // E3 R39: blocks that got the load-time n_ff half (v8), not the graph slice.
+    LLAMA_API uint64_t llama_tp_moe_load_layers(void);
+"""
+
+
+def patch_v14_gc(text: str) -> str:
+    """llama-graph.cpp: dump after map, step/layer on the line, two moe counters.
+
+    Written as an idempotent upgrade rather than an all-or-nothing patch: the first
+    v14 build put the dump at LLAMA_LOG_INFO, which the runner's log sink filters out
+    (it only forwards WARN and up unless --verbose), so the dump printed nothing on a
+    leg — a quiet wrong answer that the check below cannot see. Each step is therefore
+    keyed on its own anchor.
+    """
+    if "llama-moe-trace.h" not in text:
+        raise SystemExit("llama-graph.cpp: v14 needs the MOE_TRACE header for ubatch_seq()")
+    steps = ((V14_STRUCT_OLD, V14_STRUCT_NEW, "mask struct"),
+             (V14_DBG_STATE_OLD, V14_DBG_STATE_NEW, "dbg state"),
+             (V14_CB_OLD, V14_CB_NEW, "id callback order"),
+             (V14_CTOR_OLD, V14_CTOR_NEW, "mask ctor"),
+             (V14_COUNTER_OLD, V14_COUNTER_NEW, "moe counters"),
+             (V14_RESET_OLD, V14_RESET_NEW, "moe counter reset"),
+             (V14_BRANCH_OLD, V14_BRANCH_NEW, "moe collective branch"),
+             (V14_API_ANCHOR, V14_API_ANCHOR + V14_API_ADD, "load-layer accessor"))
+    for old, new, what in steps:
+        if new in text:
+            continue  # this step is already in the file
+        if text.count(old) != 1:
+            raise SystemExit("llama-graph.cpp: v14 %s anchor matched %d times"
+                             % (what, text.count(old)))
+        text = text.replace(old, new, 1)
+    if "const long long step = llama_moe_trace::ubatch_seq();" not in text:
+        if len(V14_DUMP_RE.findall(text)) != 1:
+            raise SystemExit("llama-graph.cpp: v14 dump function matched %d times"
+                             % len(V14_DUMP_RE.findall(text)))
+        text = V14_DUMP_RE.sub(lambda _m: V14_DUMP_NEW, text, count=1)
+    # The runner installs a log sink that forwards WARN and above; INFO from inside
+    # libllama never reaches a leg's log. Everything this dump exists for is already
+    # behind an environment variable, so WARN is the level that actually prints.
+    if V14_LEVEL_OLD in text:
+        text = text.replace(V14_LEVEL_OLD, V14_LEVEL_NEW, 1)
+    if MARK_V14 not in text:
+        text += "\n// " + MARK_V14 + ": TP_SHARD_DBG carries (step, layer, row).\n"
+    return text
+
+
+def patch_v14_h(text: str) -> str:
+    if "llama_tp_moe_load_layers" in text:
+        return text
+    if text.count(V14_H_OLD) != 1:
+        raise SystemExit("llama.h: v14 declaration anchor matched %d times"
+                         % text.count(V14_H_OLD))
+    return text.replace(V14_H_OLD, V14_H_NEW, 1)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=os.path.expanduser("~/src/llama-k1"))
@@ -2231,6 +2463,14 @@ def main() -> int:
                  mdt.count('E3_STAGE("CTXSTAGE'), c.count('E3_STAGE("CTXSTAGE'),
                  "llama_tp_weights_note_plan" in lct, lct.count("llama_tp_weights_note_plan"),
                  "llama_tp_weights_shard_file" in h))
+        print("v14                      : dump_after_map=%s layer=%s step=%s dbg_all=%s "
+              "load_counter=%s h=%s"
+              % ("llama_tp_shard_map(a, dst, m, false);\n    llama_tp_shard_dump" in c,
+                 "tp_m->layer   = il" in c,
+                 "llama_moe_trace::ubatch_seq()" in c,
+                 'e[0] == \'a\'' in c,
+                 "g_tp_moe_load" in c and "llama_tp_moe_load_layers" in c,
+                 "llama_tp_moe_load_layers" in h))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)
@@ -2276,6 +2516,10 @@ def main() -> int:
     c1 = patch_v13_gc(c1)
     h1 = patch_v13_h(h1)
     lc1 = patch_v13_loader_cpp(lc1)
+    # v14 (round 39): the router dump becomes a join with MOE_TRACE, and the two
+    # expert-FFN split mechanisms stop sharing one counter.
+    c1 = patch_v14_gc(c1)
+    h1 = patch_v14_h(h1)
 
     pairs = (("include/llama.h", h0, h1),
              ("src/llama-graph.h", g0, g1),

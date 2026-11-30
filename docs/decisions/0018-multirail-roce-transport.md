@@ -2254,3 +2254,70 @@ references; the CPU-vs-GPU logits rel is 3.087e-02 with ids equal), every TP leg
 axis and the speed axis still point at different cuts; and all of it is one model, one
 prompt, 16-token generations on the 124 GB machines. Nothing was attempted on 395-B's
 247 GB model (frozen) and G12's sixth shard was not touched.
+
+## 36. Addendum 36 - the router dump becomes a check, and the routing mask gets a price (2026-11-30, round 39, local)
+
+**Why this round is code, not a re-check.** Rounds 36-38 left two things on the list that
+only code could close: TP_SHARD_DBG had never been joined to MOE_TRACE in a script (round
+37's item 4), and round 38's own next-step list began with "delete the redundant flag
+combination". Both are one patch. The measurement that came with them answers round 38's
+open "why is `moeshard` 1.73 ms slower than `nff`" with a number and a mechanism.
+
+**1. The v7 dump printed a tensor before it was written.** `llama_tp_shard_ids_cb()`
+called `llama_tp_shard_dump()` *before* `llama_tp_shard_map()`. Every `out=` column
+TP_SHARD_DBG printed since round 33 was the allocator's leftovers, which is why they
+never looked like a relabeling. v14 swaps the call order.
+
+**2. The dump line is now joinable.** It carries `step` (from
+`llama_moe_trace::ubatch_seq()`, the same counter MOE_TRACE stamps), `layer` and `row`,
+and `TP_SHARD_DBG=all` dumps every MoE layer of every graph (1 keeps round 33's two
+calls). `e3/scripts/r39_route_check.py` joins the two files and asserts, per traced
+decision, that the ids tensor the expert GEMMs consume equals the router's; and per
+dumped row, that `out[i] = in[i] - base` for own experts and 0 otherwise. Result on one
+`moeshard` leg: **241/241 single-row dumps read the router's ids, 316/316 rows obey the
+remap** (1,232 own slots / 1,296 foreign), `verdict=1`. For the 5-token prompt the dump's
+rows 1-4 do not match the trace's `token_pos` 1-4, so the row index is not a valid join
+key for multi-token ubatches; those 75 rows are covered by the remap identity only, and
+printing the ubatch position in the dump is the next round's item. Making that possible
+needed one prerequisite: the build tree still had the pre-round-23 `llama-moe-trace.h`
+(no `step`); the committed header (`2b6a488e`) is now on both ends.
+
+**3. Two counters, two mechanisms.** `moe_sliced` counted the v8 load-time half as if the
+graph had sliced, so every `nff` leg printed `moe=0 moe_sliced=32`. Now `moe_sliced` is
+the graph slice, `moe_load_split` the loader's, `moe_layers` their sum, and `MOE_GATE`
+checks the arm against the counter that should have moved. **`--tp-moe 1 --tp-shard-nff 1`
+is refused** (rc=2 in 0.084 s, before the transport and before the load)-round 38
+measured that pair as `nff` with an extra log field, so allowing it only taught readers to
+quote `moe=1` for a run whose graph never sliced. `WEIGHTS.shard_pct` is renamed
+`shard_share_of_held`: 86.246 and 53.692 answer different questions and one word was doing
+both.
+
+**4. Binary and transparency.** Both ends: `runner 12b849d3` (172,752 B),
+`libllama 73c6c6f9` (6,079,584 B), identical; `libggml-hip` unchanged by the rebuild on
+each end (A `85b76cd2` / 83,676,544 B, B `14f26248` / 83,676,296 B), so Addendum 31's
+verdict stands untouched. All 12 positive legs give ids `48ed5e045be53d2f` (equal to both
+single-machine references), the negative control `800dd82cc4188b83`, 16/16 `LEDGER_GATE`
+and 15/15 `MOE_GATE` pass, and the timed arms land inside round 38's eight-leg intervals
+(`ref` 4.979 / 184.246 tok/s, `nff` 4.663 / 185.752 against 4.979 [4.976..4.983] /
+184.293 and 4.646 [4.639..4.657] / 187.873).
+
+**5. The mask costs ~90 µs per layer on the GPU backend (derived).** Three legs per arm,
+same ledger, same 2439.2 MiB device footprint: `nff` 4.663 -> `moeshard` 6.383 is
++1.72 ms/token, and `ref` 4.979 -> `moeshard` 6.383 is +1.40 ms **while doing the single
+machine's own arithmetic**. `moe` (graph n_ff view, whole weights) sits at 4.936, i.e.
+0.04 ms off the reference. So the expert-axis arm is slower not because of the cut but
+because of the routing surgery: `(6.383 - 4.936) / 16 = 90.4 µs` per MoE layer for two
+`ggml_map_custom1` ops on `[8, n_tokens]` ints. For scale, Addendum 24 priced one
+graph-side collective at 40.6 µs. The mask runs in the CPU part of the graph and needs the
+router ids host-side, so the reading is "two extra D2H/H2D round trips per layer" - a
+hypothesis with a number, not a proved mechanism; the experiment that would separate it is
+a `TP_NO_MASK` arm that feeds ids through unchanged and accepts wrong results.
+
+**6. Instrumentation has a price, measured.** The same `nff` arm is p50 4.663 clean and
+5.471 with MOE_TRACE + `TP_SHARD_DBG=1`; `moeshard` 6.414 clean, 6.828 with the full dump.
+The route leg is therefore a measurement leg, never a timing leg (+0.81 ms / +0.41 ms).
+
+**7. Not established.** `nff`'s p99 is still not better than the reference (9.898 vs 9.916
+median, intervals overlap) - only the median and the total moved. The 90 µs/layer is a
+difference of two arms and `moe` is one leg. The prompt rows of the route check do not
+join. One model, one prompt, 16-token greedy generations.
