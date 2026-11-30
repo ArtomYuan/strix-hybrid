@@ -1901,15 +1901,31 @@ MARK_V11 = "E3 R36 tp_pre"
 V11_PRE_OLD = "    const bool tp_pre = g_tp_shard.axis == 2;\n"
 V11_PRE_NEW = ("    const bool tp_pre = g_tp_shard.axis == 2 && g_tp.world > 1 && "
                "g_tp.fn != nullptr;  // " + MARK_V11 + "\n")
+# A from-scratch apply never sees V11_PRE_OLD: V8_MOE above already writes the guarded
+# line (it was written post-v11, round 32 onward), so the tree arrives at v11 carrying
+# v11's own fix without v11's marker. Round 50 found this the first time the chain was
+# replayed on a pristine tree since round 32 — every round 33-49 applied on top of a
+# deployed tree, so the from-scratch entry point was never exercised and had been broken
+# for 14 rounds. The repair is one marker, not a rewrite: v18 anchors on the marker
+# (V18_TPPRE_OLD), so normalising v8's line here is what keeps the rest of the chain
+# applicable. Nothing about the *graph* changes; only the bookkeeping that lets a clean
+# tree report where it is.
+V11_PRE_V8 = ("    const bool tp_pre = g_tp_shard.axis == 2 && g_tp.world > 1 && "
+              "g_tp.fn != nullptr;\n")
 
 
 def patch_v11_gc(text: str) -> str:
     if MARK_V11 in text:
         return text
-    if text.count(V11_PRE_OLD) != 1:
-        raise SystemExit("llama-graph.cpp: v11 tp_pre anchor matched %d times"
-                         % text.count(V11_PRE_OLD))
-    return text.replace(V11_PRE_OLD, V11_PRE_NEW, 1)
+    if text.count(V11_PRE_OLD) == 1:
+        return text.replace(V11_PRE_OLD, V11_PRE_NEW, 1)
+    if text.count(V11_PRE_V8) == 1:
+        # from-scratch: v8 already wrote the guard; add the marker v11 would have added.
+        return text.replace(V11_PRE_V8, V11_PRE_NEW, 1)
+    raise SystemExit("llama-graph.cpp: v11 tp_pre anchor matched %d times "
+                     "(unguarded %d, v8-guarded %d)"
+                     % (text.count(V11_PRE_OLD), text.count(V11_PRE_OLD),
+                        text.count(V11_PRE_V8)))
 
 
 def patch_v10_model(text: str) -> str:

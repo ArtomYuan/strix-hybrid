@@ -3360,3 +3360,157 @@ the per-call phase split cannot see it, and the per-node path would need a sched
 mode-3 loader's byte-level proof; four ranks for the 2x2; capacity-arm long generation and the
 mixed `ngl` ladder; and coverage beyond one model, one prompt, one pair of machines.
 
+
+## 47. Addendum 47 - libggml-hip is one file on both ends, and the clean-tree entry point had been broken for fourteen rounds (2026-12-01, round 50, local)
+
+**1. Why this round exists.** Every GPU number since round 32 has carried the same sentence: the
+two ends each build `libggml-hip.so.1.0.0` from the same sources and get different bytes. Rounds 32
+and 34 argued from object files (148 of 150 identical), ELF sections (11 of 31 byte-identical
+including `.hip_fatbin`), `.comment` (identical character for character) and the backend-claim table
+that this is *one implementation compiled twice*, and addendum 31 concluded it on the section level.
+That was a judgement, not an identity: the trees those builds came from had patches applied on top
+of each other, each end ran its own `git archive`, and no round after 32 proved the *inputs* were
+byte-identical. So the caveat stayed attached to every GPU measurement while the tree moved on. This
+round moves it off by construction rather than by argument: one tree, one path, one command line,
+one toolchain, and then a GPU experiment that says whether the arithmetic is the same.
+
+**2. Three findings, and only one of them is the answer.** The 248-byte difference had exactly one
+cause, and getting to it required repairing two things that only a from-scratch build can expose.
+
+(a) **The compiler's C++ headers were different, and the fix is one flag.** Measured directly on
+both ends with the toolchain's own driver, not inferred from the object files:
+
+```
+/usr/bin/hipcc -E -x c++ -v /dev/null        ->  A: /usr/include/c++/15      B: /usr/include/c++/16
+/usr/bin/hipcc -E -x c++ -v --gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 /dev/null
+                                             ->  A: /usr/include/c++/15      B: /usr/include/c++/15
+```
+
+`host-b` carries two GCC installations (`15` and `16`, both header trees present) and clang picks
+the highest, so the same `.cu` TU at the same absolute path, with a byte-identical command line,
+included a **different libstdc++** on each end. The change is `-DCMAKE_HIP_FLAGS=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15`
+appended to the configure line: both ends now resolve `c++/15`. This is the "different toolchain"
+class, not incremental residue, not a CMake cache, not the build time, not an embedded path, not
+compilation-unit order — the other four candidates were each ruled out by construction (fresh tree,
+fresh build directory, `SOURCE_DATE_EPOCH`, identical absolute path, one `-j32` build of the same
+sources) and the fifth was ruled out by the driver above.
+
+(b) **The TP applier's from-scratch entry point had been broken since v11 (round 36), for fourteen
+rounds.** Replaying the chain on a pristine tree aborted with `llama-graph.cpp: v11 tp_pre anchor
+matched 0 times`, because `v11` rewrites the *unguarded* line `const bool tp_pre = g_tp_shard.axis == 2;`
+while `V8_MOE` already emits the guarded form — v8 was written after v11 and the chain was never
+replayed end to end afterwards. Rounds 33-49 each applied "the next patch" to an already-patched
+tree, which is the only path that was ever exercised. The repair is one marker in `patch_v11_gc`:
+when the anchor is absent but v8's guarded line is present, normalise that line to the marker v11
+would have written (`// E3 R36 tp_pre`), which is also what v18 anchors on. No graph statement
+changes.
+
+(c) **Both ends carried a stale base MOE_TRACE header.** The copy in `~/e3/patch/moe-trace/src/`
+was a 11:50 file that predates round 23's `step` key, so the from-scratch build died in
+`llama-graph.cpp:308: 'ubatch_seq' is not a member of 'llama_moe_trace'` — v14's dump needs the
+counter the deployed tree's header has. The workspace copy (`2b6a488e`) is the one the deployed
+tree was built from; pushed to both ends, the freshly patched header comes out `393e11aa`, which is
+**the deployed tree's own header hash**. The base artifact had drifted from the tree it describes,
+and that drift is only visible from a clean tree.
+
+**3. The inputs, exactly.** One tarball: `git archive HEAD` of `~/src/llama-k1` on A (`79c69f4b`),
+`ea71b345…`, 38,864,570 B, shipped over rail0 and **sha256-verified on B before extraction**. One
+absolute path: `~/src/e3-eq` on both ends, same depth, same name — so every path the compiler
+embeds is the same string on both machines by construction. One patch chain, applied by the same
+applier on both ends (`67cfb5c4`): `apply_moe_trace.py` then `apply_tp.py` (v6..v25 from scratch),
+`TPPATCH_RC=0`, and the six patched source files come out byte-identical on both ends. One command
+line, recorded verbatim in the build log:
+
+```
+cmake -S ~/src/e3-eq -B ~/src/e3-eq/build -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON
+  -DAMDGPU_TARGETS=gfx1151 -DGGML_HIP_GRAPHS=ON -DGGML_HIP_MMQ_MFMA=ON -DGGML_HIP_NO_VMM=ON
+  -DGGML_NATIVE=ON -DGGML_BUILD_EXAMPLES=OFF -DGGML_BUILD_TESTS=OFF
+  -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+  -DCMAKE_HIP_FLAGS=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15
+```
+
+`LC_ALL=C LANG=C TZ=UTC SOURCE_DATE_EPOCH=1764547200`; clang 24.0.0 (`/opt/rocm/core-10.2/bin/hipcc`)
+and gcc 15 on both; `libstdc++.so.6` `5bb0d213` and `libamdhip64` `3eb7b537` on both; cmake 4.2.3 and
+binutils 2.46 on both; `BUILD_RC=0`, errors 0, warnings 13 on both (123 s / 122 s).
+
+**4. The result.** Five libraries, 150 objects, one file per name:
+
+```
+libggml-hip.so.1.0.0    A 7d3242a150366052  83,676,552    B 7d3242a150366052  83,676,552   SAME
+libllama.so.1.0.0       A 65e848f797dd967b   6,093,104    B 65e848f797dd967b   6,093,104   SAME
+libggml.so.1.0.0        A 47cd9d9d16d4bc1d      59,552    B 47cd9d9d16d4bc1d      59,552   SAME
+libggml-base.so.1.0.0   A 7e16892576621ccd   1,002,776    B 7e16892576621ccd   1,002,776   SAME
+libggml-cpu.so.1.0.0    A 49d009320fd890b5   1,707,856    B 49d009320fd890b5   1,707,856   SAME
+LIB_SAME=5 LIB_DIFF=0        OBJ_SAME=150 OBJ_DIFF=0 OBJ_ONE_SIDED=0
+```
+
+The two executables that link these libraries come out as one file each as well, built on both ends
+against this tree with the same `g++ -std=c++17 -O2 -march=native` command line (0 warnings each):
+`runner50 a83e467d4cbac6f0` 177,120 B and `comm_pair50 5167432501efc8d9` 171,736 B.
+
+Against rounds 32-49: `libggml-hip` was A `85b76cd2` 83,676,544 / B `14f26248` 83,676,296. The
+unified file is **neither end's old file** — it is 8 B larger than A's old one and 256 B larger than
+B's old one, because it is the first build of this tree in which the `.rodata`/`.text` dead-block
+difference and the `std::` algorithm instantiations came from the same headers. The section-level
+diff this round was prepared for (readelf tables, `objcopy` per-section hashes, `.comment`,
+`strings` for embedded paths) **was not needed: there is nothing to diff.** That is the honest
+status of the escape hatch — written, deployed, not triggered.
+
+**5. The GPU proof, because a byte-identical library is not a computation.** `runner50`
+`a83e467d` (177,120 B) built on both ends against the fresh tree, both ends resolving
+`libggml-hip 7d3242a1` through the binary's own RUNPATH (`ldd` and `readelf -d` agree). Three legs
+per machine, greedy (the runner has no sampling options), `--ngl 99`, threads 16, the runner's own
+5-token prompt: two at `-n 8`, one at `-n 16` for continuity with every round since 32.
+
+- **Within a machine**: ids and logits are byte-identical between the two `-n 8` legs (`SELF_IDS_AGREE=1`,
+  `SELF_LOGITS_BITWISE=1`). A machine that cannot reproduce itself cannot be compared with another.
+- **Across machines, `-n 8`**: ids `7785,15,187,187,510,5347,273,253`, ids file sha `e6f218c7`, logits
+  file sha `ba12c9e4` (1,609,728 B) — **equal on both ends**. Measured, not asserted: `n=402432`
+  floats, `ndiff=0`, `max_abs=0.000000e+00`, scale 18.686060, **`rel_max=0.000000e+00`** (threshold
+  1e-6), per-element ratio `0.000000e+00`, `bytes_equal=1`.
+- **Across machines, `-n 16`**: ids fnv `48ed5e045be53d2f`, text fnv `db7f535faf5883ab`, logits sha
+  `c957eca747f7c90d` (3,219,456 B) — equal on both ends, `n=804864`, `ndiff=0`, scale 21.122356,
+  `rel_max=0.000000e+00`.
+- **Continuity**: `48ed5e045be53d2f` is the ids reference every round since 32 has printed, and
+  `c957eca747f7c90d` is round 40's recorded single-machine reference logits hash. So the unified
+  build computes *the same numbers as the binary those rounds measured*, and the operational claim
+  is stronger than the one asked for: not "within 1e-6" but "the same bytes", twice per machine and
+  across machines, at two generation lengths.
+
+**6. What this changes about earlier GPU numbers.** The old pair was also numerically identical —
+round 32 ran one binary against each machine's own library and got `48ed5e045be53d2f` and
+`c957eca747f7c90d` on both. So no published number is invalidated. What changes is the *kind* of
+claim available: "two builds agreed once, in one run" becomes "two builds are one file". The
+practical consequence is in sample size and in the tail: a difference in the last ulp of a rounding
+constant could not have shown up in ids at all, and a 248-byte code difference is not something a
+leg matrix can bound. That gap is now closed at its source, and the standing caveat sentence can be
+retired for builds that use the pinned configure line.
+
+**7. What this does not do, stated so it is not assumed.**
+- **The fix is a pin, not a machine change.** `host-b` still has `c++/16` installed; any build that
+  omits `--gcc-install-dir` silently gets the other headers again. The pin lives in the build
+  scripts (`e3/scripts/r50_drive.py`), and a hand-run `cmake` inherits the risk. Installing one GCC
+  version on both ends would be the durable version of this, and was not attempted.
+- **The deployed tree was not rebuilt.** `~/src/tp-r32` still holds A `85b76cd2` / B `14f26248`, so
+  the 395s' *deployed* libraries are unchanged by this round; promoting `e3-eq`'s build is a separate
+  act with its own leg matrix.
+- **The fresh tree is code-identical to the deployed one but not source-identical:**
+  `llama-graph.cpp` comes out `f2d27d7f` against the deployed `a1d78d34`, and the whole difference is
+  comments — rounds 38-49 edited comment placement in the deployed tree and the from-scratch chain
+  never carried those edits. Every code line matches. It is worth writing down because a future round
+  that compares tree hashes will see it and should not read it as a change.
+- **Scope of the proof**: one model (olMoE q4_k_m), one prompt (the runner's built-in 5-token one),
+  one pair of machines, `-n 8` and `-n 16`, `--ngl 99`. The mixed-`ngl` ladder, the TP legs and the
+  speed line were not re-run — the objective for this round excludes the speed line, and the TP arms'
+  numbers do not depend on which of the two libraries ran because those numbers were already shown
+  to be bitwise equal across the pair.
+
+**8. Identity and evidence.** `git archive` HEAD `79c69f4b`, tarball `ea71b345…` (38,864,570 B,
+sha256 verified on B); tree `~/src/e3-eq`; applier `67cfb5c4` (v11 repair), base header `2b6a488e`;
+patched sources identical on both ends (`llama-graph.cpp f2d27d7f`, `llama-context.cpp 87491f95`,
+`llama-model.cpp 2534e65b`, `llama-model-loader.cpp 0561fab9`, `include/llama.h b94f5023`,
+`llama-moe-trace.h 393e11aa`); `runner50 a83e467d`; libraries as in §4. Evidence:
+`e3/state/r50-pre-{A,B}.txt`, `r50-tar.txt`, `r50-tar-ship.txt`, `r50-tree-{A,B}.txt`,
+`r50-build-{A,B}.txt`, `r50-libs-fold.txt`, `r50-gpu-{A,B}.txt`, `r50-gpu-{A,B}-leg{1,2,3}.{ids,logits}`,
+`r50-run-*.txt`; scripts `e3/scripts/r50_drive.py`, `r50_push.py`, `r50_gpu.sh`, `r50_fold.py`,
+`r50_rel.py`, `r50_commit.py`. Not pushed; no speed line re-opened; no frozen item touched.
