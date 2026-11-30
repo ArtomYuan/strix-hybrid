@@ -2726,3 +2726,102 @@ prompt rows (Addendum 36); a byte-level proof that the mode-3 loader read the ri
 (§3); the mixed `ngl` ladder; and coverage beyond one GPU backend, one model, one prompt and
 one machine pair. The four-rank composition this addendum's arithmetic calls for is not
 available with two machines and is not attempted here.
+
+## 41. Addendum 41 - the route check covers every row, because two mechanisms were wrong (2026-11-30, round 44, local)
+
+Addendum 36 turned the router dump into a check and declared one gap: a prompt ubatch of more
+than one token could not be joined to `MOE_TRACE`. Row 0 matched, rows 1..4 did not, so 75 of
+316 rows were covered only by the remap identity; Addendum 38 re-measured 348 rows with the
+same 75 uncovered and proposed printing the ubatch position. This round printed it and the gap
+turned out to be **two** things, only one of which was the row-index join key.
+
+**1. What was wrong.** `TP_SHARD_DBG` named a row by its index inside the ubatch while
+`MOE_TRACE` is keyed by `token_pos`. That is the documented half. The other half is in the
+trace reader: `llama_moe_trace::attach()` captures the router ids tensor *before* the v6 remap,
+and that tensor is `ggml_argsort_top_k()`'s output - a `ggml_view_4d` of the full argsort
+result, where one token's `n_expert_used` slots are 4 bytes apart and two tokens are
+`n_expert*4` apart. The read-back used `ggml_backend_tensor_get(t, buf, 0, n*sizeof)` in one
+call, which copies the tensor's memory **contiguously** and has no notion of `nb[]`. So rows
+>= 1 of a multi-token ubatch were read out of the middle of token 0's argsort row. Row 0 was
+right, every single-token ubatch was right, and that is exactly the signature Addenda 36/38
+recorded as "the row index is not a valid join key".
+
+The measurement that separated the two: the first v19 leg printed `tok=` and the prompt rows
+0 joined while 1..4 did not, *and* the last layer - the one cropped to the output rows by
+`ggml_get_rows(cur, inp_out_ids)`, so a single row - joined. A wrong `tok` column cannot
+explain that pattern; a contiguous read of a strided view does.
+
+**2. What was built (v19), four files, no arithmetic.** `include/llama.h` declares
+`llama_tp_ubatch_pos()`; `src/llama-graph.cpp` holds the per-execution position vectors and the
+dump gains `sent=`, `n_pos=`, `n_row=` and a per-row `tok=`; `src/llama-context.cpp` calls the
+setter immediately before `graph_compute()`; `src/llama-moe-trace.h` copies the ids and weights
+row by row at the tensor's own stride (`ne[2] > 1 ? nb[2] : nb[1]`). The dump's `sent=` column
+is not cosmetic: without it the checker cannot tell a `both` arm's zero from the sentinel arm's
+`n_local`, and it reported 347 of 348 rows as bad remaps on the first sentinel leg it saw.
+
+Positions are taken **per execution, not per graph build**, and that is the round's first kept
+failure. The first v19 put them on the mask object, which `build_moe_ffn` creates once per
+graph; `llama_context::process_ubatch` reuses the previous graph whenever
+`res->can_reuse(gparams)`, so the mask outlives its ubatch. Measured on that build: the two
+warm-up decode steps joined 16/16 layers, the prompt 15/76, and **every decode step after the
+prompt 0/16** - all printing `tok=0`, the first ubatch's position. A build-time snapshot of
+per-ubatch data is wrong for the same reason a cached graph is fast.
+
+**3. The result.** Two instrumented legs (same binary, `MOE_TRACE` + `TP_SHARD_DBG=all`,
+`--warm-decode 2`, greedy `-n 16`, `moeshard`+`sentinel`):
+
+```
+ROUTE_CHECK tp_dump_lines=288 tp_dump_rows=348 tp_steps=18 tp_layers=288 JOIN=pos
+  rows_with_tok=348 rows_tok_neg1=0 multi_row_keys=15 rows_in_multi_row_keys=75
+  trace_records=348 joined=348 ROUTE_READ_OK=348 ROUTE_READ_BAD=0
+  REMAP_OK=348 REMAP_BAD=0 uncovered_rows=0 own_slots=1352 foreign_slots=1432 verdict=1
+```
+
+Both legs identical digit for digit. Coverage is 348/348 (Addenda 36/38: 241/316 and 273/348),
+the 75 prompt rows are joined rather than merely remap-checked, `uncovered_rows=0`, and the
+`nff` control - which keeps every expert, builds no mask and therefore dumps nothing - reports
+`tp_dump_rows=0 verdict=0` (its `POS_GATE=0 reason=no_dump_lines` says why). A check with
+nothing to join is not a pass, and the control cannot pass by accident.
+
+**4. Identity and the matrix.** `runner 4cfee5bf18ecdfd3` (172,888 B, **unchanged** - v19 does
+not touch the runner), `libllama b35aec74f4a6591c` (6,088,328 B) byte-identical on both ends,
+`llama-graph.cpp b73d7288`, `include/llama.h b94f5023`, `src/llama-model-loader.cpp` unchanged
+at `0561fab9`, and `libggml-hip` untouched by the build on each end (`85b76cd2` / `14f26248`) -
+Addendum 31's verdict not disturbed.
+
+Nine legs, six of them timing legs (3 per arm), three instrumented and excluded from every
+median:
+
+| arm | p50 ms/token | p99 | tok/s | ids |
+|:--|--:|--:|--:|:--|
+| `ref` single machine ngl 99 | **4.975** [4.969..4.976] | 5.488 | 198.60 | `48ed5e045be53d2f` |
+| `moeshard` + `sentinel` | **6.076** [5.989..6.118] | 6.816 | 161.46 | `48ed5e045be53d2f` |
+| `moeshard` + `sentinel` + dump (2 legs) | 6.581 / 6.531 | 7.837 / 7.578 | 151.1 / 152.7 | `48ed5e045be53d2f` |
+| `nff` + dump (1 leg, control) | 5.434 | 6.449 | 179.97 | `48ed5e045be53d2f` |
+
+`moeshard - ref` = **+1.101 ms/token = +68.81 µs/layer (+22.13%)**, p99 +1.328 ms. Steady
+column (`DECODE_MS`, step 2..14): 5.00 vs 5.90-6.10 ms/step. Ledger per leg unchanged:
+`moeshard` holds 2,322,327,552 B = 55.140% of the file (sentinel included) and 2497.2 MiB of
+device, `nff` 2,261,379,072 B = 53.692% and 2439.2 MiB, `ref` 100.000% and 4299.2 MiB; VmRSS
+409.1-414.9 MB.
+
+**5. Verdict: the speed line stays stopped, and this round is the third measurement of it.**
+The criterion in the state file is "<=5% is parity, >10% stops the line". +22.13% against
+Addenda 39's +21.64% and 40's +20.98% - three rounds, three builds, one verdict
+(`V14_VERDICT=STOP_SPEED_LINE`). Nothing in this round re-opens it: the only change is
+accounting, and both ranks still answer `48ed5e045be53d2f` and agree bit for bit. Addendum 40's
+capacity sentence is unchanged and remains the value of this pair: **two ranks hold
+53.692-55.140% of the file, ~7.3 GB per rank, 1.7x a single machine**, with `nff` the axis to
+prefer.
+
+**6. One corpus caveat, written down because it changes how old traces may be read.** Every
+`MOE_TRACE` record produced before v19 from a ubatch with more than one token has rows >= 1
+read from the wrong offsets. No gate in Addenda 15-40 depends on those rows (the correctness
+gates are ids/logits; the retention study G3-G6 ran decode steps), but a future reader
+comparing a pre-v19 trace to a post-v19 one should expect the prompt rows to differ, and the
+format itself did not change.
+
+**7. Not done (kept).** The 65.6 µs/layer mechanism (Addendum 39) - the position of the remap op
+is now instrumentable but was not moved; the four-rank composition (Addendum 40); a byte-level
+proof that the mode-3 loader reads the right experts; the mixed `ngl` ladder; and coverage
+beyond one GPU backend, one model, one prompt and one machine pair.

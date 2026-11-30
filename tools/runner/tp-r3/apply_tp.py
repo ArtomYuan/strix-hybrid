@@ -3219,6 +3219,218 @@ def patch_v18_gc(text: str) -> str:
     return text
 
 
+# ── v19 (round 44): the route check covers every row, and why round 39's gap existed ──
+# Round 39 turned the router dump into a join with MOE_TRACE and declared one gap: a
+# prompt ubatch of more than one token could not be joined. Row 0 matched, rows 1..4 did
+# not, so 75 of 316 rows were covered only by the remap identity (round 41 re-measured
+# 348 rows with the same 75 uncovered). Two mechanisms, both found this round:
+#
+#  (1) The dump named rows by their *index* and the trace by `token_pos`. v19 prints the
+#      position itself, i.e. `tok=`, so the join key is the token.
+#  (2) The trace read the router ids tensor as if it were contiguous.
+#      `ggml_argsort_top_k()` returns a ggml_view_4d of the full argsort result: a
+#      token's slots are 4 bytes apart, two tokens are n_expert*4 apart, and
+#      `ggml_backend_tensor_get(t, buf, 0, n*4)` copies memory contiguously, ignoring
+#      nb[]. Rows >= 1 of a multi-token ubatch were read out of the middle of token 0's
+#      argsort row — row 0 was right, which is exactly the signature rounds 39/41
+#      recorded as "the row index is not a valid join key". Measured on the first v19
+#      leg: prompt rows 0 joined, 1..4 did not, and the last layer's *cropped* row (one
+#      output token) joined. So the fix belongs in the trace reader, and the positions
+#      have to be per execution.
+#
+# Round 44's first v19 attempt put the positions on the mask object. That is wrong for a
+# reason the deployment makes unavoidable: `llama_context::process_ubatch` reuses the
+# previous graph whenever `res->can_reuse(gparams)` (llama-context.cpp), so the mask is
+# built once and then executed for many ubatches. Measured: every decode step after the
+# prompt printed tok=0, i.e. the *first* ubatch's position. Hence the positions live in
+# a process-global filled per execution from llama-context.cpp, next to graph_compute.
+#
+# Files: llama.h (declaration), llama-graph.cpp (global + setter + dump columns),
+# llama-context.cpp (the per-execution call), llama-moe-trace.h (walk nb[] when copying).
+# The dump's `sent=` column is new too: without it the checker cannot tell a `both` arm's
+# zero from the sentinel arm's 32, and it flagged 347/348 rows as bad remaps on the first
+# sentinel leg it ever saw.
+MARK_V19 = "E3 R44"
+
+# (a) llama.h — the declaration, next to the other two the loader and runner ask for.
+V19_H_OLD = """    LLAMA_API int llama_tp_mask_mode(void);
+    LLAMA_API int llama_tp_shard_sentinel(void);
+"""
+V19_H_NEW = """    LLAMA_API int llama_tp_mask_mode(void);
+    LLAMA_API int llama_tp_shard_sentinel(void);
+    // E3 R44: the positions of the ubatch being computed, so the router dump can name
+    // the token each row belongs to. Per *execution*: a graph is reused for every
+    // ubatch of the same shape, so anything captured at build time is stale.
+    LLAMA_API void llama_tp_ubatch_pos(const int32_t * pos, const int8_t * output,
+                                       int64_t n_tokens, int64_t n_pos);
+"""
+
+# (b) llama-graph.cpp — the global, its setter, and the two dump columns.
+V19_G_OLD = """static std::vector<std::unique_ptr<llama_tp_shard_mask>> g_tp_masks;
+static uint64_t g_tp_esh_layers = 0;
+"""
+V19_G_NEW = """static std::vector<std::unique_ptr<llama_tp_shard_mask>> g_tp_masks;
+static uint64_t g_tp_esh_layers = 0;
+
+// E3 R44: the ubatch that is being computed right now, for the dump's token column.
+// Filled per execution from llama-context.cpp next to graph_compute, because a graph is
+// *reused* for every ubatch of the same shape (`res->can_reuse(gparams)`): round 44's
+// first attempt stored these on the mask object (built once) and every decode step after
+// a 5-token prompt printed tok=0. Unconditional — it is n_tokens ints, and gating it on
+// TP_SHARD_DBG would make a dump leg print tok=-1 for the wrong reason.
+static std::vector<int32_t> g_tp_pos;      // positions of every token in the ubatch
+static std::vector<int32_t> g_tp_pos_out;  // ... only those flagged as output rows
+static int64_t              g_tp_n_tokens = 0;
+
+void llama_tp_ubatch_pos(const int32_t * pos, const int8_t * output,
+                         int64_t n_tokens, int64_t n_pos) {
+    const int64_t stride = n_pos > 0 ? n_pos : 1;
+    g_tp_n_tokens = n_tokens > 0 ? n_tokens : 0;
+    g_tp_pos.clear();
+    g_tp_pos_out.clear();
+    if (pos == nullptr) {
+        return;
+    }
+    g_tp_pos.reserve((size_t) g_tp_n_tokens);
+    g_tp_pos_out.reserve((size_t) g_tp_n_tokens);
+    for (int64_t t = 0; t < g_tp_n_tokens; ++t) {
+        const int32_t p = (int32_t) pos[t * stride];  // M-RoPE: n_pos per token, take 0
+        g_tp_pos.push_back(p);
+        if (output == nullptr || output[t] != 0) {
+            g_tp_pos_out.push_back(p);
+        }
+    }
+}
+"""
+
+V19_HDR_OLD = """    std::string s = format("TP_SHARD_DBG step=%lld layer=%d ne=%lldx%lld base=%d n_local=%d",
+                           step, (int) m->layer,
+                           (long long) a->ne[0], (long long) a->ne[1],
+                           (int) m->base, (int) m->n_local);
+"""
+V19_HDR_NEW = """    // E3 R44: `sent=` tells the checker what a foreign id was pointed at (0 on the mask
+    // arms, n_local on the sentinel arm); without it every foreign slot on a sentinel leg
+    // looks like a bad remap. `n_pos=` is the ubatch's token count, not this node's rows:
+    // the last layer is cropped to the output rows, and the second vector is that case.
+    std::string s = format("TP_SHARD_DBG step=%lld layer=%d ne=%lldx%lld base=%d n_local=%d sent=%d n_pos=%lld n_row=%lld",
+                           step, (int) m->layer,
+                           (long long) a->ne[0], (long long) a->ne[1],
+                           (int) m->base, (int) m->n_local, (int) m->sentinel,
+                           (long long) g_tp_pos.size(), (long long) a->ne[1]);
+    const std::vector<int32_t> * tp_tokv = nullptr;
+    if ((int64_t) g_tp_pos.size() == a->ne[1]) {
+        tp_tokv = &g_tp_pos;           // the node kept every token of the ubatch
+    } else if ((int64_t) g_tp_pos_out.size() == a->ne[1]) {
+        tp_tokv = &g_tp_pos_out;       // cropped to the output rows (last layer)
+    }
+"""
+
+V19_ROW_OLD = """        s += format(" row=%lld in=", (long long) r);
+"""
+V19_ROW_NEW = """        // E3 R44: the token this row belongs to. -1 means neither the ubatch's row list
+        // nor its output-row list has this many entries, which the checker counts as
+        // "not joinable" instead of a match.
+        const int32_t tp_tok = tp_tokv != nullptr ? (*tp_tokv)[(size_t) r] : -1;
+        s += format(" row=%lld tok=%d in=", (long long) r, (int) tp_tok);
+"""
+
+# (c) llama-context.cpp — the per-execution call, immediately before the compute.
+V19_CX_OLD = """    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+"""
+V19_CX_NEW = """    // E3 R44: hand the router dump the positions of the ubatch *about to be computed*.
+    // This is the only per-execution point both a fresh and a reused graph pass through;
+    // build_moe_ffn runs once per graph, not per ubatch.
+    llama_tp_ubatch_pos(ubatch.pos, ubatch.output, (int64_t) ubatch.n_tokens,
+                        (int64_t) ubatch.n_pos);
+
+    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+"""
+
+# (d) llama-moe-trace.h — walk nb[] when copying the router ids/weights.
+V19_MT_OLD = """    if (t == r->sel) {
+        r->host_sel.resize((size_t) r->n_expert_used * (size_t) r->n_tokens);
+        ggml_backend_tensor_get(t, r->host_sel.data(), 0,
+                                r->host_sel.size() * sizeof(int32_t));
+        r->sel_ready = true;
+    } else {
+        r->host_w.resize((size_t) r->n_expert_used * (size_t) r->n_tokens);
+        ggml_backend_tensor_get(t, r->host_w.data(), 0,
+                                r->host_w.size() * sizeof(float));
+        r->w_ready = true;
+    }
+"""
+V19_MT_NEW = """    // E3 R44: `t` can be a *view*. ggml_argsort_top_k() returns a ggml_view_4d of the
+    // full argsort result: one token's n_expert_used slots are 4 bytes apart, two tokens
+    // are n_expert*4 apart, and ggml_backend_tensor_get() copies the tensor's memory
+    // contiguously — it has no notion of nb[]. So rows >= 1 of a multi-token ubatch were
+    // read out of the middle of token 0's argsort row. Row 0 was correct, and every
+    // single-token ubatch was correct, which is why only the prompt rows failed to join
+    // (rounds 39/41 recorded that as "the row index is not a valid join key"). Copy row
+    // by row at the tensor's own stride instead.
+    const size_t tp_row_stride = (size_t) (t->ne[2] > 1 ? t->nb[2] : t->nb[1]);
+    if (t == r->sel) {
+        r->host_sel.resize((size_t) r->n_expert_used * (size_t) r->n_tokens);
+        for (int64_t it = 0; it < r->n_tokens; ++it) {
+            ggml_backend_tensor_get(t,
+                (char *) r->host_sel.data() + (size_t) it * (size_t) r->n_expert_used * sizeof(int32_t),
+                (size_t) it * tp_row_stride, (size_t) r->n_expert_used * sizeof(int32_t));
+        }
+        r->sel_ready = true;
+    } else {
+        r->host_w.resize((size_t) r->n_expert_used * (size_t) r->n_tokens);
+        for (int64_t it = 0; it < r->n_tokens; ++it) {
+            ggml_backend_tensor_get(t,
+                (char *) r->host_w.data() + (size_t) it * (size_t) r->n_expert_used * sizeof(float),
+                (size_t) it * tp_row_stride, (size_t) r->n_expert_used * sizeof(float));
+        }
+        r->w_ready = true;
+    }
+"""
+
+
+def patch_v19_h(text: str) -> str:
+    """llama.h: declare the per-ubatch position hand-off."""
+    if "llama_tp_ubatch_pos" in text:
+        return text
+    if text.count(V19_H_OLD) != 1:
+        raise SystemExit("llama.h: v19 anchor matched %d times" % text.count(V19_H_OLD))
+    return text.replace(V19_H_OLD, V19_H_NEW, 1)
+
+
+def patch_v19_gc(text: str) -> str:
+    """llama-graph.cpp: the dump carries each row's token position and the sentinel id."""
+    if MARK_V19 in text:
+        return text
+    for old, new, what in ((V19_G_OLD,   V19_G_NEW,   "position global"),
+                           (V19_HDR_OLD, V19_HDR_NEW, "dump header"),
+                           (V19_ROW_OLD, V19_ROW_NEW, "dump row")):
+        n = text.count(old)
+        if n != 1:
+            raise SystemExit("llama-graph.cpp: v19 %s anchor matched %d times" % (what, n))
+        text = text.replace(old, new, 1)
+    return text
+
+
+def patch_v19_cx(text: str) -> str:
+    """llama-context.cpp: set the positions per execution, before graph_compute."""
+    if "llama_tp_ubatch_pos" in text:
+        return text
+    if text.count(V19_CX_OLD) != 1:
+        raise SystemExit("llama-context.cpp: v19 anchor matched %d times"
+                         % text.count(V19_CX_OLD))
+    return text.replace(V19_CX_OLD, V19_CX_NEW, 1)
+
+
+def patch_v19_mt(text: str) -> str:
+    """llama-moe-trace.h: copy a strided router-ids/weights view row by row."""
+    if "tp_row_stride" in text:
+        return text
+    if text.count(V19_MT_OLD) != 1:
+        raise SystemExit("llama-moe-trace.h: v19 anchor matched %d times"
+                         % text.count(V19_MT_OLD))
+    return text.replace(V19_MT_OLD, V19_MT_NEW, 1)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=os.path.expanduser("~/src/llama-k1"))
@@ -3237,9 +3449,13 @@ def main() -> int:
     # v6 touches the loader too: that is where "only this rank's half is read" is
     # decided, and no graph-side patch can make a byte unresident.
     ih = os.path.join(root, "src", "llama-impl.h")  # v13: E3_STAGE lives here
+    # E3 R44: the trace reader is a fork file of its own (llama-moe-trace.h), and the
+    # router ids it copies can be a view — the fix has to live where the copy happens.
+    mt = os.path.join(root, "src", "llama-moe-trace.h")
     files = (("llama.h", hp), ("llama-graph.h", gh), ("llama-graph.cpp", gc),
              ("llama-model-loader.h", lh), ("llama-model-loader.cpp", lc),
-             ("llama-context.cpp", cx), ("llama-model.cpp", md), ("llama-impl.h", ih))
+             ("llama-context.cpp", cx), ("llama-model.cpp", md), ("llama-impl.h", ih),
+             ("llama-moe-trace.h", mt))
     for _, p in files:
         if not os.path.isfile(p):
             raise SystemExit("missing %s" % p)
@@ -3250,6 +3466,7 @@ def main() -> int:
         cxt = read(cx)
         mdt = read(md)
         iht = read(ih)
+        mtt = read(mt)
         print("include/llama.h     : hook=%s stride_arg=%s moe_arg=%s stats4=%s shard=%s"
               % (MARK_HDR in h, MARK_STRIDE in h, MARK_MOE_ARG in h,
                  "uint64_t * moe_sliced" in h, "llama_tp_shard_configure" in h))
@@ -3314,6 +3531,15 @@ def main() -> int:
                  "TP two-axis shard" in lct,
                  "shard_experts == 3 ? 3 : 0" in c,
                  "g_tp_shard.axis >= 2 && g_tp.world > 1" in c))
+        print("v19                      : mark=%s setter=%s sent_col=%s tok_row=%s "
+              "ctx_call=%s trace_stride=%s h=%s"
+              % (MARK_V19 in c,
+                 "void llama_tp_ubatch_pos(" in c,
+                 "sent=%d" in c,
+                 "row=%lld tok=%d in=" in c,
+                 "llama_tp_ubatch_pos(ubatch.pos" in cxt,
+                 "tp_row_stride" in mtt,
+                 "llama_tp_ubatch_pos" in h))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)
@@ -3324,7 +3550,7 @@ def main() -> int:
             if not os.path.isfile(bak):
                 if dst.startswith("llama-model-loader"):
                     continue  # a tree patched by v5 only has no loader backup
-                if dst in ("llama-context.cpp", "llama-model.cpp", "llama-impl.h"):
+                if dst in ("llama-context.cpp", "llama-model.cpp", "llama-impl.h", "llama-moe-trace.h"):
                     continue  # pre-v9/v10 tree: no stage patch to undo, no E3_STAGE
                 raise SystemExit("no backup %s" % bak)
         for dst, p in files:
@@ -3337,6 +3563,7 @@ def main() -> int:
     h0, g0, c0 = read(hp), read(gh), read(gc)
     lh0, lc0 = read(lh), read(lc)
     cx0, md0, ih0 = read(cx), read(md), read(ih)
+    mt0 = read(mt)
     # ── which entry point the tree needs ────────────────────────────────────
     # A pristine (or pre-v17) tree gets the whole chain, which is how every round up
     # to 42 built it. A tree that is *already* v17 — the one round 42 shipped — gets
@@ -3345,12 +3572,19 @@ def main() -> int:
     # design, and that abort is the signal, not something to paper over. Which path
     # ran is printed, so a build log cannot be read as the other one.
     if MARK_V17 in c0:
-        print("chain: tree is already v17 -> applying v18 only")
+        # Each patch is marker-guarded, so the same branch serves every deployed tree:
+        # a v17 tree gets v18 + v19, a v18 tree gets v19 alone (which touches four files
+        # now, not one — the trace reader and the context are part of the answer). Which
+        # one ran is printed — round 43 added this because a build log that says nothing
+        # can be read as the other chain.
+        print("chain: tree is already %s -> applying %s"
+              % ("v18" if MARK_V18 in c0 else "v17",
+                 "v19 only" if MARK_V18 in c0 else "v18 + v19"))
         h1, g1, c1 = h0, g0, patch_v18_gc(c0)
         lh1, lc1 = patch_v18_loader_h(lh0), patch_v18_loader_cpp(lc0)
         cx1, md1, ih1 = cx0, md0, ih0
     else:
-        print("chain: applying v6..v18 from scratch")
+        print("chain: applying v6..v19 from scratch")
         h1, g1, c1 = patch_h(h0), patch_gh(g0), patch_gc(c0)
         c1 = patch_v6_gc(c1)
         c1 = patch_v7_gc(c1)
@@ -3394,6 +3628,15 @@ def main() -> int:
     c1 = patch_v18_gc(c1)
     lh1 = patch_v18_loader_h(lh1)
     lc1 = patch_v18_loader_cpp(lc1)
+    # v19 (round 44): the router dump names the token each row belongs to — and the
+    # trace reader stops copying a strided view as if it were contiguous, which is what
+    # actually stopped the prompt rows from joining. Four files: llama.h (declaration),
+    # llama-graph.cpp (the dump), llama-context.cpp (the per-execution call),
+    # llama-moe-trace.h (the row-by-row copy). No arithmetic changes anywhere.
+    h1 = patch_v19_h(h1)
+    c1 = patch_v19_gc(c1)
+    cx1 = patch_v19_cx(cx1)
+    mt1 = patch_v19_mt(mt0)
 
     pairs = (("include/llama.h", h0, h1),
              ("src/llama-graph.h", g0, g1),
@@ -3402,7 +3645,8 @@ def main() -> int:
              ("src/llama-model-loader.cpp", lc0, lc1),
              ("src/llama-context.cpp", cx0, cx1),
              ("src/llama-model.cpp", md0, md1),
-             ("src/llama-impl.h", ih0, ih1))
+             ("src/llama-impl.h", ih0, ih1),
+             ("src/llama-moe-trace.h", mt0, mt1))
 
     if a.mode in ("diff", "apply"):
         for name, x, y in pairs:
