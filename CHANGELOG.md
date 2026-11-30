@@ -17,7 +17,13 @@
   （9 = 0.24 ms）→ 消失、剩 ≤0.45 ms（1 = 0.01 ms）**，`COMM_STAT` 均值从 876–1471 µs 降到 119–734 µs，
   而 `Z_FNV64`、`ZREF_FNV64` 与 fp16 判据都不变（每档各跑两次）。负结果一并记下：一腿前后 42 个 mlx4
   端口计数器只有流量计数在动、错误计数全 0，RNR 重试在 sysfs 里看不到；"对端 NIC 还没取到 RECV WQE"
-  与"两端进入偏移"这两者本轮的仪器分不开（要分需要跨机时钟同步，没做）。
+  与"两端进入偏移"这两者本轮的仪器分不开（要分需要跨机时钟同步，没做）。同一条结论在 1 MiB 热循环上也成立：
+  `bench`（200 次背靠背）p50 几乎不动（439 → 427 µs），但 `mean` 848 → 443 µs、`p99` 2679 → 479 µs，
+  `GB/s`（payload / 均摊墙钟）**1.246 → 2.423**（两个旋钮：`ROCE_MIN_RNR=1` 去掉 0.64 ms 台阶，
+  `ROCE_SPIN_US=2000` 去掉 `poll_one` 里 50 µs `nanosleep` 的 1–2 ms 台阶）；后者的代价是每次等待最多
+  自旋 2 ms，R3 该先量出每层主机工作时间再定档。`--mode survive`（20000 次 + 中途真拔 rail）在
+  `ROCE_MIN_RNR=1` 下重跑也 PASS：`retries=1`、`checked=401 fails=0`、`max_ms=102.433`（= `poll_slice`）、
+  `rails_up=1`。
 - `tools/runner/comm_pair.cpp` 的四个诊断开关（`--cpu-threads` / `--pre-d2h-us` / `--first-probe` /
   `--double-comm`）、`tools/roce/rail.cpp` 的 `ROCE_SPIN_US`（默认 200 µs = 原常量，钳位 [0, 2 s]），
   `e3/scripts/r17_matrix.py` / `r17_spin.py` / `r17_double.py` 三条驱动，以及 `r2_gate.py` 的

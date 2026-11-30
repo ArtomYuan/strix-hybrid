@@ -808,7 +808,25 @@ shrinking the wait from 0.64 ms to 0.01 ms does not risk exhausting a retry budg
 errors, both rungs. This is a *configuration* fact of this transport, not a property of RoCE in general: a
 deployment with a finite `rnr_retry` would need to re-check it.
 
-**6. Consequences now binding for R3.**
+**6. It also bites in a hot loop, and there is a second quantiser.** Round 17 wrote that 200 back-to-back
+calls show no slow peak; that holds at 64 KiB but not at 1 MiB. `bench` (one allreduce node, 1 MiB, 200
+back-to-back calls) on this binary:
+
+| knobs | p50 | p99 | mean | GB/s (payload / mean wall clock) |
+|:--|--:|--:|--:|--:|
+| defaults (12, spin 200 us) | 439 | 2679 / 2701 | 849 / 843 | 1.246 |
+| `ROCE_MIN_RNR=1` | 470 / 472 | 920 / 858 | 496 / 490 | 2.144 |
+| `ROCE_MIN_RNR=1` + `ROCE_SPIN_US=2000` | 427 | 479 / 478 | 443 / 434 | **2.423** |
+
+The p50 barely moves (439 -> 427); what collapses is the tail, and "bandwidth" here is payload over the mean
+wall clock, so the headline is "the same op averaged over 200 calls is 1.94x faster", not "one transfer got
+faster" — the single transfer is 340-400 us throughout. The two tails are two different quantisers:
+`min_rnr_timer` (0.64 ms steps) and the `sleep_us(50)` inside `poll_one` after 200 us of spinning (the 1-2 ms
+timer slack of Addendum 13). The price of the second knob is real: up to 2 ms of spinning per wait, which is
+wasted CPU when a layer has a lot of host work between collectives, so R3 should pick 500-1000 us *after*
+measuring that layer's host time, not 2000.
+
+**7. Consequences now binding for R3.**
 - A per-layer collective budget must state which `min_rnr_timer` it was measured with. At the shipped default
   (12) the cost is "entry skew rounded up to 0.64 ms multiples", measured 1.4–2.4 ms; at 1 it is 45–450 µs.
   Quoting one number without the other is a false statement about TP=2.

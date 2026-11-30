@@ -21,7 +21,14 @@
   counters of the 42 mlx4 port counters move and every error counter stays at zero, so RNR retries are not
   observable in sysfs; "the peer's NIC has not fetched the RECV WQE yet" and "the two ranks enter the
   collective offset by milliseconds" cannot be separated by this round's instrumentation (that needs
-  synchronised clocks across the boxes, which was not built).
+  synchronised clocks across the boxes, which was not built). The same conclusion holds in a hot loop at
+  1 MiB: `bench` (200 back-to-back calls) barely moves at p50 (439 -> 427 us) while the mean goes
+  848 -> 443 us and p99 2679 -> 479 us, taking `GB/s` (payload over mean wall clock) from **1.246 to 2.423**
+  with two knobs — `ROCE_MIN_RNR=1` removes the 0.64 ms step, `ROCE_SPIN_US=2000` removes the 1-2 ms step of
+  the 50 us `nanosleep` inside `poll_one`. The second knob costs up to 2 ms of spinning per wait, so R3 should
+  pick its value after measuring the per-layer host time. `--mode survive` (20000 calls with a real rail pull)
+  re-ran on `ROCE_MIN_RNR=1` and passed: `retries=1`, `checked=401 fails=0`, `max_ms=102.433` (the
+  `poll_slice`), `rails_up=1`.
 - Four diagnostic switches in `tools/runner/comm_pair.cpp` (`--cpu-threads` / `--pre-d2h-us` /
   `--first-probe` / `--double-comm`), `ROCE_SPIN_US` in `tools/roce/rail.cpp` (default 200 us = the previous
   constant, clamped to [0, 2 s]), three drivers (`e3/scripts/r17_matrix.py` / `r17_spin.py` / `r17_double.py`)
