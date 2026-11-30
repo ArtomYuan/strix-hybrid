@@ -2578,6 +2578,440 @@ def patch_v16_gc(text: str) -> str:
     return text
 
 
+# ── v17 (round 42): the mask op leaves the graph, two ways and one control ─────
+# Round 41 priced the v6 mask as a pair of CPU-hosted custom ops: the pair costs
+# 88.37 µs/layer above the single-machine reference, one op costs 22.75, and the
+# mask's own arithmetic costs ~0 (replacing its body with `1` moved 4 µs). So the
+# only thing left to remove is the op, and there are exactly two ways:
+#
+#   sentinel  the loader makes every expert tensor one expert wider and leaves that
+#             expert exactly zero (the bytes are not in the file: the read still takes
+#             the half, and the extra expert is zeroed when the uploads are done). A
+#             foreign id is then *pointed at* that expert instead of being multiplied
+#             away, so the mask op disappears and the remap — which already had to test
+#             the range — costs one extra branch. Resident cost: one expert per sharded
+#             tensor (16 layers × 3 matrices), which the ledger prints as bytes.
+#   ingraph   the mask stays, computed where the ids already live: cast + sub +
+#             clamp(0,1) for the lower bound, sub + clamp(-1,0) + neg for the upper one,
+#             mul to combine them. Seven small nodes, no custom op, so the mask never
+#             crosses to the host. If the compare were the price this arm would be
+#             slower than `both`; if the crossing was, it is ~22.75 µs/layer cheaper.
+#
+# and one control round 41 asked for but could not run safely:
+#
+#   idsidle   the remap op stays in the graph, keeps its input and its output, and its
+#             body writes a constant 0 — no compare, no subtract, wrong answer on
+#             purpose. Round 41's note said "identity: out[i]=in[i]"; identity is an
+#             out-of-bounds read into a tensor with n_local experts, i.e. the arm would
+#             measure a crash. A constant is in bounds and has the same dependency (the
+#             GEMM still waits for this op), which is what splits the remaining
+#             65.6 µs/layer: `maskidle` already showed a crossing *off* the critical
+#             path costs 22.75, so the extra is what waiting adds.
+MARK_V17 = "E3 R42"
+
+V17_ENUM_OLD = """    LLAMA_TP_MASK_MASKIDLE = 2,  // both ops, mask body is `1` -- wrong by design
+};
+"""
+V17_ENUM_NEW = """    LLAMA_TP_MASK_MASKIDLE = 2,  // both ops, mask body is `1` -- wrong by design
+    LLAMA_TP_MASK_SENTINEL = 3,  // v17: a zero expert absorbs foreign ids, one op
+    LLAMA_TP_MASK_INGRAPH  = 4,  // v17: the mask is ggml arithmetic, no custom op
+    LLAMA_TP_MASK_IDSIDLE  = 5,  // v17: the remap body is a constant -- wrong by design
+};
+"""
+
+V17_PARSE_OLD = """        if (e != nullptr && e[0] == 'i' && e[1] == 'd' && e[2] == 'l') {
+            m = LLAMA_TP_MASK_MASKIDLE;
+        }
+    }
+    return m;
+}
+"""
+V17_PARSE_NEW = """        if (e != nullptr && e[0] == 'i' && e[1] == 'd' && e[2] == 'l') {
+            m = LLAMA_TP_MASK_MASKIDLE;
+        }
+        // E3 R42: three names that cannot be told apart by prefix — `idsidle` starts
+        // with "ids" exactly like the v16 arm does. Compared whole, and appended after
+        // the v16 compares so a tree that already carries v16 keeps its answers and the
+        // new names can only ever upgrade them.
+        if (e != nullptr) {
+            const std::string v(e);
+            if (v == "sentinel" || v == "sent") {
+                m = LLAMA_TP_MASK_SENTINEL;
+            } else if (v == "ingraph" || v == "graph") {
+                m = LLAMA_TP_MASK_INGRAPH;
+            } else if (v == "idsidle" || v == "idsid") {
+                m = LLAMA_TP_MASK_IDSIDLE;
+            }
+        }
+    }
+    return m;
+}
+
+// E3 R42: the loader's half of the sentinel arm. It has to know, at create_tensor
+// time, whether the expert tensors are one expert wider — long before any graph
+// exists. The enum stays in this file; the loader only needs the yes/no, and a
+// second copy of the enum in a C header would have to be kept in sync by hand.
+int llama_tp_shard_sentinel(void) {
+    return llama_tp_mask_mode() == LLAMA_TP_MASK_SENTINEL ? 1 : 0;
+}
+"""
+
+V17_MODE_STATIC_OLD = "static int llama_tp_mask_mode(void) {\n"
+V17_MODE_STATIC_NEW = """// E3 R42: no longer static — llama.h exports it so the loader and the runner ask
+// the same question the graph answers.
+int llama_tp_mask_mode(void) {
+"""
+
+V17_IDS_ZERO_ANCHOR = """    int32_t * out = static_cast<int32_t *>(dst->data);
+    const int64_t n = dst->ne[0] * dst->ne[1] * dst->ne[2] * dst->ne[3];
+    for (int64_t i = 0; i < n; ++i) {
+        out[i] = 1;
+    }
+}
+"""
+V17_IDS_ZERO_ADD = """
+// E3 R42: the control arm's body. The op is still there, still has the ids as its
+// input and still produces the tensor the GEMM indexes with — only the arithmetic is
+// gone. `out[i] = in[i]` would be the identity round 41's notes asked for and would
+// index past a tensor that has n_local experts, so the constant is the safe version of
+// the same question: is the price the crossing, or what the crossing computes?
+static void llama_tp_shard_ids_zero_cb(struct ggml_tensor * dst, const struct ggml_tensor * a,
+                                       int ith, int nth, void * ud) {
+    (void) a;
+    (void) nth;
+    (void) ud;
+    if (ith != 0) {
+        return;
+    }
+    int32_t * out = static_cast<int32_t *>(dst->data);
+    const int64_t n = dst->ne[0] * dst->ne[1] * dst->ne[2] * dst->ne[3];
+    for (int64_t i = 0; i < n; ++i) {
+        out[i] = 0;
+    }
+}
+"""
+
+V17_NOTE_OLD = """    LLAMA_LOG_WARN("TP_MASK_MODE mode=%s ops=%d first_layer=%d\\n",
+                   mode == LLAMA_TP_MASK_IDS_ONLY ? "ids" :
+                   (mode == LLAMA_TP_MASK_MASKIDLE ? "maskidle" : "both"),
+                   mode == LLAMA_TP_MASK_IDS_ONLY ? 1 : 2, il);
+"""
+V17_NOTE_NEW = """    // E3 R42: the name has to be the arm that ran, and `gops` has to be non-zero on
+    // the in-graph arm — a silent fallback would make an arm measure its neighbour,
+    // which is the failure round 41's own gate caught in v16.0.
+    const char * tp_name =
+        mode == LLAMA_TP_MASK_IDS_ONLY ? "ids" :
+        mode == LLAMA_TP_MASK_MASKIDLE ? "maskidle" :
+        mode == LLAMA_TP_MASK_SENTINEL ? "sentinel" :
+        mode == LLAMA_TP_MASK_INGRAPH  ? "ingraph" :
+        mode == LLAMA_TP_MASK_IDSIDLE  ? "idsidle" : "both";
+    const int tp_ops  = (mode == LLAMA_TP_MASK_BOTH || mode == LLAMA_TP_MASK_MASKIDLE) ? 2 : 1;
+    const int tp_gops = mode == LLAMA_TP_MASK_INGRAPH ? 9 : 0;
+    LLAMA_LOG_WARN("TP_MASK_MODE mode=%s ops=%d gops=%d first_layer=%d\\n",
+                   tp_name, tp_ops, tp_gops, il);
+"""
+
+V17_STRUCT_OLD = """struct llama_tp_shard_mask {
+    int32_t base    = 0;
+    int32_t n_local = 0;
+    int32_t layer   = -1;  // E3 R39: the block this mask belongs to (TP_SHARD_DBG)
+};
+"""
+V17_STRUCT_NEW = """struct llama_tp_shard_mask {
+    int32_t base     = 0;
+    int32_t n_local  = 0;
+    int32_t layer    = -1;  // E3 R39: the block this mask belongs to (TP_SHARD_DBG)
+    int32_t sentinel = -1;  // E3 R42: the all-zero expert's index, or -1 on mask arms
+};
+"""
+
+V17_MAP_OLD = """                    out[i0] = one_hot ? (int32_t) (own ? 1 : 0)
+                                      : (int32_t) (own ? in[i0] - m->base : 0);
+"""
+V17_MAP_NEW = """                    // E3 R42: in the sentinel arm a foreign id is not multiplied away,
+                    // it is pointed at the extra expert the loader left all-zero — so the
+                    // remap returns that index and no mask op exists at all.
+                    out[i0] = one_hot ? (int32_t) (own ? 1 : 0)
+                                      : (int32_t) (own ? in[i0] - m->base
+                                                      : (m->sentinel >= 0 ? m->sentinel : 0));
+"""
+
+V17_SHAPE_OLD = """        if (n_expert == g_tp_shard.n_expert &&
+            up_exps->ne[2] == g_tp_shard.n_local &&
+            gate_exps->ne[2] == g_tp_shard.n_local &&
+            down_exps->ne[2] == g_tp_shard.n_local) {
+"""
+V17_SHAPE_NEW = """        // E3 R42: the sentinel arm's tensors are one expert wider than the file half.
+        const int64_t tp_nexp_local = g_tp_shard.n_local +
+            (llama_tp_mask_mode() == LLAMA_TP_MASK_SENTINEL ? 1 : 0);
+        if (n_expert == g_tp_shard.n_expert &&
+            up_exps->ne[2] == tp_nexp_local &&
+            gate_exps->ne[2] == tp_nexp_local &&
+            down_exps->ne[2] == tp_nexp_local) {
+"""
+
+V17_BLOCK_OLD = """            // E3 R41: TP_MASK_OPS picks which op(s) the graph gets (see the enum at
+            // the top of this file). `tp_own` is built from the *original* ids, so
+            // the second op reads what v6 read; in the `ids` arm it does not exist
+            // at all and the router weights reach the slot sum unmasked.
+            const int tp_mask_mode = llama_tp_mask_mode();
+            llama_tp_mask_note(tp_mask_mode, il);
+            ggml_tensor * tp_own = nullptr;
+            if (tp_mask_mode != LLAMA_TP_MASK_IDS_ONLY) {
+                tp_own = ggml_map_custom1(ctx0, selected_experts,
+                                          tp_mask_mode == LLAMA_TP_MASK_MASKIDLE
+                                              ? llama_tp_shard_ones_cb
+                                              : llama_tp_shard_inrange_cb, 1, tp_m);
+                tp_own = ggml_cast(ctx0, tp_own, GGML_TYPE_F32);
+                tp_own = ggml_reshape_3d(ctx0, tp_own, 1, n_expert_used, n_tokens);
+            }
+            ggml_tensor * tp_ids = ggml_map_custom1(ctx0, selected_experts,
+                                                    llama_tp_shard_ids_cb, 1, tp_m);
+            selected_experts = tp_ids;
+            if (tp_own != nullptr) {
+                weights = ggml_mul(ctx0, weights, tp_own);
+                cb(weights, "ffn_moe_weights_sharded", il);
+                ggml_build_forward_expand(gf, weights);
+            }
+"""
+V17_BLOCK_NEW = """            // E3 R42: TP_MASK_OPS picks how a foreign id is cancelled (see the enum at
+            // the top of this file). `tp_own` is built from the *original* ids, so the
+            // mask reads what v6 read; the arms that need no mask leave it null.
+            const int tp_mask_mode = llama_tp_mask_mode();
+            llama_tp_mask_note(tp_mask_mode, il);
+            tp_m->sentinel = tp_mask_mode == LLAMA_TP_MASK_SENTINEL
+                           ? (int32_t) tp_m->n_local : -1;
+            ggml_tensor * tp_own = nullptr;
+            if (tp_mask_mode == LLAMA_TP_MASK_INGRAPH) {
+                // E3 R42 (b): the same 0/1 indicator, computed on whatever backend the
+                // ids already live on. The two thresholds cannot be `ggml_new_f32()`
+                // constants — llama.cpp builds graphs in a `no_alloc` context and that
+                // helper aborts there ("GGML_ASSERT(!ggml_get_no_alloc(ctx)) failed",
+                // round 42's first in-graph leg crashed exactly like this), so they are
+                // generated by `ggml_arange`, which takes its values as op parameters and
+                // materialises them at execution. step(x) is 1 for x > 0, and the ids are
+                // integers while both thresholds are half-integers, so `step(id-base+0.5)
+                // - step(id-base-n+0.5)` is 1 exactly on [base, base+n) and 0 outside.
+                ggml_tensor * tp_idsf = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
+                ggml_tensor * tp_c1 = ggml_arange(ctx0, (float) tp_m->base - 0.5f,
+                                                  (float) tp_m->base + 0.5f, 1.0f);
+                ggml_tensor * tp_c2 = ggml_arange(ctx0, (float) (tp_m->base + tp_m->n_local) - 0.5f,
+                                                  (float) (tp_m->base + tp_m->n_local) + 0.5f, 1.0f);
+                ggml_tensor * tp_lo = ggml_step(ctx0, ggml_sub(ctx0, tp_idsf, tp_c1));
+                ggml_tensor * tp_hi = ggml_step(ctx0, ggml_sub(ctx0, tp_idsf, tp_c2));
+                tp_own = ggml_sub(ctx0, tp_lo, tp_hi);
+                tp_own = ggml_reshape_3d(ctx0, tp_own, 1, n_expert_used, n_tokens);
+            } else if (tp_mask_mode == LLAMA_TP_MASK_MASKIDLE) {
+                tp_own = ggml_map_custom1(ctx0, selected_experts, llama_tp_shard_ones_cb,
+                                          1, tp_m);
+                tp_own = ggml_cast(ctx0, tp_own, GGML_TYPE_F32);
+                tp_own = ggml_reshape_3d(ctx0, tp_own, 1, n_expert_used, n_tokens);
+            } else if (tp_mask_mode == LLAMA_TP_MASK_BOTH) {
+                tp_own = ggml_map_custom1(ctx0, selected_experts,
+                                          llama_tp_shard_inrange_cb, 1, tp_m);
+                tp_own = ggml_cast(ctx0, tp_own, GGML_TYPE_F32);
+                tp_own = ggml_reshape_3d(ctx0, tp_own, 1, n_expert_used, n_tokens);
+            }
+            ggml_tensor * tp_ids = ggml_map_custom1(
+                ctx0, selected_experts,
+                tp_mask_mode == LLAMA_TP_MASK_IDSIDLE ? llama_tp_shard_ids_zero_cb
+                                                      : llama_tp_shard_ids_cb, 1, tp_m);
+            selected_experts = tp_ids;
+            if (tp_own != nullptr) {
+                weights = ggml_mul(ctx0, weights, tp_own);
+                cb(weights, "ffn_moe_weights_sharded", il);
+                ggml_build_forward_expand(gf, weights);
+            }
+"""
+
+
+def patch_v17_gc(text: str) -> str:
+    """llama-graph.cpp: the sentinel and in-graph arms, plus the constant-body control."""
+    if MARK_V17 in text:
+        return text
+    for old, new, what in (
+        (V17_ENUM_OLD, V17_ENUM_NEW, "mask enum"),
+        (V17_MODE_STATIC_OLD, V17_MODE_STATIC_NEW, "mask mode linkage"),
+        (V17_PARSE_OLD, V17_PARSE_NEW, "mask mode parse + sentinel query"),
+        (V17_IDS_ZERO_ANCHOR, V17_IDS_ZERO_ANCHOR + V17_IDS_ZERO_ADD, "constant-body cb"),
+        (V17_NOTE_OLD, V17_NOTE_NEW, "mask mode line"),
+        (V17_STRUCT_OLD, V17_STRUCT_NEW, "mask struct"),
+        (V17_MAP_OLD, V17_MAP_NEW, "id remap body"),
+        (V17_SHAPE_OLD, V17_SHAPE_NEW, "shard shape check"),
+        (V17_BLOCK_OLD, V17_BLOCK_NEW, "mask block"),
+    ):
+        if text.count(old) != 1:
+            raise SystemExit("llama-graph.cpp: v17 %s anchor matched %d times"
+                             % (what, text.count(old)))
+        text = text.replace(old, new, 1)
+    return text + "\n// " + MARK_V17 + ": TP_MASK_OPS = both | ids | maskidle | sentinel | " \
+                   "ingraph | idsidle.\n"
+
+
+V17_H_OLD = """    LLAMA_API uint64_t llama_tp_moe_load_layers(void);
+"""
+V17_H_NEW = """    LLAMA_API uint64_t llama_tp_moe_load_layers(void);
+    // E3 R42: which mask arm the graph will build, and whether the loader therefore
+    // has to create every expert tensor one expert wider. Exported because the loader
+    // decides that at create_tensor time, before any graph exists, and because the
+    // runner has to force a load mode it can write into.
+    LLAMA_API int llama_tp_mask_mode(void);
+    LLAMA_API int llama_tp_shard_sentinel(void);
+"""
+
+V17_LH_OLD = """        size_t  row_bytes_src = 0;
+        size_t  row_bytes_dst = 0;
+    };
+"""
+V17_LH_NEW = """        size_t  row_bytes_src = 0;
+        size_t  row_bytes_dst = 0;
+        // E3 R42: axis 0 only. `expert_bytes` is one expert's share of the file tensor
+        // (exact: ggml_nbytes divides by ne[2]), and `sentinel` says this tensor was
+        // created one expert wider so that a foreign id has somewhere zero to point at.
+        size_t  expert_bytes = 0;
+        int     sentinel = 0;
+    };
+"""
+
+V17_LOADER_CREATE_OLD = """                tp_shards.emplace(tn.str(), tp_sh);
+                LLAMA_LOG_INFO("%s: TP shard %s: experts [%lld,%lld) of %lld, reading %zu of %zu bytes\\n",
+"""
+V17_LOADER_CREATE_NEW = """                // E3 R42: the sentinel arm allocates one expert more than the file
+                // half. Those bytes are not in the file — the read below still takes
+                // exactly the half — and load_all_data() zeroes the extra one after the
+                // uploads are synchronized. `expert_bytes` is exact because the expert
+                // axis is the outermost one.
+                tp_sh.expert_bytes = tp_nbytes / (size_t) tp_nexp;
+                if (llama_tp_shard_sentinel() != 0 && tp_sh.expert_bytes > 0) {
+                    tp_sh.sentinel = 1;
+                    LLAMA_LOG_WARN("%s: TP sentinel %s: %lld real experts + 1 zero "
+                                   "(%zu bytes each, %zu from the file)\\n", __func__,
+                                   tn.str().c_str(), (long long) tp_sh.n_local,
+                                   tp_sh.expert_bytes, tp_sh.expert_bytes * (size_t) tp_sh.n_local);
+                }
+                tp_shards.emplace(tn.str(), tp_sh);
+                LLAMA_LOG_INFO("%s: TP shard %s: experts [%lld,%lld) of %lld, reading %zu of %zu bytes\\n",
+"""
+
+V17_LOADER_PLAN_OLD = """                llama_tp_weights_note_plan((uint64_t) tp_nbytes,
+                                           (uint64_t) (tp_nbytes / (size_t) tp_w));
+"""
+V17_LOADER_PLAN_NEW = """                // E3 R42: the plan has to include the zero expert, or `shard_resident`
+                // and the observed bytes stop agreeing and the ledger gate says so.
+                llama_tp_weights_note_plan((uint64_t) tp_nbytes,
+                                           (uint64_t) (tp_nbytes / (size_t) tp_w)
+                                             + (uint64_t) (llama_tp_shard_sentinel() != 0
+                                                           ? tp_nbytes / (size_t) tp_nexp : 0));
+"""
+
+V17_LOADER_META_OLD = """        if (tp_sh->axis == 0) {
+            tp_meta.ne[2] = tp_sh->n_local;
+"""
+V17_LOADER_META_NEW = """        if (tp_sh->axis == 0) {
+            tp_meta.ne[2] = tp_sh->n_local + tp_sh->sentinel;  // E3 R42: +1 if sentinel
+"""
+
+V17_LOADER_SIZE_OLD = """        size_t n_size = ggml_nbytes(cur);
+"""
+V17_LOADER_SIZE_NEW = """        size_t n_size = ggml_nbytes(cur);
+        // E3 R42: the sentinel expert has no bytes in the file. Read exactly the half
+        // that does; the extra expert is zeroed below, once the async uploads are done
+        // (writing it here would race the upload path into the same buffer).
+        if (const tp_shard * tp_sh = tp_shard_find(ggml_get_name(cur));
+            tp_sh != nullptr && tp_sh->sentinel != 0) {
+            n_size -= tp_sh->expert_bytes;
+        }
+"""
+
+V17_LOADER_ZERO_ANCHOR = """    ggml_backend_free(upload_backend);
+
+"""
+V17_LOADER_ZERO_ADD = """    ggml_backend_free(upload_backend);
+
+    // E3 R42: the sentinel expert — one per sharded tensor, all-zero weights, no bytes
+    // in the file. All-zero *bytes* are exactly zero weights for every k-quant and for
+    // q8_0/q4_0 (d = 0 / scale = 0), which is what makes the foreign slot's contribution
+    // exactly 0 and the slot sum bit-identical to the masked arm's.
+    if (llama_tp_shard_sentinel() != 0) {
+        std::vector<uint8_t> tp_zero;
+        uint64_t tp_zeroed = 0;
+        for (ggml_tensor * tp_t : tensors) {
+            const tp_shard * tp_sh = tp_shard_find(ggml_get_name(tp_t));
+            if (tp_sh == nullptr || tp_sh->sentinel == 0 || tp_sh->expert_bytes == 0) {
+                continue;
+            }
+            if (tp_t->data == nullptr) {
+                throw std::runtime_error(format(
+                    "TP sentinel: tensor '%s' has no buffer to zero; this arm needs a "
+                    "load mode that allocates (run with --load-mode none)",
+                    ggml_get_name(tp_t)));
+            }
+            if (tp_zero.size() < tp_sh->expert_bytes) {
+                tp_zero.assign(tp_sh->expert_bytes, 0);
+            }
+            ggml_backend_tensor_set(tp_t, tp_zero.data(),
+                                    (size_t) tp_sh->n_local * tp_sh->expert_bytes,
+                                    tp_sh->expert_bytes);
+            ++tp_zeroed;
+        }
+        LLAMA_LOG_WARN("%s: TP sentinel zeroed %llu expert slot(s), %zu bytes each\\n",
+                       __func__, (unsigned long long) tp_zeroed,
+                       tp_zero.empty() ? (size_t) 0 : tp_zero.size());
+    }
+
+"""
+
+V17_LOADER_RANGE_OLD = """        size_t tp_range_off = tp_sh != nullptr ? tp_sh->byte_off : 0;
+        own_ranges.push_back({ weight->offs + tp_range_off,
+                               weight->offs + tp_range_off + ggml_nbytes(tensor) });
+"""
+V17_LOADER_RANGE_NEW = """        size_t tp_range_off = tp_sh != nullptr ? tp_sh->byte_off : 0;
+        // E3 R42: the sentinel expert has no bytes in the file, so it must not extend
+        // the mapped range either — an mmap that covers one expert too many would fault
+        // in the neighbour tensor and could be subtracted as somebody else's data.
+        const size_t tp_range_bytes = ggml_nbytes(tensor)
+            - (tp_sh != nullptr ? tp_sh->expert_bytes * (size_t) tp_sh->sentinel : 0);
+        own_ranges.push_back({ weight->offs + tp_range_off,
+                               weight->offs + tp_range_off + tp_range_bytes });
+"""
+
+
+def patch_v17_h(text: str) -> str:
+    if "llama_tp_shard_sentinel" in text:
+        return text
+    if text.count(V17_H_OLD) != 1:
+        raise SystemExit("llama.h: v17 declaration anchor matched %d times"
+                         % text.count(V17_H_OLD))
+    return text.replace(V17_H_OLD, V17_H_NEW, 1)
+
+
+def patch_v17_loader_h(text: str) -> str:
+    if "expert_bytes" in text and "sentinel" in text:
+        return text
+    if text.count(V17_LH_OLD) != 1:
+        raise SystemExit("llama-model-loader.h: v17 tp_shard anchor matched %d times"
+                         % text.count(V17_LH_OLD))
+    return text.replace(V17_LH_OLD, V17_LH_NEW, 1)
+
+
+def patch_v17_loader_cpp(text: str) -> str:
+    if "TP sentinel" in text:
+        return text
+    for old, new, what in (
+        (V17_LOADER_CREATE_OLD, V17_LOADER_CREATE_NEW, "create_tensor plan"),
+        (V17_LOADER_PLAN_OLD, V17_LOADER_PLAN_NEW, "plan ledger"),
+        (V17_LOADER_META_OLD, V17_LOADER_META_NEW, "created ne[2]"),
+        (V17_LOADER_SIZE_OLD, V17_LOADER_SIZE_NEW, "read size"),
+        (V17_LOADER_ZERO_ANCHOR, V17_LOADER_ZERO_ADD, "sentinel zeroing"),
+        (V17_LOADER_RANGE_OLD, V17_LOADER_RANGE_NEW, "mapping range"),
+    ):
+        if text.count(old) != 1:
+            raise SystemExit("llama-model-loader.cpp: v17 %s anchor matched %d times"
+                             % (what, text.count(old)))
+        text = text.replace(old, new, 1)
+    return text
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=os.path.expanduser("~/src/llama-k1"))
@@ -2656,6 +3090,15 @@ def main() -> int:
                  "TP_MASK_MODE mode=" in c,
                  "llama_tp_shard_ones_cb" in c,
                  "tp_mask_mode != LLAMA_TP_MASK_IDS_ONLY" in c))
+        print("v17                      : sentinel=%s ingraph=%s idsidle=%s sentinel_q=%s "
+              "loader_expert_bytes=%s loader_zero=%s h=%s"
+              % ("LLAMA_TP_MASK_SENTINEL" in c,
+                 "LLAMA_TP_MASK_INGRAPH" in c,
+                 "llama_tp_shard_ids_zero_cb" in c,
+                 "int llama_tp_shard_sentinel(void)" in c,
+                 "expert_bytes" in lct,
+                 "TP sentinel zeroed" in lct,
+                 "llama_tp_shard_sentinel" in h))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)
@@ -2708,6 +3151,14 @@ def main() -> int:
     # v16 (round 41): TP_MASK_OPS splits the v6 mask's price into two ops' worth of
     # another. Graph-side only: nothing in the loader or the header moves.
     c1 = patch_v16_gc(c1)
+    # v17 (round 42): the mask op leaves the graph two ways (a zero sentinel expert the
+    # loader allocates, or the mask computed with ggml ops), and one control arm whose
+    # remap body is a constant. This is the first patch since v8 that touches the
+    # loader, because the sentinel expert is a *load-time* decision.
+    c1 = patch_v17_gc(c1)
+    h1 = patch_v17_h(h1)
+    lh1 = patch_v17_loader_h(lh1)
+    lc1 = patch_v17_loader_cpp(lc1)
 
     pairs = (("include/llama.h", h0, h1),
              ("src/llama-graph.h", g0, g1),

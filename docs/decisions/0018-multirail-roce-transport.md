@@ -2486,3 +2486,125 @@ Neither was attempted: both change a mechanism that currently passes every gate.
 route-check gap needs the ubatch `pos` inside a graph-time callback, i.e. a `llama-context.cpp`
 hook plus a header field, not a one-liner. Only the GPU backend is covered. One model, one
 prompt, one machine pair.
+
+**Correction (2026-11-30, round 42).** Both candidates were built. The sentinel expert works and
+returns 19.81 of the 22.75 µs/layer on an arm whose answer is intact; the in-graph mask buys
+nothing (+4.75 µs/layer, inside the spread); and the arm proposed above to split the remaining
+65.6 is unsound, because the ids also decide which expert pages the GEMMs read - a wrong-id
+arm is dominated by that aliasing (-95.8 µs/layer) and cannot split anything. The best correct
+arm is +21.64% above the single machine, so the speed line for this axis stops and its value is
+capacity. See Addendum 39.
+
+## 39. Addendum 39 - the mask op is gone both ways it could be built, and R4's speed line stops (2026-11-30, round 42, local)
+
+Addendum 38 priced the v6 expert-shard mask as a pair of CPU-hosted custom ops: 88.37
+µs/layer against the single-machine reference, 22.75 of which is one op and ~0 of which is
+the compare. It left two ways to remove the op and one experiment to split what remained.
+All three were built and run this round; one way works, one does not, the experiment is
+unsound for a *measured* reason, and the verdict rule written into the state file before
+the round was "within 5% = parity, above 10% = the speed line stops". It went above 10%.
+
+**1. Two ways to drop a mask, and one control.** Both keep the id remap (which the GEMM
+indexes with) and remove only the op that multiplies foreign slots by zero:
+
+- `TP_MASK_OPS=sentinel` — the loader creates every expert tensor one expert wider and
+  zeroes that expert (the bytes are not in the file: the read still takes exactly the half,
+  and the extra expert is zeroed after the async uploads are synchronized). A foreign id is
+  then *pointed at* the zero expert instead of multiplied away, so the remap - which already
+  had to test the range - costs one branch more and nothing else. An mmap'd tensor is the
+  file itself and cannot hold the extra expert, so the runner upgrades `--load-mode auto` to
+  `none` on this arm and says so.
+- `TP_MASK_OPS=ingraph` — the same 0/1 indicator as ggml nodes on the backend the ids
+  already live on. The two thresholds cannot be `ggml_new_f32()` constants: llama.cpp builds
+  graphs in a `no_alloc` context and that helper aborts
+  (`ggml-cpu.c:769: GGML_ASSERT(!ggml_get_no_alloc(ctx)) failed`, both ranks, 0.9 s in), so
+  they come from `ggml_arange`, which takes its values as op parameters and materialises
+  them at execution: `step(id-base+0.5) - step(id-base-n+0.5)`. Nine nodes, no custom op.
+- `TP_MASK_OPS=idsidle` — the remap op with a constant body: same node, same input, same
+  output tensor, same dependency, no arithmetic. Answer wrong on purpose.
+
+Identity, one binary pair: `runner 2a9431840bbd7a38` (172,888 B) and
+`libllama e03da564c52ec897` (6,088,128 B) byte-identical on both ends, the three patched
+sources too, and `libggml-hip` unchanged before and after the build on each end
+(`85b76cd2` / `14f26248`) - i.e. Addendum 31's verdict is not disturbed.
+
+**2. The matrix** (`--warm-decode 2`, greedy `-n 16`, GPU ngl 99, three legs per arm, client
+`PIPE p50_ms`, median [min..max]):
+
+| arm | p50 ms/token | p99 | tok/s | ids |
+|:--|--:|--:|--:|:--|
+| `ref` single machine | **4.968** [4.967..4.980] | 5.447 | 198.88 | `48ed5e045be53d2f` |
+| `both` (control) | **6.360** [6.358..6.447] | 7.517 | 154.62 | correct |
+| `sentinel` | **6.043** [5.938..6.104] | 6.966 | 163.66 | correct |
+| `ingraph` | **6.436** [6.383..6.493] | 7.899 | 153.72 | correct |
+| `idsidle` | 4.827 [4.823..4.913] | 6.107 | 198.68 | wrong, by design |
+
+```
+both     - ref      +1.392 ms/token = +87.00 µs/layer   (Addendum 38: +88.37, -1.5%)
+sentinel - both     -0.317 ms/token = -19.81 µs/layer   ids intact, ranges disjoint
+sentinel - ref      +1.075 ms/token = +67.19 µs/layer   (Addendum 38's `ids`: 65.6)
+ingraph  - both     +0.076 ms/token =  +4.75 µs/layer   inside the spread, i.e. nothing
+idsidle  - both     -1.533 ms/token = -95.81 µs/layer   not the op, see §4
+```
+
+**3. The two accounts close.** Removable 22.75 + irreducible 64.25 = 87.00 µs/layer, and
+87.00 is this round's independent re-measurement of `both - ref`. So the pair's price is now
+accounted for twice, from two different arms (Addendum 38's deliberately-wrong `ids` arm and
+this round's *correct* sentinel arm), and the correct arm returns 87% of the removable piece.
+That is the first time on this line that removing one link of the mechanism leaves the answer
+intact *and* the wall clock better: p99 7.517 -> 6.966, tok/s 154.6 -> 163.7 (+5.9%).
+
+**4. `ingraph` is a negative result, and `idsidle` is a broken experiment - both kept.**
+Replacing the crossing with nine GPU nodes costs about what the crossing cost (+4.75
+µs/layer, p99 +0.38 ms): "no host round trip" is not the same as "free". And the arm meant to
+split the remaining 65.6 cannot split it: with every slot pointing at expert 0, a layer's
+eight expert GEMMs read *one* weight matrix instead of eight (that they are memory-bound at
+batch 1 is the inference, not instrumented this round), so `idsidle` is 1.53 ms/token faster
+than `both` and faster than the single machine. -95.8 µs/layer is the price of the distinct expert set, larger than the quantity
+being split; **any** arm that changes the ids is dominated by that aliasing, which is also
+why Addendum 38's proposed identity arm could not have worked (it is additionally an
+out-of-bounds read). The 65.6 stays localised to the remap op that feeds the GEMM, with its
+mechanism unexplained, and now known not to be removable by changing what that op computes.
+
+**5. Verdict: the expert-dim shard is a capacity mechanism, and the ADR says so.** Best
+correct arm 6.043 vs 4.968 is **+21.64%**, against a 10% stop threshold; reaching parity
+(<=5%) would need another **-51.66 µs/layer**, 2.6x the size of the piece that four rounds of
+work removed. Per the rule written before the round, **the speed line for R4's expert-dim
+shard stops here.**
+
+So the dual-machine value in this ADR is rewritten for that axis: **it is not "faster", it is
+"it holds a bigger model"**. The numbers, from this round's ledger rather than from RSS:
+
+| | `both` / `ingraph` | `sentinel` | single machine |
+|:--|--:|--:|--:|
+| tensor bytes held per rank | 2,261,379,072 | 2,322,327,552 | 4,211,730,432 |
+| share of the 4,211,730,432-byte file | **53.692%** | **55.140%** | 100.000% |
+| device memory after load | **2439.2 MiB** | **2497.2 MiB** | 4299.2 MiB |
+| VmRSS after load | 413.1-413.5 MB | 413.2-413.3 MB | 409.5 MB |
+
+53.692% = 311,027,712 B of non-expert weights (duplicated) + 1,950,351,360 B of expert halves;
+the sentinel's extra 60,948,480 B is exactly one expert per sharded tensor (16 layers x 3
+matrices, i.e. 1/32 of the halves), and the device footprint moves by 58.0 MiB - the same
+quantity in the other unit. So candidate (a) buys 0.32 ms/token with 58 MiB of resident
+weight per rank: a trade, printed rather than argued.
+
+This is about the expert-dim axis (`moeshard`). The load-time n_ff half (`nff`) keeps its own
+record from Addenda 35/36 - 4.646 [4.639..4.657] vs 4.979 [4.976..4.983], -6.67% with
+disjoint ranges, same 53.692% and the same 2439.2 MiB - and it was **not** re-measured this
+round; quote it with its round. The honest sentence is therefore narrower than "the second
+machine does not help": the arm that shards experts is a capacity arm, the arm that halves
+n_ff is a small speed arm *and* a capacity arm.
+
+**6. Gates.** 15/15 gate files: `LEDGER_GATE=1` on all (three ledger shapes, each three
+times); `MOE_GATE=1` 12/12 (`moe_sliced=48 moe_load_split=0 moe_layers=48` - `--warm-decode`
+builds three graphs, Addendum 37 §5); `MASK_GATE=1` 12/12 TP legs (the three single-machine
+legs print 0 because `grep -c` exits 1 on zero matches and the shell wrapper then yields
+`0\n0` - a wart inherited from Addendum 38, read as "no mask line on the single machine",
+which is the expected state); `SENTINEL_GATE=1` 3/3 (`widened=48 forced=1 zeroed_lines=1`);
+`INGRAPH_GATE=1` 3/3 (`gops=9`); `ARM_GATE=1` 15/15; `RANKS_AGREE=1` and
+`RANK_LOGITS_BITWISE=1` 12/12; zero error lines in all 30 collected logs. Evidence:
+`e3/artifacts/r42-gates.md`, `e3/state/r42-legs/`, `r42-timing.txt`.
+
+**7. Not done (kept).** The 65.6's mechanism; the route-check's 75 prompt rows (Addendum
+36's gap); a same-round `nff` vs `moeshard` comparison; the mixed `ngl` ladder; and coverage
+beyond one GPU backend, one model, one prompt and one machine pair.

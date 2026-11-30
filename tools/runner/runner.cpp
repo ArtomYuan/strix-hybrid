@@ -856,6 +856,13 @@ int main(int argc, char ** argv) {
     if (a.load_mode == "auto" && a.tp_shard_nff) {
         mp.load_mode = LLAMA_LOAD_MODE_NONE;
         std::printf("LOAD_MODE none (forced by --tp-shard-nff)\n");
+    } else if (a.load_mode == "auto" && llama_tp_shard_sentinel() != 0) {
+        // Round 42: the sentinel expert has no bytes in the file — it is allocated and
+        // then zeroed. An mmap'd expert tensor is the file itself, so the loader would
+        // either write into the mapping or have nowhere to put the zero expert. Same
+        // rule as above: only `auto` is upgraded, an explicit mode is obeyed.
+        mp.load_mode = LLAMA_LOAD_MODE_NONE;
+        std::printf("LOAD_MODE none (forced by TP_MASK_OPS=sentinel)\n");
     } else {
         mp.load_mode = llama_load_mode_from_str(a.load_mode.c_str());
     }
