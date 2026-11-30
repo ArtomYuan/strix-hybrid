@@ -215,6 +215,8 @@ void usage(const char * argv0) {
         "                      matrix's intermediate dimension (memory AND arithmetic\n"
         "                      axis; the tensors are the v4 views, materialised).\n"
         "                      Forces --load-mode none unless told otherwise\n"
+        "                      Both shard flags at once (v18) = mode 3: this rank holds\n"
+        "                      one rank's run of experts, each cut to n_ff/world\n"
         "  --load-mode M       auto|none|mmap|mlock|direct (default auto). An n_ff\n"
         "                      shard needs none: its half is not a file range\n"
         "  --tp-warmup N       0 disables the pre-graph warm-up collective (default 1)\n"
@@ -844,8 +846,14 @@ int main(int argc, char ** argv) {
     // v6 has to be configured before the load: the loader decides per tensor
     // whether to create the full expert matrix or only this rank's half. v8 reuses
     // the same call with mode 2, which means "half of every expert along n_ff".
-    llama_tp_shard_configure(tp_on ? a.tp_world : 1, a.tp_rank,
-                             tp_on ? (a.tp_shard_nff ? 2 : a.tp_shard_experts) : 0);
+    // v18: both flags = mode 3 (a run of experts, each cut to n_ff/world). Until round
+    // 43 the mode was derived as `nff ? 2 : experts`, so asking for both ran nff and
+    // dropped the expert request without a word — this makes the pair an arm.
+    const int tp_shard_mode = tp_on
+        ? (a.tp_shard_nff ? (a.tp_shard_experts ? 3 : 2) : a.tp_shard_experts)
+        : 0;
+    llama_tp_shard_configure(tp_on ? a.tp_world : 1, a.tp_rank, tp_shard_mode);
+    std::printf("TP_SHARD mode=%d (0=off 1=experts 2=nff 3=both)\n", tp_shard_mode);
 
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = a.ngl;

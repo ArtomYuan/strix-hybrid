@@ -3012,6 +3012,213 @@ def patch_v17_loader_cpp(text: str) -> str:
     return text
 
 
+# ── v18 (round 43): both sharded axes at once — experts *and* n_ff ──────────
+# Round 42's verdict turned R4's expert-dim shard into a *capacity* mechanism: two
+# ranks hold 53.692% of the file, 2439.2 MiB of device each. The obvious next
+# question is whether the two shard axes compose, because the capacity sentence is
+# only as strong as the fraction it is measured on: mode 2 (n_ff half) and mode 1
+# (expert half) already existed, but `--tp-shard-experts 1 --tp-shard-nff 1` ran
+# as mode 2 and dropped the expert request on the floor (the runner derived the
+# mode as `nff ? 2 : experts`). Nothing refused it; it just wasn't the arm.
+#
+# Mode 3 = mode 2 *and* the expert axis:
+#   * the loader keeps n_expert/world experts, each cut to n_ff/world — so what a
+#     rank reads is a strided set of per-expert halves, which is why the assemble
+#     loop needs both a start expert (`expert_lo`) and the half-width (unchanged);
+#   * the graph needs no new arithmetic: the v6 mask remaps global ids into this
+#     rank's run (n_local is already the run length), and the AllReduce after the
+#     slot sum adds the ranks' partial FFNs — the same reduce serves both axes,
+#     because Σ_ranks Σ_{e∈rank} of a half-width FFN is Σ_e of the whole one;
+#   * `tp_pre` (the v8 "the tensors already are the views" branch) has to accept
+#     axis 3, and the sentinel expert is priced at `dst_expert_bytes` — one reduced
+#     expert, not one full expert, which is the whole point of composing.
+# The one thing that is *not* allowed is falling back quietly: a tensor that cannot
+# be cut on both axes throws, because a whole tensor plus a local-expert graph would
+# double-count on the way back through the AllReduce and still answer plausibly.
+MARK_V18 = "E3 R43"
+
+V18_LOADER_H_OLD = """        size_t  expert_bytes = 0;
+        int     sentinel = 0;
+"""
+V18_LOADER_H_NEW = """        size_t  expert_bytes = 0;
+        int     sentinel = 0;
+        // E3 R43: mode 3. Which expert this rank's run starts at in the file tensor;
+        // 0 on the n_ff-only arm, where every expert is present.
+        int64_t expert_lo = 0;
+"""
+
+V18_MODE_OLD = "            if (llama_tp_shard_mode() == 2) {\n"
+V18_MODE_NEW = """            // E3 R43: mode 3 is mode 2 plus the expert axis, so the same branch serves
+            // both — the only difference is which experts the loop below walks.
+            if (llama_tp_shard_mode() >= 2) {
+"""
+
+V18_GUARD_OLD = """                    if (tp_kind >= 0 && tp_nexp > 1 && tp_w > 0 && tp_full_dim % tp_w == 0 &&
+                        tp_nloc > 0 && (tp_kind != 2 || tp_nloc % tp_blck == 0) &&
+                        tp_r >= 0 && tp_r < tp_w) {
+"""
+V18_GUARD_NEW = """                    if (tp_kind >= 0 && tp_nexp > 1 && tp_w > 0 && tp_full_dim % tp_w == 0 &&
+                        tp_nloc > 0 && (tp_kind != 2 || tp_nloc % tp_blck == 0) &&
+                        tp_r >= 0 && tp_r < tp_w &&
+                        // E3 R43: mode 3 cuts the expert axis as well, and a ragged
+                        // expert count has no meaning — refuse it here, where a message
+                        // can still say which tensor and which numbers.
+                        (llama_tp_shard_mode() != 3 || tp_nexp % (int64_t) tp_w == 0)) {
+"""
+
+V18_PLAN_OLD = """                        // E3 R38: whole tensor's bytes vs the half this rank keeps.
+                        llama_tp_weights_note_plan((uint64_t) ggml_nbytes(tp_full),
+                                                   (uint64_t) tp_sh.dst_expert_bytes
+                                                       * (uint64_t) tp_nexp);
+"""
+V18_PLAN_NEW = """                        // E3 R43: on the n_ff axis one expert is `dst_expert_bytes`
+                        // (the reduced row/column set), so the sentinel expert costs
+                        // exactly that — the same one-expert unit as on the expert axis,
+                        // smaller by the n_ff factor because that axis is halved too.
+                        tp_sh.expert_bytes = tp_sh.dst_expert_bytes;
+                        if (llama_tp_shard_mode() == 3 && llama_tp_shard_sentinel() != 0 &&
+                            tp_sh.expert_bytes > 0) {
+                            tp_sh.sentinel = 1;
+                            LLAMA_LOG_WARN("%s: TP sentinel blk %s: %lld real experts + 1 "
+                                           "zero (n_ff half, %zu bytes each)\\n", __func__,
+                                           tn.str().c_str(), (long long) tp_sh.n_local,
+                                           tp_sh.expert_bytes);
+                        }
+                        // E3 R38/R43: whole tensor's bytes vs what this rank keeps — the
+                        // n_local experts of this cut, plus the zero expert if the mask
+                        // arm asked for one. `shard_resident` is checked against the
+                        // observed bytes, so the plan has to include the sentinel.
+                        llama_tp_weights_note_plan((uint64_t) ggml_nbytes(tp_full),
+                                                   (uint64_t) tp_sh.dst_expert_bytes
+                                                       * (uint64_t) (tp_sh.n_local + tp_sh.sentinel));
+"""
+
+V18_LOCAL_OLD = """                        tp_sh.n_local  = tp_nexp;   // every expert, half of each
+"""
+V18_LOCAL_NEW = """                        tp_sh.n_local  = tp_nexp;   // every expert, half of each
+                        // E3 R43: mode 3 keeps one rank's run of experts, each cut on
+                        // n_ff. `n_local` is what the graph's mask remaps into, so it
+                        // has to be the run length, and `expert_lo` is the file offset
+                        // of that run.
+                        if (llama_tp_shard_mode() == 3) {
+                            tp_sh.n_local   = tp_nexp / (int64_t) tp_w;
+                            tp_sh.expert_lo = (int64_t) tp_r * tp_sh.n_local;
+                        }
+"""
+
+V18_REFUSE_OLD = """                    } else {
+                        LLAMA_LOG_WARN("%s: TP nff shard wants %s but cannot (n_ff=%lld world=%d "
+                                       "blck=%lld)\\n", __func__, tn.str().c_str(),
+                                       (long long) tp_full_dim, tp_w, (long long) tp_blck);
+                    }
+"""
+V18_REFUSE_NEW = """                    } else if (llama_tp_shard_mode() == 3) {
+                        // Two axes and one of them does not divide: refuse. Loading this
+                        // tensor whole would leave a full expert matrix in a graph that
+                        // remaps ids into a local run, and the AllReduce would then add
+                        // the two ranks' full contributions — a plausible, wrong answer.
+                        throw std::runtime_error(format(
+                            "TP two-axis shard: cannot cut '%s' on both axes "
+                            "(experts=%lld world=%d n_ff=%lld n_ff/world=%lld blck=%lld)",
+                            tn.str().c_str(), (long long) tp_nexp, tp_w,
+                            (long long) tp_full_dim, (long long) tp_nloc, (long long) tp_blck));
+                    } else {
+                        LLAMA_LOG_WARN("%s: TP nff shard wants %s but cannot (n_ff=%lld world=%d "
+                                       "blck=%lld)\\n", __func__, tn.str().c_str(),
+                                       (long long) tp_full_dim, tp_w, (long long) tp_blck);
+                    }
+"""
+
+V18_META_OLD = """        if (tp_sh->axis == 0) {
+            tp_meta.ne[2] = tp_sh->n_local + tp_sh->sentinel;  // E3 R42: +1 if sentinel
+        } else if (tp_sh->axis == 1) {
+            tp_meta.ne[1] = tp_sh->n_dim_local;
+        } else {
+            tp_meta.ne[0] = tp_sh->n_dim_local;
+        }
+"""
+V18_META_NEW = """        if (tp_sh->axis == 0) {
+            tp_meta.ne[2] = tp_sh->n_local + tp_sh->sentinel;  // E3 R42: +1 if sentinel
+        } else if (tp_sh->axis == 1) {
+            tp_meta.ne[1] = tp_sh->n_dim_local;
+            tp_meta.ne[2] = tp_sh->n_local + tp_sh->sentinel;  // E3 R43: both axes cut
+        } else {
+            tp_meta.ne[0] = tp_sh->n_dim_local;
+            tp_meta.ne[2] = tp_sh->n_local + tp_sh->sentinel;  // E3 R43: both axes cut
+        }
+"""
+
+V18_LOOP_OLD = """                for (int64_t tp_e = 0; tp_e < tp_sh->n_expert; ++tp_e) {
+                    const size_t tp_base = weight->offs + (size_t) tp_e * tp_sh->src_expert_bytes;
+"""
+V18_LOOP_NEW = """                // E3 R43: `n_local` is every expert on mode 2 and this rank's run on
+                // mode 3, so one loop serves both; only the file side of the offset
+                // moves, by `expert_lo`. The destination stays `tp_e`, because the
+                // tensor this rank allocated only has its own run in it.
+                for (int64_t tp_e = 0; tp_e < tp_sh->n_local; ++tp_e) {
+                    const size_t tp_base = weight->offs +
+                        (size_t) (tp_sh->expert_lo + tp_e) * tp_sh->src_expert_bytes;
+"""
+
+# The graph side is three lines: which axis the mode variable says, what counts as
+# "the tensors are already the views" (2 or 3), and the v4 view guard, which must be
+# off for both load-time halves.
+V18_AXIS_OLD = "    g_tp_shard.axis  = shard_experts == 2 ? 2 : 0;  // E3 R4 v8\n"
+V18_AXIS_NEW = ("    g_tp_shard.axis  = shard_experts == 2 ? 2 : (shard_experts == 3 ? 3 : 0);"
+                "  // E3 R4 v8 / R43: 3 = both axes\n")
+
+V18_TPPRE_OLD = ("    const bool tp_pre = g_tp_shard.axis == 2 && g_tp.world > 1 && "
+                 "g_tp.fn != nullptr;  // E3 R36 tp_pre\n")
+V18_TPPRE_NEW = ("    // E3 R43: axis 3 (experts *and* n_ff) is a load-time half as well, so it takes\n"
+                 "    // the same branch; the shapes below are checked the same way.\n"
+                 "    const bool tp_pre = g_tp_shard.axis >= 2 && g_tp.world > 1 && "
+                 "g_tp.fn != nullptr;  // E3 R36 tp_pre\n")
+
+V18_SLICE_OLD = "        g_tp_shard.axis != 2 &&  // E3 R4 v8: never slice a load-time half\n"
+V18_SLICE_NEW = "        g_tp_shard.axis == 0 &&  // E3 R43: 2 and 3 are both load-time halves\n"
+
+
+def patch_v18_loader_h(text: str) -> str:
+    if "expert_lo" in text:
+        return text
+    if text.count(V18_LOADER_H_OLD) != 1:
+        raise SystemExit("llama-model-loader.h: v18 tp_shard anchor matched %d times"
+                         % text.count(V18_LOADER_H_OLD))
+    return text.replace(V18_LOADER_H_OLD, V18_LOADER_H_NEW, 1)
+
+
+def patch_v18_loader_cpp(text: str) -> str:
+    if MARK_V18 in text:
+        return text
+    for old, new, what in (
+        (V18_MODE_OLD,   V18_MODE_NEW,   "n_ff branch test"),
+        (V18_GUARD_OLD,  V18_GUARD_NEW,  "n_ff plan condition"),
+        (V18_LOCAL_OLD,  V18_LOCAL_NEW,  "expert run"),
+        (V18_PLAN_OLD,   V18_PLAN_NEW,   "plan ledger + sentinel"),
+        (V18_REFUSE_OLD, V18_REFUSE_NEW, "refusal"),
+        (V18_META_OLD,   V18_META_NEW,   "created ne[]"),
+        (V18_LOOP_OLD,   V18_LOOP_NEW,   "assemble loop"),
+    ):
+        if text.count(old) != 1:
+            raise SystemExit("llama-model-loader.cpp: v18 %s anchor matched %d times"
+                             % (what, text.count(old)))
+        text = text.replace(old, new, 1)
+    return text
+
+
+def patch_v18_gc(text: str) -> str:
+    if "E3 R4 v8 / R43" in text:
+        return text
+    for old, new, what in ((V18_AXIS_OLD,  V18_AXIS_NEW,  "axis from the mode"),
+                           (V18_TPPRE_OLD, V18_TPPRE_NEW, "tp_pre"),
+                           (V18_SLICE_OLD, V18_SLICE_NEW, "v4 view guard")):
+        if text.count(old) != 1:
+            raise SystemExit("llama-graph.cpp: v18 %s anchor matched %d times"
+                             % (what, text.count(old)))
+        text = text.replace(old, new, 1)
+    return text
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=os.path.expanduser("~/src/llama-k1"))
@@ -3099,6 +3306,14 @@ def main() -> int:
                  "expert_bytes" in lct,
                  "TP sentinel zeroed" in lct,
                  "llama_tp_shard_sentinel" in h))
+        print("v18                      : mark=%s expert_lo=%s loop_local=%s refuse=%s "
+              "axis3=%s tppre_ge2=%s"
+              % (MARK_V18 in lct,
+                 "expert_lo" in lht and lct.count("expert_lo") >= 3,
+                 "tp_e < tp_sh->n_local" in lct,
+                 "TP two-axis shard" in lct,
+                 "shard_experts == 3 ? 3 : 0" in c,
+                 "g_tp_shard.axis >= 2 && g_tp.world > 1" in c))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)
@@ -3122,43 +3337,63 @@ def main() -> int:
     h0, g0, c0 = read(hp), read(gh), read(gc)
     lh0, lc0 = read(lh), read(lc)
     cx0, md0, ih0 = read(cx), read(md), read(ih)
-    h1, g1, c1 = patch_h(h0), patch_gh(g0), patch_gc(c0)
-    c1 = patch_v6_gc(c1)
-    c1 = patch_v7_gc(c1)
-    c1 = patch_v8_gc(c1)
-    h1 = patch_v8_h(h1)
-    lh1, lc1 = patch_v6_loader_h(lh0), patch_v6_loader_cpp(lc0)
-    lh1, lc1 = patch_v8_loader_h(lh1), patch_v8_loader_cpp(lc1)
-    cx1 = patch_v9_stages(cx0)
-    c1 = patch_v10_gc(c1)
-    c1 = patch_v11_gc(c1)
-    md1 = patch_v10_model(md0)
-    c1 = patch_v12_gc(c1)
-    h1 = patch_v12_h(h1)
-    lc1 = patch_v12_loader_cpp(lc1)
-    # v13 (round 38): the plan-side ledger, then the milestone gate.
-    ih1 = patch_v13_stage_impl(ih0)
-    cx1 = patch_v13_stage_sites(cx1, "llama-context.cpp", 8)
-    md1 = patch_v13_stage_sites(md1, "llama-model.cpp", 4)
-    c1 = patch_v13_stage_sites(c1, "llama-graph.cpp", 1)
-    c1 = patch_v13_gc(c1)
-    h1 = patch_v13_h(h1)
-    lc1 = patch_v13_loader_cpp(lc1)
-    # v14 (round 39): the router dump becomes a join with MOE_TRACE, and the two
-    # expert-FFN split mechanisms stop sharing one counter.
-    c1 = patch_v14_gc(c1)
-    h1 = patch_v14_h(h1)
-    # v16 (round 41): TP_MASK_OPS splits the v6 mask's price into two ops' worth of
-    # another. Graph-side only: nothing in the loader or the header moves.
-    c1 = patch_v16_gc(c1)
-    # v17 (round 42): the mask op leaves the graph two ways (a zero sentinel expert the
-    # loader allocates, or the mask computed with ggml ops), and one control arm whose
-    # remap body is a constant. This is the first patch since v8 that touches the
-    # loader, because the sentinel expert is a *load-time* decision.
-    c1 = patch_v17_gc(c1)
-    h1 = patch_v17_h(h1)
-    lh1 = patch_v17_loader_h(lh1)
-    lc1 = patch_v17_loader_cpp(lc1)
+    # ── which entry point the tree needs ────────────────────────────────────
+    # A pristine (or pre-v17) tree gets the whole chain, which is how every round up
+    # to 42 built it. A tree that is *already* v17 — the one round 42 shipped — gets
+    # only v18, because v14's per-step anchors are written against the mask struct
+    # that v17 rewrote: replaying the chain there aborts on an anchor that is gone by
+    # design, and that abort is the signal, not something to paper over. Which path
+    # ran is printed, so a build log cannot be read as the other one.
+    if MARK_V17 in c0:
+        print("chain: tree is already v17 -> applying v18 only")
+        h1, g1, c1 = h0, g0, patch_v18_gc(c0)
+        lh1, lc1 = patch_v18_loader_h(lh0), patch_v18_loader_cpp(lc0)
+        cx1, md1, ih1 = cx0, md0, ih0
+    else:
+        print("chain: applying v6..v18 from scratch")
+        h1, g1, c1 = patch_h(h0), patch_gh(g0), patch_gc(c0)
+        c1 = patch_v6_gc(c1)
+        c1 = patch_v7_gc(c1)
+        c1 = patch_v8_gc(c1)
+        h1 = patch_v8_h(h1)
+        lh1, lc1 = patch_v6_loader_h(lh0), patch_v6_loader_cpp(lc0)
+        lh1, lc1 = patch_v8_loader_h(lh1), patch_v8_loader_cpp(lc1)
+        cx1 = patch_v9_stages(cx0)
+        c1 = patch_v10_gc(c1)
+        c1 = patch_v11_gc(c1)
+        md1 = patch_v10_model(md0)
+        c1 = patch_v12_gc(c1)
+        h1 = patch_v12_h(h1)
+        lc1 = patch_v12_loader_cpp(lc1)
+        # v13 (round 38): the plan-side ledger, then the milestone gate.
+        ih1 = patch_v13_stage_impl(ih0)
+        cx1 = patch_v13_stage_sites(cx1, "llama-context.cpp", 8)
+        md1 = patch_v13_stage_sites(md1, "llama-model.cpp", 4)
+        c1 = patch_v13_stage_sites(c1, "llama-graph.cpp", 1)
+        c1 = patch_v13_gc(c1)
+        h1 = patch_v13_h(h1)
+        lc1 = patch_v13_loader_cpp(lc1)
+        # v14 (round 39): the router dump becomes a join with MOE_TRACE, and the two
+        # expert-FFN split mechanisms stop sharing one counter.
+        c1 = patch_v14_gc(c1)
+        h1 = patch_v14_h(h1)
+        # v16 (round 41): TP_MASK_OPS splits the v6 mask's price into two ops' worth of
+        # another. Graph-side only: nothing in the loader or the header moves.
+        c1 = patch_v16_gc(c1)
+        # v17 (round 42): the mask op leaves the graph two ways (a zero sentinel expert
+        # the loader allocates, or the mask computed with ggml ops), and one control arm
+        # whose remap body is a constant. This is the first patch since v8 that touches
+        # the loader, because the sentinel expert is a *load-time* decision.
+        c1 = patch_v17_gc(c1)
+        h1 = patch_v17_h(h1)
+        lh1 = patch_v17_loader_h(lh1)
+        lc1 = patch_v17_loader_cpp(lc1)
+    # v18 (round 43): the two shard axes compose. Loader (expert run inside the n_ff
+    # assemble loop, and the sentinel priced at one *reduced* expert), graph (axis 3
+    # takes the v8 pre-loaded branch; the v4 view stays off), nothing in llama.h.
+    c1 = patch_v18_gc(c1)
+    lh1 = patch_v18_loader_h(lh1)
+    lc1 = patch_v18_loader_cpp(lc1)
 
     pairs = (("include/llama.h", h0, h1),
              ("src/llama-graph.h", g0, g1),

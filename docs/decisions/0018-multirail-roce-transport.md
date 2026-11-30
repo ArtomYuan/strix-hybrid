@@ -2608,3 +2608,121 @@ which is the expected state); `SENTINEL_GATE=1` 3/3 (`widened=48 forced=1 zeroed
 **7. Not done (kept).** The 65.6's mechanism; the route-check's 75 prompt rows (Addendum
 36's gap); a same-round `nff` vs `moeshard` comparison; the mixed `ngl` ladder; and coverage
 beyond one GPU backend, one model, one prompt and one machine pair.
+
+## 40. Addendum 40 - the two shard axes do not compose on two ranks, so 53.692% is a floor (2026-11-30, round 43, local)
+
+Addendum 39 rewrote R4's expert-dim shard as a capacity mechanism and wrote the numbers it
+buys: 53.692% of the 4,211,730,432-byte file per rank (55.140% with the zero sentinel),
+2439.2 MiB of device, VmRSS 413 MB. A capacity claim that stops at one fraction invites the
+next question, so this round asked it: **do the two load-time shard axes compose?** `nff`
+(mode 2, every expert at `n_ff/2`) and `moeshard` (mode 1, half the experts at full width)
+both existed. Asking for both used to run mode 2 and **drop the expert request** — the
+runner derived the mode as `nff ? 2 : experts` — so the pair was never an arm, only a
+command line that looked like one.
+
+**1. What was built (v18).** Mode 3: `--tp-shard-experts 1 --tp-shard-nff 1` now loads each
+rank's run of experts, each cut to `n_ff/2`, and the runner prints `TP_SHARD mode=3` so the
+arm is visible on every leg (the gate reads that line back; a silent fallback to mode 2 is
+the failure being removed). Loader: `tp_shard::expert_lo`, the n_ff assembler walking
+`n_local` experts from `expert_lo`, `ne[2]` reduced on the n_ff metadata path, the zero
+expert priced at one *reduced* expert, and a `throw` for a tensor that cannot be cut on both
+axes (loading it whole would feed a local-expert graph a full matrix and the AllReduce would
+add both ranks' full contributions - a plausible wrong answer). Graph: three lines (global
+axis 3; `tp_pre` accepts `axis >= 2`; the v4 view is off for both load-time halves). v18 is
+also the first patch applied **to an already-patched tree**, so the applier gained an entry
+point that detects the v17 marker and runs v18 alone; the build log prints which one ran.
+
+Identity, one binary pair: `runner 4cfee5bf18ecdfd3` (172,888 B), `libllama 6be6316cf8c2e470`
+(6,088,128 B), three sources byte-identical on both ends, `include/llama.h` unchanged, and
+`libggml-hip` untouched by the build on each end (`85b76cd2` / `14f26248`) - Addendum 31's
+verdict not disturbed.
+
+**2. The matrix** (3 legs per arm, `--warm-decode 2`, greedy `-n 16`, GPU ngl 99, client
+`PIPE p50_ms`, median [min..max]):
+
+| arm | p50 ms/token | p99 | tok/s | answer |
+|:--|--:|--:|--:|:--|
+| `ref` single machine | **4.976** [4.971..4.979] | 5.462 | 198.70 | yardstick |
+| `nff` (mode 2) | **4.637** [4.637..4.656] | 5.765 | 209.16 | correct |
+| `moeshard`+`sentinel` (mode 1) | **6.020** [6.007..6.150] | 7.065 | 164.08 | correct |
+| `twoaxis`+`sentinel` (mode 3) | 4.804 [4.778..4.813] | 5.818 | 202.03 | **unsound** |
+| `twoaxneg` (mode 3, no collective) | 4.071 [4.066..4.087] | 5.150 | 239.55 | wrong by design |
+| `nffneg` (mode 2, no collective) | 3.919 [3.917..3.925] | 4.407 | 251.26 | wrong by design |
+
+Two gaps in Addendum 39 close as a side effect, both measured in the same hour: the
+same-round `nff` vs `moeshard` comparison (4.637 vs 6.020 - the n_ff half is **1.383
+ms/token faster** while holding *less*, 53.692% vs 55.140%, because every expert is present
+so no id is ever foreign and no mask or sentinel is needed), and `moeshard` at **+20.98%**
+against the single machine, re-confirming Addendum 39's +21.64% across a second round and a
+second build. The speed line stays stopped; nothing here re-opens it.
+
+**3. Mode 3 cannot be correct on two ranks, and the reason is arithmetic.** With n_ff cut in
+two, one expert's FFN is `down_e[0:n/2]·act(up_e[0:n/2]·x) + down_e[n/2:n]·act(up_e[n/2:n]·x)`:
+**both** halves of the *same* expert must be summed. Expert sharding puts expert `e`'s whole
+n_ff on one rank, so cutting both axes leaves that rank holding `(e, half 0)` and **nobody**
+holding `(e, half 1)` - the peer's slot for `e` is a foreign id, i.e. the zero sentinel. The
+sum over ranks is missing one half of every *local* expert's FFN. To have each rank hold a
+quarter, every expert's two halves would have to sit on different ranks, which forces both
+ranks to hold *all* experts - that is mode 2, not a composition. **Four ranks (2 experts × 2
+n_ff) make it work; that is a machine-count question, not a knob in this code.**
+
+Measured and consistent with that arithmetic: logits `rel` vs the reference is 1.871e-02
+(`nff`) and 2.263e-02 (`moeshard`) - the re-association class every correct TP arm has - and
+9.870e-01 (`nffneg`, one n_ff half of every expert, unsummed), **1.070e+00 (`twoaxis`)**, and
+1.126e+00 (`twoaxneg`, both defects). The defect class "drop one n_ff half" lands at
+`rel ≈ 1.0` in two independent arms; mode 3 sits in it. Both ranks of the mode-3 arm agree
+**bit for bit** (`RANKS_AGREE=1`, `RANK_LOGITS_BITWISE=1`, three legs), i.e. the collective
+and the id remap work - what is missing is a tensor nobody holds. Not discriminated: a loader
+offset bug in the `expert_lo` path (exercised only by mode 3) would produce a similar
+signature; the cheap closure, if a later round needs the arm *proved* rather than *reasoned*,
+is a byte-level compare of one assembled tensor against its file ranges.
+
+**4. The capacity number, and why 53.692% is a floor.** Ledger, identical within each arm
+over three legs (`bytes_all` = every tensor this rank holds, over the 4,211,730,432-byte
+file):
+
+| | `ref` | `nff` | `moeshard`+`sentinel` | `twoaxis` |
+|:--|--:|--:|--:|--:|
+| bytes held per rank | 4,211,730,432 | 2,261,379,072 | 2,322,327,552 | 1,316,677,632 |
+| share of the file | 100.000% | **53.692%** | **55.140%** | 31.262% |
+| device after load | 4299.2 MiB | **2439.2 MiB** | **2497.2 MiB** | 1539.2 MiB |
+| VmRSS after load | 399.8 MB | 405.2 MB | 403.5-403.9 MB | 405.1 MB |
+
+The sentinel's extra expert is still exactly 60,948,480 B (1/32 of the halves) and 58.0 MiB
+of device, and on the two-axis arm one **reduced** expert is 30,474,240 B - half that unit,
+which is what the composed shard should cost. Extrapolating each arm's measured MiB-per-held-
+GB to the single-machine per-rank budget of 4299.2 MiB (arithmetic, not a measurement):
+
+| arm | MiB per held GB | file that fits per rank | × the 4.21 GB model |
+|:--|--:|--:|--:|
+| `ref` | 1020.8 | 4.21 GB | 1.00× |
+| `nff` | 1078.6 | **7.42 GB** | **1.76×** |
+| `moeshard` | 1075.3 | 7.25 GB | 1.72× |
+| `twoaxis` (unusable) | 1169.0 | 11.76 GB | 2.79× |
+
+So the honest capacity sentence for this pair is: **two ranks hold 53.692-55.140% of the
+file, which at today's per-rank device budget means a ~7.3 GB file - 1.7× what a single
+machine holds.** The 31.262% footprint exists and is measured, but it belongs to an arm that
+cannot compute the model, which is exactly what makes 53.692% a floor rather than a choice:
+two axes need four ranks, and until the pair grows the ceiling stays at 53.692% (or 55.140%
+if the zero sentinel is used) with `nff` as the axis to prefer - it holds less and is faster.
+
+**5. Gates.** 18/18 gate files: `LEDGER_GATE=1` on all (three ledger shapes, three legs
+each, plan == observed and split identity on every leg); `MASK_GATE=1` 18/18 - including the
+single-machine legs, which now read `want=both got=none mode_lines=0` with a `1` instead of
+the `0`/`0\n0` wart Addenda 38/39 carried, so that fix is confirmed on a real matrix;
+`MOE_GATE=1` 12/12 on the loader-sharded arms (the three `twoaxneg` legs read `moe_sliced=48`
+because with the collective off the graph takes the unsliced path - right counter, control
+arm); `SENTINEL_GATE=1` 9/9 (`widened=48 forced=1 zeroed_lines=1 mode=sentinel`, now
+accepting either load-mode-upgrade spelling and still requiring one); `TWOAXIS_GATE=1` 6/6
+(`mode=3 shard_axis=3 nff_shard=1` on both ranks); `ARM_GATE=1` 15/15 (9 same, 3 wrong by
+design, 3 unsound-as-expected); `RANKS_AGREE` and `RANK_LOGITS_BITWISE` 1 on all nine
+sound/mode-3 legs and 0 on the six no-collective controls, which is what those controls are
+for; zero error lines in all 36 collected logs. Evidence: `e3/artifacts/r43-gates.md`,
+`e3/state/r43-legs/`, `r43-timing.txt`, `r43-smoke*.txt`, `r43-dryrun.txt`.
+
+**6. Not done (kept).** The 65.6 µs/layer mechanism (Addendum 39); the route-check's 75
+prompt rows (Addendum 36); a byte-level proof that the mode-3 loader read the right experts
+(§3); the mixed `ngl` ladder; and coverage beyond one GPU backend, one model, one prompt and
+one machine pair. The four-rank composition this addendum's arithmetic calls for is not
+available with two machines and is not attempted here.
