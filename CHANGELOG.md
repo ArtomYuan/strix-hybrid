@@ -7,6 +7,14 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- `e3/scripts/r15_deploy.sh` / `r15_matrix.py` / `r15_aggregate.py` / `r15_recon.sh`：分条默认的两端部署
+  （stage sha 校验 → 不覆盖已有备份 → 安装 → 重建 → 打印前后 sha）、每腿重启 server 的字节闸门驱动
+  （30 腿默认 + 5 腿 `GGML_RPC_NO_STRIPE=1` + 3 腿真拔 rail，带 HCA 计数器前后差与两端 digest）、
+  按 multiplicity 聚合的跨构建 digest 对比，以及只读盘点（`lsblk`/`blkid`/`lsusb`/挂载/进程/端口）。
+- `e3/artifacts/r15-gates.md`：本轮全部数字与口径——分条改默认的部署与 38 腿字节闸门、跨构建 digest 相等、
+  "默认真的开着"的计数器对照、R1（`eee3ff50…4b85`）与 R2（`Z_FNV64 1fcce799edeede7a`、
+  `1.09441352e-07`、`PASS`）第四次复验、1 MiB D2H 35 µs、固态第 5 次只读盘点、G12 仍缺片，
+  以及 R3/R4 下一轮的前置条件。
 - `e3/scripts/r14_put.py` / `r14_g10_verify.sh`：把 83.6 GB 的分片模型搬过去并**当场对账**的传输器
   （SFTP，先写 `.incoming-<name>` 再原子改名，远端已完整的文件直接跳过）。用它补齐 G10 缺的
   **UD-IQ3_XXS**：4 片 83,626,438,426 B，逐片 sha256 与源侧下载清单（`.done`）**四片全等**，
@@ -152,6 +160,18 @@
   128693673984）。
 
 ### 变更
+- 分条改默认**已部署**（不再只是"源码改了、机器上跑旧的"）：两台机器把
+  `ggml/src/ggml-rpc/transport.cpp` 从 `fd81e34c…` 换成 `c70a62b2…`（差异只有 `stripe` 开关那 1 个 hunk，
+  5 删 19 增），重建 `libggml-rpc`，两端 `.so` 逐字节相同（`03280c61…`）。**在部署后的二进制上、不设任何
+  分条环境变量**（两台 `env | grep -E '^(GGML_RPC_|ROCE_)'` 为空，这是查过的）重跑字节闸门：30 腿默认 +
+  5 腿 `GGML_RPC_NO_STRIPE=1` + 3 腿中途真拔 rail（`DETECT_MS` 4203/4261/4355）＝ **38 腿全部 rc=0**，
+  每腿 296 笔 SET / 4,154,181,596 B + 17 笔 GET / 3,420,672 B，两端 digest 每腿相同，且 38 腿只有一组
+  digest（`e433d20f…` / `9a2b656b…`）。把前 3 腿按 multiplicity 聚合得 `9887db88…` / `53577457…`，
+  与 round 9（opt-in 构建）公布的两个值**逐字符相同** —— 默认构建交付的字节与 opt-in 构建一致。
+  "默认真的开着"是量出来的，不是读代码读出来的：同一腿 A 端 `port_rcv_data` 差
+  551,098,206 / 550,992,972（比值 1.00），加 `NO_STRIPE=1` 为 1,102,090,089 / 1,089，**合计完全相同**
+  （连接数不是判据：两种模式都打 13 次 `transport: RDMA(2 rails)`）。回退 = 运行时
+  `GGML_RPC_NO_STRIPE=1`，或还原 `transport.cpp.r8fd81` + `*.r8` 三个备份后重建。ADR-0018 附录 11。
 - `e3/scripts/r2_gate.py` 加 `--tag-prefix`：artifact 名带前缀（复跑不覆盖旧证据），`/tmp` 的 pid/log
   tag 保持原名（避免旧 pid 文件残留）。理由就是本轮：R1/R2 复验会重写 `graph-*.txt` 这类同名证据，
   一旦覆盖，前一轮的结论就失去了可核对的原始输出。

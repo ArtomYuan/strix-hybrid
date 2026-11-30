@@ -7,6 +7,17 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- `e3/scripts/r15_deploy.sh` / `r15_matrix.py` / `r15_aggregate.py` / `r15_recon.sh`: the two-end
+  deployment of the new default (verify the staged sha, never overwrite an existing backup, install,
+  rebuild, print the before/after shas), a byte gate that restarts the server per leg (30 default legs,
+  5 legs with `GGML_RPC_NO_STRIPE=1`, 3 legs with a rail physically pulled, each with HCA counter deltas
+  and both ends' digests), the multiplicity aggregation that compares across builds, and a read-only
+  inventory (`lsblk`/`blkid`/`lsusb`/mounts/processes/ports).
+- `e3/artifacts/r15-gates.md`: every number and its convention this round — the stripe-by-default
+  deployment and its 38-leg byte gate, the cross-build digest equality, the counter comparison that
+  shows the default is actually on, R1 (`eee3ff50…4b85`) and R2 (`Z_FNV64 1fcce799edeede7a`,
+  `1.09441352e-07`, `PASS`) re-verified for the fourth time, 1 MiB D2H 35 µs, the fifth read-only
+  removable-disk inventory, G12 still short a shard, and the entry conditions for R3/R4.
 - `e3/scripts/r14_put.py` / `r14_g10_verify.sh`: a transfer tool that moves the sharded model and
   **reconciles it on arrival** (SFTP, writes `.incoming-<name>` then renames atomically, skips a remote
   file that is already complete). It closes G10's missing **UD-IQ3_XXS**: 4 shards, 83,626,438,426 B,
@@ -198,6 +209,21 @@
   128693673984).
 
 ### Changed
+- Stripe-by-default is **deployed**, not just changed in the source: both boxes replaced
+  `ggml/src/ggml-rpc/transport.cpp` (`fd81e34c…` → `c70a62b2…`; the only difference is the `stripe`
+  switch, 1 hunk, 5 lines out and 19 in) and rebuilt `libggml-rpc`, which comes out byte-identical on
+  both (`03280c61…`). The byte gate then re-ran **on those binaries with no stripe variable set** (both
+  boxes' `env | grep -E '^(GGML_RPC_|ROCE_)'` empty — checked, not assumed): 30 default legs + 5 legs
+  with `GGML_RPC_NO_STRIPE=1` + 3 legs with a rail pulled mid-payload (`DETECT_MS` 4203/4261/4355) =
+  **38/38 rc=0**, each leg 296 `SET_TENSOR` / 4,154,181,596 B + 17 `GET_TENSOR` / 3,420,672 B, both ends
+  equal on every leg, and all 38 legs share one digest per direction (`e433d20f…` / `9a2b656b…`).
+  Aggregating the first three legs by multiplicity reproduces round 9's published `9887db88…` /
+  `53577457…` character for character, so the default build ships the same bytes the opt-in build did.
+  That the default is really on is measured, not read: on one leg the HCA receive counters differ by
+  551,098,206 / 550,992,972 (ratio 1.00), and with `NO_STRIPE=1` by 1,102,090,089 / 1,089 — the **totals
+  are identical** (connection counts do not discriminate: both modes log `RDMA(2 rails)` thirteen times).
+  Rollback is `GGML_RPC_NO_STRIPE=1` at runtime, or restoring the `transport.cpp.r8fd81` + `*.r8` backups
+  and rebuilding. ADR-0018 Addendum 11.
 - `e3/scripts/r2_gate.py` gained `--tag-prefix`: artifact names carry the prefix (a re-run no longer
   overwrites earlier evidence) while the `/tmp` pid/log tag keeps the plain name (no stale pid file left
   behind). That is exactly what this round needed: re-running the R1/R2 gates rewrites files like

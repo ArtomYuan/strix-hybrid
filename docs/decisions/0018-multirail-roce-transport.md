@@ -578,4 +578,59 @@ file is not on them. The transfer ran over the SSH/LAN side at a measured 125–
 ~11 minutes for 83.6 GB. Any future "ship a model and use the rails" plan has to bring the source onto
 one of the two boxes first.
 
+## Addendum 11 — stripe-by-default is deployed, and the gate ran on the deployed binaries (2026-11-30, round 15)
 
+Addendum 6 flipped the default in the source; Addendum 10 said why shipping it without its byte gate was
+not acceptable. This round did both halves in one go: the file went onto both boxes, the RPC library was
+rebuilt, and the byte gate re-ran **on those binaries with no stripe variable set at all**.
+
+**1. The change on the machines.** One file: `ggml/src/ggml-rpc/transport.cpp`, `fd81e34c…` → `c70a62b2…`
+(the mirror in `tools/roce/rpc-multirail/`). The diff is the one hunk Addendum 10 measured — 5 lines out,
+19 in, all of it the `stripe` switch. Rebuilt `libggml-rpc` on both boxes (the two `.so` files come out
+byte-identical, `03280c61…`); `ggml-rpc-server` is dynamically linked and therefore unchanged, the client
+`llama-cli` was relinked. Backups before the swap: `transport.cpp.r8fd81`, `ggml-rpc-server.r8`,
+`libggml-rpc.so.1.0.0.r8`, so rollback is "restore three files and rebuild", not "reconstruct source".
+
+**2. The gate, on the deployed binaries, without any environment variable.** The pre-flight matters:
+`env | grep -E '^(GGML_RPC_|ROCE_)'` was empty on both boxes, so "default" is a checked property here.
+
+| phase | legs | result |
+|:--|--:|:--|
+| default (no `GGML_RPC_STRIPE`, no `GGML_RPC_NO_STRIPE`) | 30 | 30/30 rc=0, every leg 13/13 two-rail, 0 error lines, both ends match |
+| `GGML_RPC_NO_STRIPE=1` | 5 | 5/5 rc=0, same bytes |
+| default + rail 1 physically down for 2.5 s mid-payload | 3 | 3/3 rc=0, detection 4203/4261/4355 ms, same bytes |
+
+Per leg, unchanged from Addendum 4/5: **296 `SET_TENSOR` / 4,154,181,596 B + 17 `GET_TENSOR` / 3,420,672 B**.
+All 38 legs produce exactly one digest per direction — `e433d20f…` (set) and `9a2b656b…` (get) — and on
+every leg the client and server digests are equal, so neither striping nor a rail pull changes a byte.
+
+**3. This is byte-equal to the opt-in build, not merely "also passing".** The observer digest counts
+multiplicity, so aggregating exactly three legs has to reproduce Addendum 5's published three-leg group if
+the payload stream is the same. It does, character for character, in both directions and on both ends:
+`9887db88f8a9c42888e7e7d7e0518dbfad7730a04777b840065a6c90e21ebead` over 888 set lines /
+12,462,544,788 B and `53577457141f590b5148af40b4201bd66d159bde666bfd53f97fda4606f2daeb` over 51 get
+lines / 10,262,016 B; the three rail-pull legs aggregate to the same pair. The 5-leg `NO_STRIPE` group
+aggregates to 1480 set lines / 20,770,907,980 B, the same block totals Addendum 4 reported.
+
+**4. "The default is on" is measured, not read off the source.** Connection counts do not discriminate:
+both modes log `transport: RDMA(2 rails)` thirteen times. The HCA receive counters do. Same leg, same
+build, no env var: `551,098,206 / 550,992,972` on ports 1/2 (ratio 1.00); with `GGML_RPC_NO_STRIPE=1`:
+`1,102,090,089 / 1,089`. The totals are identical (`1,102,091,178` both times) and only the split moves,
+which is exactly what striping means and all a counter can honestly support (mlx4 counts in 4-byte words;
+do not read them as bytes).
+
+**5. What is deliberately not claimed.** Wall clock is 9.3–13.4 s per leg and includes ~4 s of observer
+hashing at ~1 GB/s, so no throughput number is taken from this table; `COMM_STAT` with `calls=1` remains
+"this once" (the same graph leg has read 834, 1513 and 8753 µs across rounds). `SET_TENSOR_2D` and
+`GET_TENSOR_2D` are still never exercised by `llama-context`. Equal digests mean the transport does not
+alter bytes — not that the numerics are right; there is still no golden logits reference.
+
+**6. Scope.** `tools/roce` (the collectives the runner uses) has no stripe switch and is untouched: two
+rails do not add bandwidth here (27.76 Gb/s one, 27.58 Gb/s both), so striping is a queueing and
+failure-isolation property of the RPC transport only. Per the owner decision the RPC path stays a
+reference and fallback; the runner is the target architecture, and this addendum closes the last open
+item of that decision that did not need new data.
+
+**7. Rollback.** Runtime: `GGML_RPC_NO_STRIPE=1` (five legs above). Build: restore the three `.r8` files
+and rebuild `libggml-rpc` — the gate for the restored binaries is the round 8/9 evidence, which still
+describes them.
