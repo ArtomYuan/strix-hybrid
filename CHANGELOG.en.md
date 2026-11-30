@@ -7,6 +7,40 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- **`apply_tp.py` v8: the n_ff half moved into the load (wired, verified on the bytes, dies at the end of
+  the load)**: the new `--tp-shard-nff 1` makes the loader read only this rank's half of the intermediate
+  dimension — `ffn_up_exps`/`ffn_gate_exps` cut dim 1 (one contiguous run per expert, one `seek`+`read_raw`),
+  `ffn_down_exps` cuts dim 0, which is the quantised contraction axis (256-element blocks), so each expert's
+  half is assembled row by row: read the whole expert, copy the first half of each of 2048 rows, one
+  `ggml_backend_tensor_set()` per expert. The graph grew a "the half is already in memory" branch: with
+  `axis == 2` the v4 view block is **skipped** (slicing a half-size tensor again would quarter it and still
+  look plausible) and the three expert GEMMs take the half-size tensors unchanged, the AllReduce after the
+  slot sum still completing the layer. Verified on the bytes: `blk.3.down` 1,179,648 -> 589,824 B per expert
+  (576 -> 288 B per row, q4_K), `blk.0.down` 1,720,320 -> 860,160 (840 -> 420 B per row, **q6_K** — the same
+  model carries two quant types for `down`), `blk.15.up` 1,179,648 -> 589,824 (1152 B per row x 512 rows);
+  all 48 shard tensors assembled, the last at file offset 4,201,256,544 of 4,213,511,776. **Then `rc=139`**:
+  `strace` ends in `SIGSEGV si_addr=NULL` (a null dereference), the same place with `--ngl 0` and `--ngl 99`
+  (after `load_all_data()`, before the first post-load sample), while the same binary runs `moeshard` with and
+  without `--load-mode none` to completion. The three candidates and the one-command repro are in ADR-0018
+  addendum 32 and `e3/artifacts/r35-gates.md` section 3.
+- **`--load-mode` and the wider `TP_MOESTAT`**: `runner` gained `--load-mode auto|none|mmap|mlock|direct`
+  (`auto` plus `--tp-shard-nff` forces `NONE` and prints `LOAD_MODE none (forced by --tp-shard-nff)`; an
+  explicit value is obeyed and the loader **throws** instead of writing into a mapped tensor).
+  `llama_tp_memstat()` gained `ffn_local`/`ffn_total`/`axis` out-params, plus
+  `llama_tp_shard_mode()`/`llama_tp_shard_note_ffn()`; `TP_MOESTAT` now prints
+  `shard_axis nff_shard ffn_local ffn_total`, reported by the loader rather than inferred from the model.
+  Default behaviour is unchanged: `moe` legs show `sharded_tensors=0`, v6 legs `shard_axis=0`.
+- **Three arms x 3 legs on the new binary: every gate passes, the two axes are still disjoint**:
+  `runner a50ca0c5…` and `libllama d3720456…` identical on both ends, `libggml-hip` still the pair judged in
+  ADR-0018 addendum 31. p50 ms/token: single-machine GPU **4.976/4.971/4.977** (p99 9.858/9.893/9.701,
+  184.6/184.6/184.8 tok/s, VRAM 4299.2 MiB), `moe` **5.126/4.929/4.948** (170.9/174.9/174.9, VRAM 4299.2),
+  `moeshard` **6.303/6.321/6.352** (142.6/140.9/141.2, VRAM **2439.2**, `weights_bytes_loaded=1,950,351,360`),
+  `moeshard --load-mode none` 6.272 (same 2439.2), CPU reference 8.456. All 11 completed legs: ids
+  `48ed5e045be53d2f` (= single-machine GPU reference = CPU reference), `RANKS_AGREE=1`,
+  `RANK_LOGITS_BITWISE=1`, zero errors. **Negative results kept**: `moe` has a lower p50 than the single
+  machine and 5-7% lower tok/s (reproduced across two binaries, so it is a property of the arm), and
+  `moeshard` sits 0.05-0.11 ms below round 34's 6.415, which three legs cannot separate from noise, so it is
+  recorded as a range.
 - **The two `libggml-hip` builds settled at the ELF-section level: one implementation, and the GPU backend
   is unlocked.** Nothing was rebuilt; the two shipped libraries were read in place (A `85b76cd2…`/83,676,544 B,
   B `14f26248…`/83,676,296 B). Of the 31 sections, 11 can be extracted with `objcopy` and are byte-identical —

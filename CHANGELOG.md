@@ -7,6 +7,31 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **`apply_tp.py` v8：把 `n_ff` 的一半搬到装载期（接线通了，装载末尾崩）**：新开关 `--tp-shard-nff 1` 让
+  loader 只读每端自己那一半中维——`ffn_up_exps`/`ffn_gate_exps` 切 dim 1（每专家一段连续 run，一次
+  `seek`+`read_raw`），`ffn_down_exps` 切 dim 0，而那是**量化收缩轴**（256 元素块），只能按行重排：读整专家
+  → 每个 2048 行的行首拷前半 → 每专家一次 `ggml_backend_tensor_set()`。图侧加"半张量已就位"分支：`axis == 2`
+  时**跳过 v4 的视图**（再切一次会把半张量切成四分之一，产物还像样），三个专家 GEMM 直接用半张量，槽位求和后的
+  AllReduce 照旧补全。读侧核对过：`blk.3.down` 1,179,648→589,824 B/专家（576→288 B/行，q4_K）、`blk.0.down`
+  1,720,320→860,160（840→420 B/行，**q6_K**——同一模型 down 有两个量化档）、`blk.15.up` 1,179,648→589,824
+  （1152 B/行 × 512 行），48 个分片张量走到文件尾 4,201,256,544/4,213,511,776。**然后 `rc=139`**：`strace`
+  收尾 `SIGSEGV si_addr=NULL`（空指针），`--ngl 0` 与 `--ngl 99` 同一位置（`load_all_data()` 之后、
+  `after_load` 之前），同二进制 `moeshard`（含 `--load-mode none`）正常 ⇒ 不是装载模式的锅。三个候选与最小复现
+  写进 ADR-0018 附录 32 与 `e3/artifacts/r35-gates.md` §3。
+- **`--load-mode` 与 `TP_MOESTAT` 扩项**：`runner` 新增 `--load-mode auto|none|mmap|mlock|direct`（`auto` 与
+  `--tp-shard-nff` 同时出现时强制 `NONE` 并打 `LOAD_MODE none (forced by --tp-shard-nff)`；显式值被遵守，
+  loader 拿到被 mmap 的张量时**抛错而不是往里写**）。`llama_tp_memstat()` 增 `ffn_local`/`ffn_total`/`axis`
+  三个出参，新增 `llama_tp_shard_mode()`/`llama_tp_shard_note_ffn()`；`TP_MOESTAT` 增
+  `shard_axis nff_shard ffn_local ffn_total`（由 loader 报，不从模型反推）。默认行为不变：`moe` 臂
+  `sharded_tensors=0`、v6 臂 `shard_axis=0`。
+- **新二进制上三条臂各 3 腿，闸门全过、两条轴仍互斥**：`runner a50ca0c5…`、`libllama d3720456…` 两端相同，
+  `libggml-hip` 仍是 ADR-0018 附录 31 判定过的那一对。p50 ms/token：单机 GPU **4.976/4.971/4.977**
+  （p99 9.858/9.893/9.701、184.6/184.6/184.8 tok/s、VRAM 4299.2 MiB）、`moe` **5.126/4.929/4.948**
+  （170.9/174.9/174.9、VRAM 4299.2）、`moeshard` **6.303/6.321/6.352**（142.6/140.9/141.2、VRAM **2439.2**、
+  `weights_bytes_loaded=1,950,351,360`）、`moeshard --load-mode none` 6.272（同 2439.2）、CPU 参考 8.456。
+  11 条完成的腿 ids 全 `48ed5e045be53d2f`（＝单机 GPU 参考＝单机 CPU 参考）、`RANKS_AGREE=1`、
+  `RANK_LOGITS_BITWISE=1`、error 0。**负结论照写**：`moe` 的 p50 略低于单机而 tok/s 低 5–7%（换二进制复现 ⇒
+  是臂的性质）；`moeshard` 比 round 34 低 0.05–0.11 ms，3 腿分不开 ⇒ 只记区间。
 - **`libggml-hip` 结案到 ELF 段级：同一份实现，GPU 后端解锁**：不重编，只读两端现役的两份库
   （A `85b76cd2…`/83,676,544 B、B `14f26248…`/83,676,296 B）。31 个段里 **11 个可取出内容的段逐字节相同**，
   含 `.hip_fatbin` 设备代码、`.hipFatBinSegment`、`.data.rel.ro`；`.shstrtab`/`.symtab` 取不出但段表尺寸相同，

@@ -1972,3 +1972,57 @@ are not byte-equal, and a packaging story that assumes one hash across both mach
 the *behaviour* of the shared library, on every path these runs execute, is the same implementation, and that
 the places where the bytes differ are named above rather than averaged away.
 
+
+
+## 32. Addendum 32 — the n_ff half at load time: wired, verified on the bytes, and not running yet
+
+**1. The question this answers.** Addenda 29 and 30 left R4 with two arms that each hold one half of the
+trade: the graph view of `n_ff` (v4) halves the expert arithmetic per rank and keeps every expert weight
+resident; the expert-axis load shard (v6) halves the resident expert bytes and keeps all eight slots of
+arithmetic. R4's claim was supposed to be "both", and until an arm has both, the honest statement is
+"memory -1.86 GiB per rank, pipeline +28% slower".
+
+**2. Why this is not v4 and v6 glued together.** v6 could treat "my half" as one contiguous file range only
+because the expert axis is GGML's outermost one. The intermediate dimension is not: for `up_exps`/`gate_exps`
+it is dim 1 (a contiguous run of rows per expert), and for `down_exps` it is dim 0 — the contraction axis,
+which is quantised in 256-element blocks, so a rank's half is the first `n_ff/world` elements of every row
+and has to be assembled row by row. `--tp-shard-nff` therefore does per-expert reads (one contiguous run for
+up/gate, one whole-expert read plus a per-row copy for down) and hands each expert's half to the tensor with
+`ggml_backend_tensor_set()`, which is the same call for a host and for a device buffer. Because such a half
+is not backed by any single file range, the arm forces the load mode to `NONE`; the loader *refuses* (throws)
+if it is ever handed a mapped tensor instead of writing into the mapping.
+
+**3. The graph-side rule this addendum makes permanent.** A load-time half must never be re-viewed. With
+`axis == 2` the v4 view block is skipped and the three expert GEMMs run on the half-size tensors; the
+AllReduce after the slot sum is still what completes the layer. Slicing a half-size tensor a second time
+quarters it: the shapes stay legal and the numbers stay plausible, which is exactly the failure class
+Addendum 8 caught with `set_tensor_backend` and round 24 caught again with a mis-addressed gather. The graph
+now checks the conditions instead of assuming them (merged gate/up, expert biases, the host slot cache,
+`weight_before_ffn`) and warns per layer, and the v5 in-layer probe is skipped when there are no full
+matrices left in the process to compare against.
+
+**4. What is verified.** The loader read the right bytes, and that is checkable from a run's own log: for one
+`--ngl 99` leg the plan lines give `blk.3.ffn_down_exps` 1,179,648 -> 589,824 B per expert (576 -> 288 B per
+row, 4x144 => q4_K), `blk.0.ffn_down_exps` 1,720,320 -> 860,160 (840 -> 420 B per row, 4x210 => q6_K — the
+same model ships two quant types for `down`), and `blk.15.ffn_up_exps` 1,179,648 -> 589,824 (1152 B per row,
+1024 -> 512 rows). All 48 shard tensors were assembled, the last one at file offset 4,201,256,544 of
+4,213,511,776.
+
+**5. What is not.** The process then dies with `SIGSEGV` (`si_addr=NULL`, a null dereference, not an assert
+and not a stack overflow) in `llama_model::load_tensors()`, after `load_all_data()` returns and before the
+runner's first post-load sample. It reproduces with `--ngl 0` and with `--ngl 99`, on both ranks, in
+0.64-0.67 s, and the same binary runs `moeshard` (with and without `--load-mode none`) to completion, so the
+load mode is not the variable. The three candidates are written down with their tests in
+`e3/artifacts/r35-gates.md` section 3; the cheapest is a stale `nb[]` on the reduced tensor, which is
+invisible when the reduced dimension is the outermost one and therefore was never exercised by v6.
+
+**6. The statement this addendum refuses to make.** It does not say the n_ff axis is available, and it does
+not say R4 wins on both axes. Both stay false until the crash is fixed and one leg prints a VRAM number at
+the v6 level together with a pipeline at the v4 level.
+
+**7. One negative conclusion, recorded so it is not retried.** Folding non-local slots out of the graph (the
+EP-style "each rank computes only the slots it owns") is not reachable with a static GGML graph: the slot
+dimension is a fixed `n_tokens x n_expert_used` shape, so a rank either computes a slot and multiplies it by
+exactly 0.0f (v6), or it would have to compact dynamically. Arithmetic per rank therefore cannot be reduced
+by that route; it is reduced by cutting the intermediate dimension, which is what v4 does and what v8 is
+trying to make free of residency.

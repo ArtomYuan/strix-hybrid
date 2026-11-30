@@ -826,6 +826,438 @@ def patch_v7_gc(text: str) -> str:
     return text.replace(V7_INC_ANCHOR, V7_INC_ANCHOR + V7_INC_ADD, 1)
 
 
+# ── v8 (round 35): apply the n_ff split at LOAD time ────────────────────────
+# Round 34 closed with the two axes standing apart: v4 (`--tp-moe`) halves the
+# arithmetic per rank and keeps every weight resident; v6 (`--tp-shard-experts`)
+# halves the resident weights and keeps every slot's arithmetic. Same 1.86 GiB per
+# rank was on the v6 side only, and the 28.8% slowdown was on the v6 side only.
+#
+# v8 asks the loader for the *same* half v4 used to take a view of: for `up_exps`
+# and `gate_exps` the intermediate dimension is dim 1, so a rank's half is one
+# contiguous run per expert; for `down_exps` the intermediate dimension is the
+# contraction axis (dim 0), which is quantised, so the half is the first
+# `n_ff/world` elements of every row and the tensor has to be assembled row by
+# row. Both are reads from the file followed by one `ggml_backend_tensor_set()`
+# per expert — the mmap path cannot express "this half of every expert matrix",
+# so this arm runs with the load mode forced to `NONE` (the caller sets it and
+# says so in the arm name).
+#
+# The graph side is the v4 graph with the view already materialised: the tensors
+# are half-size, so the three GEMMs are called on them unchanged and the
+# AllReduce(SUM) after the slot sum is what completes the layer. What must NOT
+# happen is the v4 view block running on top — slicing a half-size tensor again
+# would quarter it and keep the answer plausible, which is the failure class this
+# project keeps catching.
+MARK_V8 = "E3 R4 v8"
+
+V8_STRUCT_OLD = "    int      on      = 0;   // 0 = off (default): every rank loads every expert\n"
+V8_STRUCT_NEW = (V8_STRUCT_OLD +
+                 "    int      axis    = 0;   // E3 R4 v8: 0 = experts (v6), 2 = n_ff (v8)\n"
+                 "    uint64_t ffn_local = 0;  // E3 R4 v8: n_ff this rank holds\n"
+                 "    uint64_t ffn_total = 0;  // E3 R4 v8: n_ff in the file\n")
+
+V8_CFG_OLD = "    g_tp_shard.on    = shard_experts;\n"
+V8_CFG_NEW = ("    g_tp_shard.on    = shard_experts;\n"
+              "    g_tp_shard.axis  = shard_experts == 2 ? 2 : 0;  // E3 R4 v8\n")
+
+V8_ACTIVE_ANCHOR = "// Called once per sharded tensor, from the loader, after the bytes are read.\n"
+V8_ADD_API = r'''// E3 R4 v8: which axis the loader split on. The loader reads it to decide the
+// file ranges; build_moe_ffn reads it so the graph does not take a v4 view of a
+// tensor that is already the local half.
+int llama_tp_shard_mode(void) {
+    return g_tp_shard.on;
+}
+
+// E3 R4 v8: the n_ff numbers the shard actually used, so a run can report
+// "512 of 1024" from the loader instead of recomputing it from the model.
+void llama_tp_shard_note_ffn(uint64_t n_ff_local, uint64_t n_ff_total) {
+    g_tp_shard.ffn_local = n_ff_local;
+    g_tp_shard.ffn_total = n_ff_total;
+}
+
+'''
+
+V8_MEMSTAT_OLD = """void llama_tp_memstat(uint64_t * weights_bytes_loaded, uint64_t * shard_tensors,
+                      uint64_t * n_expert, uint64_t * n_local) {
+    if (weights_bytes_loaded != nullptr) { *weights_bytes_loaded = g_tp_shard.bytes_loaded; }
+    if (shard_tensors       != nullptr) { *shard_tensors       = g_tp_shard.tensors; }
+    if (n_expert            != nullptr) { *n_expert            = (uint64_t) g_tp_shard.n_expert; }
+    if (n_local             != nullptr) { *n_local             = (uint64_t) g_tp_shard.n_local; }
+}
+"""
+V8_MEMSTAT_NEW = """void llama_tp_memstat(uint64_t * weights_bytes_loaded, uint64_t * shard_tensors,
+                      uint64_t * n_expert, uint64_t * n_local,
+                      uint64_t * ffn_local, uint64_t * ffn_total, int * axis) {
+    if (weights_bytes_loaded != nullptr) { *weights_bytes_loaded = g_tp_shard.bytes_loaded; }
+    if (shard_tensors       != nullptr) { *shard_tensors       = g_tp_shard.tensors; }
+    if (n_expert            != nullptr) { *n_expert            = (uint64_t) g_tp_shard.n_expert; }
+    if (n_local             != nullptr) { *n_local             = (uint64_t) g_tp_shard.n_local; }
+    if (ffn_local           != nullptr) { *ffn_local           = g_tp_shard.ffn_local; }
+    if (ffn_total           != nullptr) { *ffn_total           = g_tp_shard.ffn_total; }
+    if (axis                != nullptr) { *axis                = g_tp_shard.axis; }
+}
+"""
+
+V8_H_OLD = """    LLAMA_API void llama_tp_memstat(uint64_t * weights_bytes_loaded, uint64_t * shard_tensors,
+                                    uint64_t * n_expert, uint64_t * n_local);
+"""
+V8_H_NEW = """    LLAMA_API void llama_tp_memstat(uint64_t * weights_bytes_loaded, uint64_t * shard_tensors,
+                                    uint64_t * n_expert, uint64_t * n_local,
+                                    uint64_t * ffn_local, uint64_t * ffn_total, int * axis);
+    LLAMA_API int  llama_tp_shard_mode(void);
+    LLAMA_API void llama_tp_shard_note_ffn(uint64_t n_ff_local, uint64_t n_ff_total);
+"""
+
+V8_MOE = r'''    // ─── E3 R4 v8: the local half is already in memory ───────────────────────
+    // `--tp-shard-nff` made the loader read only this rank's half of every expert
+    // matrix along n_ff (up/gate: dim 1, one contiguous run per expert; down: the
+    // first half of every quantised row on the contraction axis). So the three
+    // expert tensors ARE the v4 views, materialised: the GEMMs below take them
+    // unchanged, and the AllReduce after the slot sum is still what puts the two
+    // halves back together. Two things are checked instead of assumed — that the
+    // router's slot cache/bias/merged-gate conditions did not change (they decide
+    // whether "the tensor is the local half" is even meaningful), and that this
+    // layer's shapes are consistent with a split tensor (up->ne[1] == down->ne[0]).
+    const bool tp_pre = g_tp_shard.axis == 2;
+    if (tp_pre) {
+        if (g_tp.moe > 0) {
+            LLAMA_LOG_WARN("%s: blk %d: --tp-moe and --tp-shard-nff are both on; the "
+                           "load-time half wins and the graph view is skipped\n", __func__, il);
+        }
+        if (up_exps == nullptr || gate_exps == nullptr || down_exps == nullptr ||
+            gate_up_exps != nullptr || up_exps_b != nullptr || gate_exps_b != nullptr ||
+            down_exps_b != nullptr || moe_cache != nullptr || cparams.moe_random_routing ||
+            weight_before_ffn) {
+            LLAMA_LOG_WARN("%s: blk %d: --tp-shard-nff set but this layer does not read "
+                           "the split expert tensors; left whole\n", __func__, il);
+        } else if (down_exps->ne[0] != up_exps->ne[1] || down_exps->ne[2] != up_exps->ne[2]) {
+            LLAMA_LOG_WARN("%s: blk %d: --tp-shard-nff shape mismatch: up->ne1=%lld "
+                           "down->ne0=%lld ne2=%lld/%lld\n", __func__, il,
+                           (long long) up_exps->ne[1], (long long) down_exps->ne[0],
+                           (long long) down_exps->ne[2], (long long) up_exps->ne[2]);
+        } else {
+            tp_moe = true;
+        }
+    }
+'''
+
+V8_SLICE_GUARD_OLD = ("    if (g_tp.world > 1 && g_tp.fn != nullptr && g_tp.moe > 0 &&\n")
+V8_SLICE_GUARD_NEW = ("    if (g_tp.world > 1 && g_tp.fn != nullptr && g_tp.moe > 0 &&\n"
+                      "        g_tp_shard.axis != 2 &&  // E3 R4 v8: never slice a load-time half\n")
+
+V8_PROBE_OLD = "    if (tp_moe && g_tp.debug) {\n"
+V8_PROBE_NEW = ("    // E3 R4 v8: with --tp-shard-nff there are no full matrices in the process,\n"
+                "    // so the v5 probe has nothing to compare against and is skipped.\n"
+                "    if (tp_moe && g_tp.debug && !tp_pre) {\n")
+
+
+V8_V6_MASK_OLD = ("    if (g_tp.world > 1 && g_tp.fn != nullptr && g_tp_shard.on > 0 &&\n"
+                  "        g_tp_shard.n_expert > 0 && g_tp_shard.n_local > 0 &&\n")
+V8_V6_MASK_NEW = ("    if (g_tp.world > 1 && g_tp.fn != nullptr && g_tp_shard.on > 0 &&\n"
+                  "        g_tp_shard.axis != 2 &&  // E3 R4 v8: nff keeps every expert's id\n"
+                  "        g_tp_shard.n_expert > 0 && g_tp_shard.n_local > 0 &&\n")
+
+
+def patch_v8_gc(text: str) -> str:
+    """Load-time n_ff half: state, guard against slicing twice, preloaded path."""
+    if MARK_V8 in text:
+        return text
+    for old, new, what in ((V8_STRUCT_OLD, V8_STRUCT_NEW, "shard state"),
+                           (V8_CFG_OLD,    V8_CFG_NEW,    "shard configure"),
+                           (V8_MEMSTAT_OLD, V8_MEMSTAT_NEW, "memstat"),
+                           (V8_V6_MASK_OLD, V8_V6_MASK_NEW, "v6 routing mask condition"),
+                           (V8_SLICE_GUARD_OLD, V8_SLICE_GUARD_NEW, "v4 slice condition"),
+                           (V8_PROBE_OLD, V8_PROBE_NEW, "v5 probe guard")):
+        if text.count(old) != 1:
+            raise SystemExit("llama-graph.cpp: v8 %s anchor matched %d times"
+                             % (what, text.count(old)))
+        text = text.replace(old, new, 1)
+    if text.count(V8_ACTIVE_ANCHOR) != 1:
+        raise SystemExit("llama-graph.cpp: v8 api anchor matched %d times"
+                         % text.count(V8_ACTIVE_ANCHOR))
+    text = text.replace(V8_ACTIVE_ANCHOR, V8_ADD_API + V8_ACTIVE_ANCHOR, 1)
+    # The v8 block needs the v4 declarations (tp_moe, tp_up_w, ...) in scope, so it
+    # goes at the v4 anchor, not at the v6 one (which sits before them).
+    if text.count(MOE_ANCHOR_INPUT) != 1:
+        raise SystemExit("llama-graph.cpp: v8 moe anchor matched %d times"
+                         % text.count(MOE_ANCHOR_INPUT))
+    return text.replace(MOE_ANCHOR_INPUT, V8_MOE + MOE_ANCHOR_INPUT, 1)
+
+
+# ── v8, loader half: the n_ff half is assembled, not pointed at ─────────────
+V8_KIND_ANCHOR = """static bool tp_is_expert_weight(const std::string & name) {
+"""
+V8_KIND_ADD = r'''static bool tp_is_expert_weight(const std::string & name) {
+'''
+V8_KIND_TAIL = """            return true;
+        }
+    }
+    return false;
+}
+"""
+V8_KIND_TAIL_NEW = """            return true;
+        }
+    }
+    return false;
+}
+// E3 R4 v8: which of the three matrices this is, because the intermediate
+// dimension is dim 1 for up/gate and dim 0 for down. Returns -1 for anything else.
+static int tp_expert_weight_kind(const std::string & name) {
+    static const char * suffixes[] = { ".ffn_up_exps.weight", ".ffn_gate_exps.weight",
+                                       ".ffn_down_exps.weight" };
+    for (int i = 0; i < 3; ++i) {
+        const size_t n = std::strlen(suffixes[i]);
+        if (name.size() > n && name.compare(name.size() - n, n, suffixes[i]) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+"""
+
+V8_LH_OLD = """    struct tp_shard {
+        int64_t n_expert = 0;
+        int64_t n_local  = 0;
+        size_t  byte_off = 0;
+    };
+"""
+V8_LH_NEW = """    struct tp_shard {
+        int64_t n_expert = 0;
+        int64_t n_local  = 0;
+        size_t  byte_off = 0;
+        // E3 R4 v8: axis 0 = the v6 contiguous expert half; 1/2 = an n_ff half of
+        // every expert (1 = the cut dimension is dim 1, contiguous per expert,
+        // 2 = dim 0, quantised, assembled row by row).
+        int     axis = 0;
+        int64_t n_dim_local = 0;   // elements of the cut dimension this rank keeps
+        int64_t n_rows = 0;        // rows per expert (axis 2 only)
+        size_t  src_expert_bytes = 0;
+        size_t  dst_expert_bytes = 0;
+        size_t  local_off_bytes = 0;  // where the local slice starts inside every row
+        size_t  row_bytes_src = 0;
+        size_t  row_bytes_dst = 0;
+    };
+"""
+
+V8_CREATE_OLD = """        if (llama_tp_shard_active(&tp_w, &tp_r)) {
+            const struct ggml_tensor * tp_full = get_tensor_meta(tn.str().c_str());
+            const size_t  tp_nbytes = tp_full == nullptr ? 0 : ggml_nbytes(tp_full);
+"""
+V8_CREATE_NEW = r'''        if (llama_tp_shard_active(&tp_w, &tp_r)) {
+            // E3 R4 v8: the n_ff axis. Same decision point as v6, different half:
+            // every expert keeps its identity and only its intermediate dimension
+            // is cut, so what this rank keeps is *not* one contiguous file range.
+            // up/gate cut dim 1 (one contiguous run per expert); down cuts dim 0,
+            // which is quantised in blocks, so the half is the first n_ff/world
+            // elements of every row and has to be repacked.
+            if (llama_tp_shard_mode() == 2) {
+                const struct ggml_tensor * tp_full = get_tensor_meta(tn.str().c_str());
+                if (tp_full != nullptr) {
+                    const int     tp_kind = tp_expert_weight_kind(tn.str());
+                    const int64_t tp_nexp = tp_full->ne[2];
+                    const int64_t tp_blck = (int64_t) ggml_blck_size(tp_full->type);
+                    const int64_t tp_dim  = tp_kind == 2 ? 0 : 1;   // down: contraction axis
+                    const int64_t tp_full_dim = tp_full->ne[tp_dim];
+                    const int64_t tp_nloc = tp_w > 0 ? tp_full_dim / tp_w : 0;
+                    if (tp_kind >= 0 && tp_nexp > 1 && tp_w > 0 && tp_full_dim % tp_w == 0 &&
+                        tp_nloc > 0 && (tp_kind != 2 || tp_nloc % tp_blck == 0) &&
+                        tp_r >= 0 && tp_r < tp_w) {
+                        tp_shard tp_sh;
+                        tp_sh.axis    = tp_kind == 2 ? 2 : 1;
+                        tp_sh.n_expert = tp_nexp;
+                        tp_sh.n_local  = tp_nexp;   // every expert, half of each
+                        tp_sh.n_dim_local = tp_nloc;
+                        tp_sh.n_rows = tp_kind == 2 ? tp_full->ne[1] : 0;
+                        if (tp_kind == 2) {
+                            tp_sh.row_bytes_src = (size_t) ggml_row_size(tp_full->type, tp_full_dim);
+                            tp_sh.row_bytes_dst = (size_t) ggml_row_size(tp_full->type, tp_nloc);
+                            tp_sh.local_off_bytes =
+                                (size_t) ggml_row_size(tp_full->type, (int64_t) tp_r * tp_nloc);
+                            tp_sh.src_expert_bytes = tp_sh.row_bytes_src * (size_t) tp_full->ne[1];
+                            tp_sh.dst_expert_bytes = tp_sh.row_bytes_dst * (size_t) tp_full->ne[1];
+                        } else {
+                            tp_sh.row_bytes_src = (size_t) ggml_row_size(tp_full->type, tp_full->ne[0]);
+                            tp_sh.row_bytes_dst = tp_sh.row_bytes_src;
+                            tp_sh.local_off_bytes =
+                                (size_t) tp_r * (size_t) tp_nloc * tp_sh.row_bytes_src;
+                            tp_sh.src_expert_bytes = tp_sh.row_bytes_src * (size_t) tp_full->ne[1];
+                            tp_sh.dst_expert_bytes = tp_sh.row_bytes_src * (size_t) tp_nloc;
+                        }
+                        tp_shards.emplace(tn.str(), tp_sh);
+                        llama_tp_shard_note_ffn((uint64_t) tp_nloc, (uint64_t) tp_full_dim);
+                        LLAMA_LOG_INFO("%s: TP nff shard %s: n_ff [%lld,%lld) of %lld, %lld experts, "
+                                       "reading %zu of %zu bytes\n", __func__, tn.str().c_str(),
+                                       (long long) ((int64_t) tp_r * tp_nloc),
+                                       (long long) ((int64_t) (tp_r + 1) * tp_nloc),
+                                       (long long) tp_full_dim, (long long) tp_nexp,
+                                       tp_sh.dst_expert_bytes * (size_t) tp_nexp,
+                                       tp_sh.src_expert_bytes * (size_t) tp_nexp);
+                    } else {
+                        LLAMA_LOG_WARN("%s: TP nff shard wants %s but cannot (n_ff=%lld world=%d "
+                                       "blck=%lld)\n", __func__, tn.str().c_str(),
+                                       (long long) tp_full_dim, tp_w, (long long) tp_blck);
+                    }
+                }
+            } else {
+            const struct ggml_tensor * tp_full = get_tensor_meta(tn.str().c_str());
+            const size_t  tp_nbytes = tp_full == nullptr ? 0 : ggml_nbytes(tp_full);
+'''
+
+V8_CREATE_TAIL_OLD = """                               __func__, tn.str().c_str(), (long long) tp_nexp, tp_nbytes, tp_w);
+            }
+        }
+    }
+"""
+V8_CREATE_TAIL_NEW = """                               __func__, tn.str().c_str(), (long long) tp_nexp, tp_nbytes, tp_w);
+            }
+            }  // E3 R4 v8: end of the v6 (expert-axis) branch
+        }
+    }
+"""
+
+V8_META_OLD = "        tp_meta.ne[2] = tp_sh->n_local;\n"
+V8_META_NEW = """        // E3 R4 v8: which dimension is the cut one. All three cases leave the
+        // tensor contiguous (the loader creates it from the reduced ne[]), which is
+        // what lets the graph read it with plain GEMMs.
+        if (tp_sh->axis == 0) {
+            tp_meta.ne[2] = tp_sh->n_local;
+        } else if (tp_sh->axis == 1) {
+            tp_meta.ne[1] = tp_sh->n_dim_local;
+        } else {
+            tp_meta.ne[0] = tp_sh->n_dim_local;
+        }
+"""
+
+V8_NOTE_OLD = """        size_t tp_off = 0;
+        if (const tp_shard * tp_sh = tp_shard_find(ggml_get_name(cur))) {
+            tp_off = tp_sh->byte_off;
+            llama_tp_shard_note(ggml_nbytes(cur), (uint64_t) tp_sh->n_expert,
+                                (uint64_t) tp_sh->n_local);
+        }
+"""
+V8_NOTE_NEW = r'''        size_t tp_off = 0;
+        if (const tp_shard * tp_sh = tp_shard_find(ggml_get_name(cur))) {
+            tp_off = tp_sh->byte_off;
+            llama_tp_shard_note(ggml_nbytes(cur), (uint64_t) tp_sh->n_expert,
+                                (uint64_t) tp_sh->n_local);
+        }
+        // E3 R4 v8: an n_ff half cannot be pointed at. The local slice of every
+        // expert is a different region of the file, so it is read and assembled
+        // here, expert by expert, and handed to whatever buffer the tensor got
+        // (host or device — tensor_set is the same call for both). The mapping
+        // path is refused on purpose: writing into the mmap would either corrupt
+        // the shared file view or fault in the half we came to avoid, so a run
+        // that reaches this point with a mapped tensor throws instead of guessing.
+        if (const tp_shard * tp_sh = tp_shard_find(ggml_get_name(cur));
+            tp_sh != nullptr && tp_sh->axis != 0) {
+            // First few tensors print their plan at WARN level: the INFO line in
+            // create_tensor is only visible with verbose logging, and "which half was
+            // asked for" has to be checkable on a run that failed.
+            static int tp_nff_seen = 0;
+            if (tp_nff_seen < 4) {  // the plan of the first shard tensors, at WARN
+                LLAMA_LOG_WARN("%s: nff %s axis=%d experts=%lld n_rows=%lld src=%zu dst=%zu "
+                               "off=%zu data=%p buffer=%p\n", __func__, ggml_get_name(cur),
+                               tp_sh->axis, (long long) tp_sh->n_expert,
+                               (long long) tp_sh->n_rows, tp_sh->src_expert_bytes,
+                               tp_sh->dst_expert_bytes, tp_sh->local_off_bytes,
+                               (void *) cur->data, (void *) cur->buffer);
+            }
+            ++tp_nff_seen;
+            for (const auto & mp : mappings) {
+                const uint8_t * mbase = (const uint8_t *) mp->addr();
+                const uint8_t * tdata = (const uint8_t *) cur->data;
+                if (tdata != nullptr && tdata >= mbase && tdata < mbase + mp->size()) {
+                    throw std::runtime_error(format(
+                        "TP nff shard: tensor '%s' lives in the mmap; this arm needs load mode "
+                        "NONE (run with --load-mode none)", ggml_get_name(cur)));
+                }
+            }
+            if (cur->data != nullptr) {
+                const auto & tp_file = files.at(weight->idx);
+                std::vector<uint8_t> tp_src(tp_sh->src_expert_bytes);
+                std::vector<uint8_t> tp_dst(tp_sh->dst_expert_bytes);
+                for (int64_t tp_e = 0; tp_e < tp_sh->n_expert; ++tp_e) {
+                    const size_t tp_base = weight->offs + (size_t) tp_e * tp_sh->src_expert_bytes;
+                    if (tp_sh->axis == 1) {
+                        tp_file->seek(tp_base + tp_sh->local_off_bytes, SEEK_SET);
+                        tp_file->read_raw(tp_dst.data(), tp_sh->dst_expert_bytes);
+                    } else {
+                        tp_file->seek(tp_base, SEEK_SET);
+                        tp_file->read_raw(tp_src.data(), tp_sh->src_expert_bytes);
+                        for (int64_t tp_r2 = 0; tp_r2 < tp_sh->n_rows; ++tp_r2) {
+                            std::memcpy(tp_dst.data() + (size_t) tp_r2 * tp_sh->row_bytes_dst,
+                                   tp_src.data() + (size_t) tp_r2 * tp_sh->row_bytes_src
+                                                 + tp_sh->local_off_bytes,
+                                   tp_sh->row_bytes_dst);
+                        }
+                    }
+                    ggml_backend_tensor_set(cur, tp_dst.data(),
+                                            (size_t) tp_e * tp_sh->dst_expert_bytes,
+                                            tp_sh->dst_expert_bytes);
+                }
+            }
+            size_done += ggml_nbytes(cur);
+            continue;
+        }
+'''
+
+V8_RANGES_OLD = """        size_t tp_range_off = 0;
+        if (const tp_shard * tp_sh = tp_shard_find(ggml_get_name(tensor))) {
+            tp_range_off = tp_sh->byte_off;
+        }
+        own_ranges.push_back({ weight->offs + tp_range_off,
+                               weight->offs + tp_range_off + ggml_nbytes(tensor) });
+"""
+V8_RANGES_NEW = """        const tp_shard * tp_sh = tp_shard_find(ggml_get_name(tensor));
+        if (tp_sh != nullptr && tp_sh->axis != 0) {
+            // E3 R4 v8: an assembled n_ff half is not backed by the file at any
+            // single range, so it contributes no mapped region at all.
+            continue;
+        }
+        size_t tp_range_off = tp_sh != nullptr ? tp_sh->byte_off : 0;
+        own_ranges.push_back({ weight->offs + tp_range_off,
+                               weight->offs + tp_range_off + ggml_nbytes(tensor) });
+"""
+
+
+def patch_v8_h(text: str) -> str:
+    """llama.h: the wider memstat plus the two new shard queries."""
+    if MARK_V8 in text:
+        return text
+    if text.count(V8_H_OLD) != 1:
+        raise SystemExit("llama.h: v8 memstat declaration matched %d times"
+                         % text.count(V8_H_OLD))
+    return text.replace(V8_H_OLD, V8_H_NEW, 1)
+
+
+def patch_v8_loader_h(text: str) -> str:
+    if MARK_V8 in text:
+        return text
+    if text.count(V8_LH_OLD) != 1:
+        raise SystemExit("llama-model-loader.h: v8 tp_shard anchor matched %d times"
+                         % text.count(V8_LH_OLD))
+    return text.replace(V8_LH_OLD, V8_LH_NEW, 1)
+
+
+def patch_v8_loader_cpp(text: str) -> str:
+    if MARK_V8 in text:
+        return text
+    if text.count(V8_KIND_TAIL) != 1:
+        raise SystemExit("llama-model-loader.cpp: v8 kind anchor matched %d times"
+                         % text.count(V8_KIND_TAIL))
+    text = text.replace(V8_KIND_TAIL, V8_KIND_TAIL_NEW, 1)
+    for old, new, what in ((V8_CREATE_OLD, V8_CREATE_NEW, "create branch"),
+                           (V8_CREATE_TAIL_OLD, V8_CREATE_TAIL_NEW, "create tail"),
+                           (V8_META_OLD, V8_META_NEW, "tensor meta"),
+                           (V8_NOTE_OLD, V8_NOTE_NEW, "read loop"),
+                           (V8_RANGES_OLD, V8_RANGES_NEW, "mapping ranges")):
+        if text.count(old) != 1:
+            raise SystemExit("llama-model-loader.cpp: v8 %s anchor matched %d times"
+                             % (what, text.count(old)))
+        text = text.replace(old, new, 1)
+    return text
+
+
 H_V6 = """
     // E3 R4 v6: expert-dim sharding. Configure this BEFORE the model is loaded —
     // the loader decides, per tensor name, whether to create the full matrix or
@@ -1353,10 +1785,11 @@ def main() -> int:
                  len(SITE_RE.findall(c)), SITES_EXPECTED,
                  c.count("tp_moe ? tp_"), c.count("TP_MOE_DIFF"),
                  c.count("llama_tp_shard_ids_cb"), c.count("i1*a->nb[1]")))
-        print("src/llama-model-loader.h   : shard=%s" % ("tp_shard_find" in lht))
-        print("src/llama-model-loader.cpp : shard=%s reads=%d note=%s"
+        print("src/llama-model-loader.h   : shard=%s nff=%s" % ("tp_shard_find" in lht,
+                                                                "n_dim_local" in lht))
+        print("src/llama-model-loader.cpp : shard=%s reads=%d note=%s nff=%s"
               % ("tp_is_expert_weight" in lct, lct.count("tp_off"),
-                 "llama_tp_shard_note" in lct))
+                 "llama_tp_shard_note" in lct, "tp_expert_weight_kind" in lct))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)
@@ -1380,7 +1813,10 @@ def main() -> int:
     h1, g1, c1 = patch_h(h0), patch_gh(g0), patch_gc(c0)
     c1 = patch_v6_gc(c1)
     c1 = patch_v7_gc(c1)
+    c1 = patch_v8_gc(c1)
+    h1 = patch_v8_h(h1)
     lh1, lc1 = patch_v6_loader_h(lh0), patch_v6_loader_cpp(lc0)
+    lh1, lc1 = patch_v8_loader_h(lh1), patch_v8_loader_cpp(lc1)
 
     pairs = (("include/llama.h", h0, h1),
              ("src/llama-graph.h", g0, g1),

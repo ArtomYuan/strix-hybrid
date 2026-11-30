@@ -116,6 +116,15 @@ struct Args {
     // v6: load only this rank's half of the expert weights (needs --tp-world > 1
     // and a fork patched with apply_tp.py v6).
     int tp_shard_experts = 0;
+    // v8: the same configuration point, other axis. --tp-shard-nff 1 asks the
+    // loader for this rank's half of every expert matrix's *intermediate*
+    // dimension instead of half of the experts, so one arm gets both what v4 was
+    // buying (half the expert arithmetic per rank) and what v6 was buying (half
+    // the resident expert bytes). It needs the load mode NONE: an n_ff half is not
+    // a contiguous file range, so the loader assembles it per expert and the mmap
+    // path cannot back it.
+    int tp_shard_nff = 0;
+    std::string load_mode = "auto";
     // Pay the first collective's cost before the graph instead of inside it. The
     // first call after model load measured 17-93 ms (round 23) against a 100 ms
     // dead-rail deadline, and 3 of 15 two-rank runs aborted on it. The warm-up is
@@ -182,6 +191,12 @@ void usage(const char * argv0) {
         "                      expert weights (memory axis; ids are remapped)\n"
         "                      (default 0). One collective per MoE layer, and the\n"
         "                      answer is no longer bit-exact against the reference\n"
+        "  --tp-shard-nff 0|1  R4 v8: load only this rank's half of every expert\n"
+        "                      matrix's intermediate dimension (memory AND arithmetic\n"
+        "                      axis; the tensors are the v4 views, materialised).\n"
+        "                      Forces --load-mode none unless told otherwise\n"
+        "  --load-mode M       auto|none|mmap|mlock|direct (default auto). An n_ff\n"
+        "                      shard needs none: its half is not a file range\n"
         "  --tp-warmup N       0 disables the pre-graph warm-up collective (default 1)\n"
         "  --tp-warmup-poll-ms N  deadline for the warm-up only (default 500)\n"
         "  --tp-wait-log FILE  one line per collective: step seq tag bytes us\n"
@@ -279,6 +294,25 @@ Args parse(int argc, char ** argv) {
             if (a.tp_shard_experts != 0 && a.tp_shard_experts != 1) {
                 std::fprintf(stderr, "%s: --tp-shard-experts wants 0 or 1, got %d\n",
                              argv[0], a.tp_shard_experts);
+                a.show_help = true;
+            }
+        }
+        else if (k == "--tp-shard-nff" && need_value(i, argc, argv[0])) {
+            a.tp_shard_nff = std::stoi(next());
+            if (a.tp_shard_nff != 0 && a.tp_shard_nff != 1) {
+                std::fprintf(stderr, "%s: --tp-shard-nff wants 0 or 1, got %d\n",
+                             argv[0], a.tp_shard_nff);
+                a.show_help = true;
+            }
+        }
+        else if (k == "--load-mode" && need_value(i, argc, argv[0])) {
+            a.load_mode = next();
+            static const char * modes[] = { "auto", "none", "mmap", "mlock", "direct" };
+            bool known = false;
+            for (const char * m : modes) { known = known || a.load_mode == m; }
+            if (!known) {
+                std::fprintf(stderr, "%s: --load-mode wants auto|none|mmap|mlock|direct, got %s\n",
+                             argv[0], a.load_mode.c_str());
                 a.show_help = true;
             }
         }
@@ -659,12 +693,24 @@ int main(int argc, char ** argv) {
     vramstat("before_load");
 
     // v6 has to be configured before the load: the loader decides per tensor
-    // whether to create the full expert matrix or only this rank's half.
+    // whether to create the full expert matrix or only this rank's half. v8 reuses
+    // the same call with mode 2, which means "half of every expert along n_ff".
     llama_tp_shard_configure(tp_on ? a.tp_world : 1, a.tp_rank,
-                             tp_on ? a.tp_shard_experts : 0);
+                             tp_on ? (a.tp_shard_nff ? 2 : a.tp_shard_experts) : 0);
 
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = a.ngl;
+    // The load mode is part of the arm, not a hidden default: an n_ff shard has to
+    // assemble its half, so the mmap path cannot back it and the loader refuses
+    // (throws) rather than silently writing into a mapping. Only auto is upgraded;
+    // an explicit --load-mode is obeyed and the refusal becomes the error.
+    if (a.load_mode == "auto" && a.tp_shard_nff) {
+        mp.load_mode = LLAMA_LOAD_MODE_NONE;
+        std::printf("LOAD_MODE none (forced by --tp-shard-nff)\n");
+    } else {
+        mp.load_mode = llama_load_mode_from_str(a.load_mode.c_str());
+    }
+    std::printf("LOAD_MODE_PARAM %s\n", llama_load_mode_name(mp.load_mode));
 
     llama_model * model = llama_model_load_from_file(a.model.c_str(), mp);
     if (!model) {
@@ -968,17 +1014,23 @@ int main(int argc, char ** argv) {
         // shape and re-executes it, so a value of 32 with 16 MoE layers means the
         // prompt and decode shapes were both built.
         uint64_t st_wload = 0, st_shard_t = 0, st_nexp = 0, st_nlocal = 0;
-        llama_tp_memstat(&st_wload, &st_shard_t, &st_nexp, &st_nlocal);
+        uint64_t st_ffn_local = 0, st_ffn_total = 0;
+        int st_axis = 0;
+        llama_tp_memstat(&st_wload, &st_shard_t, &st_nexp, &st_nlocal,
+                         &st_ffn_local, &st_ffn_total, &st_axis);
         std::printf("TP_MOESTAT moe_sliced=%llu moe_skipped=%llu moe_layers=%llu moe=%d "
                     "calls=%llu calls_per_graph=%.2f sharded_tensors=%llu "
-                    "weights_bytes_loaded=%llu experts_total=%llu experts_local=%llu\n",
+                    "weights_bytes_loaded=%llu experts_total=%llu experts_local=%llu "
+                    "shard_axis=%d nff_shard=%d ffn_local=%llu ffn_total=%llu\n",
                     (unsigned long long) st_moe_sliced, (unsigned long long) st_moe_skipped,
                     (unsigned long long) (st_moe_sliced + st_moe_skipped), a.tp_moe,
                     (unsigned long long) g_comm.calls,
                     (step_ms.size() + 1) > 0
                         ? (double) g_comm.calls / (double) (step_ms.size() + 1) : 0.0,
                     (unsigned long long) st_shard_t, (unsigned long long) st_wload,
-                    (unsigned long long) st_nexp, (unsigned long long) st_nlocal);
+                    (unsigned long long) st_nexp, (unsigned long long) st_nlocal,
+                    st_axis, a.tp_shard_nff,
+                    (unsigned long long) st_ffn_local, (unsigned long long) st_ffn_total);
         if (g_comm.wait_log != nullptr) {
             std::fclose(g_comm.wait_log);
             g_comm.wait_log = nullptr;
