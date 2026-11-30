@@ -96,6 +96,13 @@ struct Args {
     //                byte accounting and the numbers can be compared on one binary.
     //   allgather -> real gather: own block on the wire, half the bytes.
     std::string tp_comm = "auto";
+    // Which layers are sliced at all (round 28). 1 = every layer (rounds 23-27),
+    // K > 1 = only blocks whose index is a multiple of K, 0 = no layer. A skipped
+    // layer is the unsliced projection on both ranks: bit-identical to the
+    // reference and no collective, so the number of graph collectives per token
+    // becomes an input axis. The point is to measure what one graph-side
+    // collective costs a token — the slope of ms/token against calls/graph.
+    int tp_stride = 1;
     // Pay the first collective's cost before the graph instead of inside it. The
     // first call after model load measured 17-93 ms (round 23) against a 100 ms
     // dead-rail deadline, and 3 of 15 two-rank runs aborted on it. The warm-up is
@@ -155,6 +162,8 @@ void usage(const char * argv0) {
         "  --tp-comm auto|allreduce|allgather\n"
         "                      how the slice is made whole (default auto: output\n"
         "                      channels gather, input rows sum)\n"
+        "  --tp-stride K       slice only every K-th layer (default 1 = every layer,\n"
+        "                      0 = none: transport up, no traffic in the graph)\n"
         "  --tp-warmup N       0 disables the pre-graph warm-up collective (default 1)\n"
         "  --tp-warmup-poll-ms N  deadline for the warm-up only (default 500)\n"
         "  --tp-wait-log FILE  one line per collective: step seq tag bytes us\n"
@@ -229,6 +238,14 @@ Args parse(int argc, char ** argv) {
             if (a.tp_comm != "auto" && a.tp_comm != "allreduce" && a.tp_comm != "allgather") {
                 std::fprintf(stderr, "%s: --tp-comm wants auto, allreduce or allgather, got %s\n",
                              argv[0], a.tp_comm.c_str());
+                a.show_help = true;
+            }
+        }
+        else if (k == "--tp-stride" && need_value(i, argc, argv[0])) {
+            a.tp_stride = std::stoi(next());
+            if (a.tp_stride < 0) {
+                std::fprintf(stderr, "%s: --tp-stride wants K >= 0, got %d\n",
+                             argv[0], a.tp_stride);
                 a.show_help = true;
             }
         }
@@ -481,9 +498,9 @@ int main(int argc, char ** argv) {
                     a.tp_world, a.tp_rank, a.tp_role.c_str(), rs.rails_up(),
                     rs.buf_len >> 20, (unsigned long long) (rs.poll_slice_ns / 1000ull),
                     a.tp_no_comm ? 1 : 0, hooks);
-        std::printf("TP_SPLIT axis=%s no_slice=%d comm=%s gather=%d warmup=%d\n",
+        std::printf("TP_SPLIT axis=%s no_slice=%d comm=%s gather=%d warmup=%d stride=%d\n",
                     a.tp_split.c_str(), a.tp_no_slice ? 1 : 0, a.tp_comm.c_str(),
-                    g_tp_gather ? 1 : 0, a.tp_warmup);
+                    g_tp_gather ? 1 : 0, a.tp_warmup, a.tp_stride);
         if (!a.tp_wait_log.empty()) {
             // Unbuffered on purpose: a run that dies on a rail deadline still has to
             // leave the calls it made, otherwise the interesting run is the one with
@@ -548,7 +565,7 @@ int main(int argc, char ** argv) {
     // "the pipe disturbs the numbers" from "the split changes the arithmetic".
     const int tp_cfg_world = a.tp_no_slice ? 1 : a.tp_world;
     const int tp_cfg_mode = (a.tp_split == "output") ? 1 : 0;
-    llama_tp_configure(tp_cfg_world, a.tp_rank, a.tp_no_comm, tp_cfg_mode,
+    llama_tp_configure(tp_cfg_world, a.tp_rank, a.tp_no_comm, tp_cfg_mode, a.tp_stride,
                        tp_on ? tp_collective : nullptr,
                        tp_on ? &g_comm : nullptr);
 
@@ -779,6 +796,21 @@ int main(int argc, char ** argv) {
                     "coll_us_max=%lld prompt_graph_us=%lld\n",
                     (long long) nb_decode, (long long) nb_min, (long long) nb_p50,
                     (long long) nb_max, (long long) nb_prompt);
+        // What the graph decided, counted where the decision is made (round 28).
+        // calls/graph from the transport says how many collectives ran; this says
+        // how many layers were left whole. Read it as *build-time* decisions: the
+        // context builds one graph per shape (prompt, then decode) and re-executes
+        // it, so with 16 layers `sliced + skipped` is 32 here while `calls` is
+        // 256 — two shape builds times sixteen layers, sixteen executions of
+        // sixteen nodes. The two numbers answering different questions is exactly
+        // why both are printed.
+        uint64_t st_sliced = 0, st_skipped = 0;
+        llama_tp_stats(&st_sliced, &st_skipped);
+        std::printf("TP_GRAPHSTAT sliced=%llu skipped=%llu layers=%llu stride=%d "
+                    "calls=%llu bytes=%llu\n",
+                    (unsigned long long) st_sliced, (unsigned long long) st_skipped,
+                    (unsigned long long) (st_sliced + st_skipped), a.tp_stride,
+                    (unsigned long long) g_comm.calls, (unsigned long long) g_comm.bytes);
         if (g_comm.wait_log != nullptr) {
             std::fclose(g_comm.wait_log);
             g_comm.wait_log = nullptr;

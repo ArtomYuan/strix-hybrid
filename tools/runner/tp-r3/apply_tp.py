@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply (or check/revert) the R3 tensor-parallel patch to a llama.cpp tree.  v2.
+"""Apply (or check/revert) the R3 tensor-parallel patch to a llama.cpp tree.  v3.
 
 What it does — nothing else:
 
@@ -31,6 +31,31 @@ Two split axes, because they are not numerically equivalent:
                         expressed as a *masked* AllReduce (this rank's block in
                         place, zeros elsewhere; x + 0 == x), which keeps one
                         collective operator in the graph.
+
+v3 (round 28) adds one knob and two counters, and nothing else:
+
+  stride  slice only every `stride`-th layer (il % stride == 0). A skipped layer
+          is the plain build_lora_mm() on both ranks — bit-identical to the
+          single-machine projection — and issues no collective. stride 1 is
+          rounds 23-27 behaviour; stride 0 slices nothing at all while the hook
+          stays installed, which is the control "transport up, graph carries
+          nothing" and must reproduce the reference exactly.
+
+          Why this is worth a knob: rounds 24-27 closed R3's arithmetic to
+          "16 round trips x per-node cost", and measured the per-node cost at
+          ~135 us against a 16 us bare-loop floor, without ever measuring what
+          one *graph-side* collective adds to a token's wall clock. Varying
+          `stride` turns the number of graph collectives into an input axis:
+          the slope of ms/token against calls/graph is that cost, measured on
+          the same binary and the same graph. It also states the break-even for
+          any later split (R4): an extra collective per layer is worth adding
+          only if it buys more compute than that slope.
+
+  stats   llama_tp_stats() exports the per-process counters the graph bumps:
+          `sliced` (layer split + collective issued) and `skipped` (layer left
+          whole). Every round so far could only report calls/graph from the
+          transport's side, which cannot distinguish "the layer did not
+          communicate" from "the collective did not run".
 
 Why a hook instead of calling the transport here: libllama must not depend on
 tools/roce (ADR-0018 §0.5: the transport is the runner's). The graph asks for a
@@ -65,6 +90,8 @@ import sys
 MARK_HDR = "llama_tp_configure"
 MARK_GRAPH = "build_attn_out_tp"
 MARK_V2 = "E3 R3 v2"
+MARK_V3 = "E3 R3 v3"
+MARK_STRIDE = "int                       stride,"
 
 ANCHOR_H = "            ggml_opt_epoch_callback   callback_eval);\n"
 H_INSERT = """
@@ -83,6 +110,9 @@ H_INSERT = """
     //          AllReduce(SUM) of partial sums;
     // mode 1 = slice the output channels (hidden-dim heads), collective is an
     //          AllGather, which reproduces the unsliced projection bit for bit.
+    // stride = slice only every stride-th layer (il % stride == 0); 1 = every
+    //          layer, 0 = no layer at all (transport up, nothing on the wire).
+    //          Skipped layers are the unsliced projection on both ranks.
     // no_comm = negative control: slice the projection but do not communicate,
     // so the answer must come out wrong.
     LLAMA_API void llama_tp_configure(
@@ -90,8 +120,14 @@ H_INSERT = """
             int                       rank,
             bool                      no_comm,
             int                       mode,
+            int                       stride,
             llama_tp_allreduce_fn     fn,
             void                    * user);
+
+    // What the graph did, counted where the decision is made: `sliced` layers
+    // issued a collective, `skipped` layers stayed whole (no wire traffic).
+    // Either pointer may be null. Both are per process and cumulative.
+    LLAMA_API void llama_tp_stats(uint64_t * sliced, uint64_t * skipped);
 """
 
 ANCHOR_GH = """    ggml_tensor * build_lora_mm(
@@ -112,13 +148,22 @@ GH_INSERT = """
 """
 
 ANCHOR_GC_INC = "#include <unordered_set>\n"
-GC_HOOK = r'''
-// ─── E3 R3 v2: tensor-parallel hook state ────────────────────────────────────
+# <cstdint> is added explicitly because the counters below are declared
+# `uint64_t` at namespace scope right here — a transitive include would make the
+# build depend on an unrelated header, which is exactly the class of thing that
+# breaks silently on a compiler update.
+GC_HOOK = r'''#include <cstdint>
+// ─── E3 R3 v3: tensor-parallel hook state ────────────────────────────────────
 // Two split axes, see apply_tp.py:
 //   mode 0  input rows  = head blocks of the attention output  -> AllReduce(SUM)
 //   mode 1  output rows = head blocks of the hidden dimension  -> AllGather
 // Only mode 1 is bit-exact against the unsliced projection, because it keeps
 // every dot product's accumulation intact; mode 0 re-associates each dot.
+//
+// v3 adds `stride`: slice only layers whose index is a multiple of it. A skipped
+// layer runs the unsliced projection on both ranks — the single-machine result,
+// bit for bit — and puts nothing on the wire. That makes the number of
+// graph-side collectives an input axis instead of a constant.
 //
 // Numbers this is NOT allowed to hide: `no_comm` keeps the slice and drops the
 // collective. The result is then wrong on purpose, which is the only way to tell
@@ -128,6 +173,7 @@ struct llama_tp_state {
     int                   rank    = 0;
     bool                  no_comm = false;
     int                   mode    = 0;      // 0 = input rows + AllReduce, 1 = output rows + AllGather
+    int                   stride  = 1;      // slice il % stride == 0; 0 = no layer at all
     bool                  debug   = false;  // TP_DEBUG=1: also compute the unsliced product and report the gap
     llama_tp_allreduce_fn fn      = nullptr;
     void                * user    = nullptr;
@@ -135,18 +181,31 @@ struct llama_tp_state {
 
 static llama_tp_state g_tp;
 
-void llama_tp_configure(int world, int rank, bool no_comm, int mode,
+// v3 counters. Bumped where the slice decision is made, so "this layer did not
+// communicate" is a reported number and not an inference from call totals.
+static uint64_t g_tp_sliced  = 0;
+static uint64_t g_tp_skipped = 0;
+
+void llama_tp_configure(int world, int rank, bool no_comm, int mode, int stride,
                         llama_tp_allreduce_fn fn, void * user) {
     g_tp.world   = world;
     g_tp.rank    = rank;
     g_tp.no_comm = no_comm;
     g_tp.mode    = mode;
+    g_tp.stride  = stride;
     g_tp.fn      = fn;
     g_tp.user    = user;
     g_tp.debug   = std::getenv("TP_DEBUG") != nullptr;
-    LLAMA_LOG_INFO("%s: TP world=%d rank=%d mode=%d no_comm=%d debug=%d hook=%s\n",
-                   __func__, world, rank, mode, (int) no_comm, (int) g_tp.debug,
+    g_tp_sliced  = 0;
+    g_tp_skipped = 0;
+    LLAMA_LOG_INFO("%s: TP world=%d rank=%d mode=%d stride=%d no_comm=%d debug=%d hook=%s\n",
+                   __func__, world, rank, mode, stride, (int) no_comm, (int) g_tp.debug,
                    fn ? "set" : "null");
+}
+
+void llama_tp_stats(uint64_t * sliced, uint64_t * skipped) {
+    if (sliced  != nullptr) { *sliced  = g_tp_sliced;  }
+    if (skipped != nullptr) { *skipped = g_tp_skipped; }
 }
 
 // The collective keeps the tag pointer for as long as the graph can execute, so
@@ -243,6 +302,17 @@ GC_IMPL = '''ggml_tensor * llm_graph_context::build_attn_out_tp(
         return build_lora_mm(wo, cur, wo_s);
     }
     const int64_t n_embd_hd = n_in / n_head;
+
+    // ── v3: stride. Slice only every `stride`-th layer ────────────────────────
+    // An unsliced layer is build_lora_mm() on both ranks: same weights, same
+    // inputs, same kernel, so it equals the single-machine projection bit for
+    // bit — and the graph issues no collective for it. stride 0 slices nothing
+    // (the control that must equal the reference exactly).
+    if (g_tp.stride < 1 || (il >= 0 && (il % g_tp.stride) != 0)) {
+        ++g_tp_skipped;
+        return build_lora_mm(wo, cur, wo_s);
+    }
+    ++g_tp_sliced;
 
     // ── mode 1: split the OUTPUT channels (hidden-dim heads), gather ──────────
     // Every output channel is computed by exactly one rank, from all n_in inputs,
@@ -353,10 +423,10 @@ def sha(text: str) -> str:
 
 
 def patch_h(text: str) -> str:
-    if "int                       mode," in text and MARK_HDR in text:
+    if MARK_STRIDE in text and MARK_HDR in text:
         return text
     if MARK_HDR in text:
-        raise SystemExit("llama.h already carries the v1 hook (no mode argument); "
+        raise SystemExit("llama.h already carries an older hook (no stride argument); "
                          "run `revert` first, then apply")
     if text.count(ANCHOR_H) != 1:
         raise SystemExit("llama.h: anchor matched %d times, refusing to guess"
@@ -374,12 +444,13 @@ def patch_gh(text: str) -> str:
 
 
 def patch_gc(text: str) -> str:
-    v2 = MARK_V2 in text and "g_tp.mode" in text and "ggml_concat(ctx0, padded" in text
-    if v2:
+    v3 = (MARK_V3 in text and "g_tp.stride" in text and "g_tp_sliced" in text
+          and "ggml_concat(ctx0, padded" in text)
+    if v3:
         return text
     if "struct llama_tp_state" in text:
-        raise SystemExit("llama-graph.cpp already carries the v1 patch; "
-                         "run `revert` first, then apply")
+        raise SystemExit("llama-graph.cpp already carries an older TP patch "
+                         "(v1 or v2); run `revert` first, then apply")
     if MARK_GRAPH not in text:
         if text.count(ANCHOR_GC_INC) != 1:
             raise SystemExit("llama-graph.cpp: include anchor matched %d times"
@@ -413,12 +484,12 @@ def main() -> int:
 
     if a.mode == "check":
         h, g, c = read(hp), read(gh), read(gc)
-        print("include/llama.h     : hook=%s mode_arg=%s"
-              % (MARK_HDR in h, "int                       mode," in h))
+        print("include/llama.h     : hook=%s stride_arg=%s stats=%s"
+              % (MARK_HDR in h, MARK_STRIDE in h, "llama_tp_stats" in h))
         print("src/llama-graph.h   : decl=%s" % (MARK_GRAPH in g))
-        print("src/llama-graph.cpp : hook=%s impl=%s v2=%s sites=%d/%d"
+        print("src/llama-graph.cpp : hook=%s impl=%s v3=%s sites=%d/%d"
               % (MARK_GRAPH in c, "struct llama_tp_state" in c,
-                 MARK_V2 in c and "g_tp.mode" in c, len(SITE_RE.findall(c)), SITES_EXPECTED))
+                 MARK_V3 in c and "g_tp.stride" in c, len(SITE_RE.findall(c)), SITES_EXPECTED))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)

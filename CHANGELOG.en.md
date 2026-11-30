@@ -7,6 +7,37 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- **`--tp-stride`: the count of per-token synchronisations becomes an input axis, and the price of one graph-side
+  collective is measured**: `apply_tp.py` v3 adds `stride` to `llama_tp_configure()`, and
+  `build_attn_out_tp()` decides *before* splitting (a layer with `il % stride != 0`, or any layer when
+  `stride < 1`, runs the plain `build_lora_mm()` on both ranks — the single-machine projection **bit for bit** —
+  and the graph contains no collective node for it); a new `llama_tp_stats()` exports the **build-time**
+  `sliced` / `skipped` counters, driven by `runner --tp-stride K` and reported on `TP_GRAPHSTAT`. The counters
+  also showed that this context **builds one graph per shape and re-executes it**
+  (`sliced+skipped = 2 shapes x 16 layers = 32`, while `calls = 16 executions x 16 nodes = 256`); the first
+  version of the line tried to read the difference as "the one warm-up call" and printed `warm_calls=224`, which
+  was wrong and was removed before any timing leg ran. Both ends repatched (`revert` to the pre-patch trio, then
+  `apply` v3) and rebuilt: **`libllama d11fa4318d43a79e` on both ends**, `runner 196563b9c3c5a0e2` (163,104 B)
+  byte-identical; `libggml-hip` was not rebuilt and is **still two binaries** (`2bcee880…` 83,676,560 B /
+  `38fad2dd…` 83,676,304 B). Measured (olMoE q4_k_m, `--ngl 0`, `-n 16` greedy, 16 threads, `ROCE_RX_DEPTH=2`;
+  5 reference legs, 10 legs per arm; median over legs of each leg's p50, ms/token): reference **7.671**,
+  stride 0 **7.671**, stride 1 **8.321**, stride 2 8.229, stride 4 7.721; p99 medians
+  8.304 / 9.047 / 10.064 / 9.214 / 8.909; tok/s medians 129.25 / 125.11 / 120.15 / 122.33 / 123.88.
+  So **one graph-side collective costs ~40 µs on the critical path** (stride 1 - stride 0 =
+  **+0.649 ms over 16 collectives**; quartile to quartile only 13 µs, hence the 13–41 µs bracket), and
+  **stride 0 is indistinguishable from the single machine with byte-identical logits** — so R3's entire
+  wall-clock cost is the collectives themselves and the slice-plus-mask construction costs nothing. Pairing the
+  two ranks' wait logs (3–4 legs per stride, node cost = max of the two) gives per-graph decode sums with
+  medians of 650 / 290 / 192 µs per token, the same order as the +0.649 ms: **the waiting is not hidden by
+  compute**. Forty legs reproduce ids `48ed5e045be53d2f` with `RANKS_AGREE=1`, `RANK_LOGITS_BITWISE=1`,
+  `REF_VS_CLI_BITWISE=1`; the negative control (`--tp-no-comm`) still has to be wrong and is: rank 0 all `616`
+  (`0488b09024c2de03`) against `d0b79eb00cfab0b2`, `RANKS_AGREE=0`, `calls=0`. **One self-falsification kept on
+  record**: the first stride-2 wait leg measured 90 µs per node and a 728 µs per-graph sum (half the nodes, the
+  same total), which reads as "the wait is conserved, so removing collectives buys nothing"; two repeats
+  (22 / 25 µs, 178 / 187 µs) did not reproduce it and that reading is withdrawn. R4's budget follows: one extra
+  collective per layer costs ~40 µs, while halving the MoE across two ranks is worth ~150 µs per layer
+  (arithmetic: 7,671 µs / 16 layers ~ 480 µs per layer) — enough margin, unlike R3, whose 6.2%-of-MAC `wo` slice
+  can never repay 16 x 40 µs
 - **A preposted receive ring (`ROCE_RX_DEPTH`, default 1 = old behaviour) and a floor probe (`--tp-probe`)**:
   `tools/roce` now posts `depth` RECVs per live rail after `handshake()`/`recover()` (slots at
   `buf_len/2 + slot*slot_bytes`); `exchange2()` consumes one slot, copies it to the caller's `off_recv`, and

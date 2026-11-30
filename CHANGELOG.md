@@ -7,6 +7,28 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **`--tp-stride`：把「每 token 16 次同步」变成输入轴，并量出一次图侧集合算子的价**：`apply_tp.py` v3 给
+  `llama_tp_configure()` 加 `stride`，`build_attn_out_tp()` 在切分之前先决定这一层跳不跳（`il % stride != 0`
+  或 `stride < 1` 时整层不切——两端各算一次完整投影，与单机**逐位相同**，图里也没有集合算子节点），
+  并新增 `llama_tp_stats()` 导出**构建期**的 `sliced` / `skipped`；`runner --tp-stride K` 驱动、`TP_GRAPHSTAT` 报告。
+  计数器顺带证明这个上下文**每种形状只建一次图**（`sliced+skipped = 2 形状 × 16 层 = 32`，而
+  `calls = 16 次执行 × 16 节点 = 256`）——第一版打印想用两者之差当「预热那一次」并打出 `warm_calls=224`，是错的，
+  在计时腿开始前已删掉。两端重新打补丁（先 `revert` 到补丁前、再 `apply` v3）并重建：
+  **`libllama d11fa4318d43a79e` 两端相同**、`runner 196563b9c3c5a0e2`（163,104 B）两端逐字节相同；
+  `libggml-hip` 未重建，**仍是两份二进制**（`2bcee880…` 83,676,560 B / `38fad2dd…` 83,676,304 B）。
+  实测（olMoE q4_k_m、`--ngl 0`、`-n 16` 贪心、16 线程、`ROCE_RX_DEPTH=2`；参考 5 腿、其余每臂 10 腿，
+  每腿 p50 的跨腿中位，ms/token）：参考 **7.671**、stride 0 **7.671**、stride 1 **8.321**、stride 2 8.229、
+  stride 4 7.721；p99 中位 8.304 / 9.047 / 10.064 / 9.214 / 8.909；tok/s 中位 129.25 / 125.11 / 120.15 / 122.33 / 123.88。
+  ⇒ **一次图侧集合算子的关键路径价 ≈ 40 µs**（stride 1 − stride 0 = **+0.649 ms / 16 次**；下四分位口径 13 µs，
+  故区间 13–41 µs）；**stride 0 与单机无法区分、logits 逐字节相同** ⇒ R3 的全部墙钟代价就在这些集合算子上，
+  切片+掩码的图侧构造 ≈ 0。配对（每档 3–4 腿，节点成本取两端较大值）decode 图等待合计中位 650 / 290 / 192 µs，
+  与 +0.649 ms 同量级 ⇒ **这份等待没有被算力掩盖**。40 条腿 ids 全 `48ed5e045be53d2f`、`RANKS_AGREE=1`、
+  `RANK_LOGITS_BITWISE=1`、`REF_VS_CLI_BITWISE=1`；负向对照（`--tp-no-comm`）仍必须错且确实错：
+  A 全 `616`（`0488b09024c2de03`）/B `d0b79eb00cfab0b2`、`RANKS_AGREE=0`、`calls=0`。
+  **一条留档的自我否证**：第一条 stride 2 配对腿给出 90 µs/节点、图合计 728 µs（节点减半而总等待不变），
+  读起来像「等待守恒、减少次数无用」；两次重复（22/25 µs、178/187 µs）不复现，该读法撤回。
+  R4 的预算因此可算：每层多一次集合 ≈ 40 µs，而两端各算一半 MoE 可省 ~150 µs/层量级（算术：7,671 µs / 16 层 ≈ 480 µs/层）
+  ——margin 足够，与 R3（只切 6.2% 的 `wo`，永远还不回 16 × 40 µs）相反
 - **预投递接收环（`ROCE_RX_DEPTH`，默认 1 = 旧行为）与地板探针（`--tp-probe`）**：`tools/roce` 在
   `handshake()`/`recover()` 之后给每个在线的 rail 预挂 `depth` 个 RECV（槽在 `buf_len/2 + slot*slot_bytes`），
   `exchange2()` 消费一个槽、拷到调用方的 `off_recv`、返回前把该槽补挂，于是对端迟到时总有一个 RECV 挂着。

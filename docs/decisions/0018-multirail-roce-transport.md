@@ -1432,3 +1432,81 @@ negative control with the ring on (`--tp-no-comm`) still returns all-`616` on ra
 in what order they are summed, so bit-exactness was the expected outcome — this is its regression, not new
 evidence for it. Fork untouched (`libllama d9aa537649f19ccc`); `libggml-hip` is still two binaries
 (`2bcee8809ad3b5c6` 83,676,560 B vs `38fad2dda36a2d9e` 83,676,304 B).
+
+## Addendum 24 — one graph-side collective costs ~40 µs on the median, and the wait is not hidden (2026-11-30, round 28)
+
+**1. The fork in the road needed a price that nobody had measured.** Addendum 23 closed R3's speed line as a
+negative and pointed at "16 synchronisations per token" — but from round 24 on the *count* was a constant (16
+layers, one collective each), so the cost of **one** graph-side collective had never been measured. Without it,
+"fewer round trips" and "a cheaper round trip" cannot be ranked, and R4 has no budget to design against.
+
+**2. `--tp-stride K`: the count becomes an input axis.** `apply_tp.py` v3 adds `stride` to
+`llama_tp_configure()` and `build_attn_out_tp()` decides *before* splitting: a layer with
+`il % stride != 0` (or any layer when `stride < 1`) runs the plain `build_lora_mm()` on both ranks — the
+single-machine projection bit for bit — and the graph contains no collective node for it. `stride 1` is rounds
+23–27, `stride 0` is "transport up, nothing on the wire". A second export, `llama_tp_stats()`, reports the
+build-time counters `sliced` / `skipped`, so "this layer did not communicate" is a printed number instead of an
+inference from call totals; `runner --tp-stride` drives it and prints `TP_GRAPHSTAT`.
+
+**3. Wiring the counters exposed how the runtime reuses graphs.** The first print showed
+`sliced=32 skipped=0 calls=256` at `stride 1`. That is not a counting bug: the context **builds one graph per
+shape** (prompt, then decode) and re-executes it, so 16 layers x 2 shapes = 32 build-time decisions while
+16 nodes x 16 executions = 256 wire calls. `stride 2` gives `sliced=16 skipped=16 calls=128`, which pins the
+reading. The first version of the line tried to derive "the one warm-up call" from `calls - sliced` and printed
+`warm_calls=224`; it was wrong, was removed before any timing leg ran, and the line now prints only `calls` and
+`bytes`.
+
+**4. Both ends rebuilt; the build bases are still aligned.** The fork is repatched on both boxes by
+`revert` (from the applier's own backup of the pre-patch trio) followed by `apply` v3 — no textual surgery on the
+previous version. `libllama` becomes `d11fa4318d43a79e` and is **identical on both ends**; `runner` is
+`196563b9c3c5a0e2` (163,104 B), also identical. `libggml-hip` was not rebuilt and is still two binaries
+(`2bcee8809ad3b5c6` 83,676,560 B vs `38fad2dda36a2d9e` 83,676,304 B).
+
+**5. Correctness is not the variable.** Forty legs plus the controls all reproduce ids `48ed5e045be53d2f` with
+`RANKS_AGREE=1`, `RANK_LOGITS_BITWISE=1`, `REF_VS_CLI_BITWISE=1`. `stride 0` is the strongest control this line
+has had: transport up, hook installed, **zero collectives in the graph**, and logits byte-identical to the
+`world=1` reference — which is also the proof that a skipped layer is a complete projection and not a silently
+partial one. The negative control (`--tp-no-comm`, stride 1) still has to be wrong and is: rank 0 all `616`
+(`0488b09024c2de03`) against rank 1 `d0b79eb00cfab0b2`, `RANKS_AGREE=0`, `COMM_OPS calls=0`.
+
+**6. The ladder, 10 legs per arm** (olMoE `q4_k_m`, `--ngl 0`, `-n 16` greedy, 16 threads, `ROCE_MIN_RNR=1`,
+`ROCE_RX_DEPTH=2`), per-leg p50 in ms/token:
+
+| arm | n | p50 median | min | p25 | p75 | p99 median | tok/s median | collectives/run |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|
+| reference (world=1) | 5 | **7.671** | 7.653 | 7.670 | 7.687 | 8.304 | 129.25 | 0 |
+| stride 0 | 10 | **7.671** | 7.584 | 7.638 | 8.361 | 9.047 | 125.11 | 0 |
+| stride 1 | 10 | **8.321** | 7.783 | 7.852 | 8.807 | 10.064 | 120.15 | 256 |
+| stride 2 | 10 | 8.229 | 7.699 | 7.750 | 8.551 | 9.214 | 122.33 | 128 |
+| stride 4 | 10 | 7.721 | 7.692 | 7.709 | 8.573 | 8.909 | 123.88 | 64 |
+
+Three readings. (a) `stride 0` is indistinguishable from the single machine (same median, lower quartile even
+faster), so the slice-plus-mask graph construction costs nothing and **R3's entire wall-clock cost is the
+collectives**. (b) `stride 1 - stride 0` is **+0.649 ms/token over 16 collectives = 40.6 µs each** at the median;
+quartile to quartile it is only +0.214 ms (7.638 -> 7.852, i.e. 13 µs each), so the honest bracket is **13–41 µs
+per collective**. (c) `stride 2` (+0.557 ms) and `stride 4` (+0.050 ms) do not order themselves against each
+other — the quartile spreads are ±0.8 ms — so the count axis is only resolvable at its ends.
+
+**7. The price matches the paired wait, i.e. it is not hidden by compute.** Pairing both ranks' wait logs
+(`r27_pair.py`, unchanged; node cost = max of the two ranks) over three to four legs per stride gives per-graph
+decode sums with medians of ~650 / ~290 / ~192 µs per token for stride 1 / 2 / 4, and per-node maxima of
+22–105 µs. The stride-1 total is the same order as the +0.649 ms the ladder attributes to the collectives:
+nearly all of the waiting lands on the median, which is what round 27 could only infer.
+
+**8. Self-falsification: "the waiting time is conserved" was one leg, and it did not reproduce.** The first
+stride-2 wait leg measured 90 µs per node and a per-graph sum of 728 µs — half the nodes, the same total —
+which reads as "the wait is set by how far the ranks have drifted since the last rendezvous, so removing
+collectives buys nothing". Two repeats gave 22 µs / 178 µs and 25 µs / 187 µs. The conserved-wait reading is
+withdrawn: the total falls roughly with the count, and stride 2 versus 4 is not separable at this spread.
+
+**9. Consequence for R4.** A split that adds one collective per MoE layer pays ~40 µs per layer and has to buy
+more compute than that. One layer costs ~480 µs of the 7,671 µs token (arithmetic: p50 / 16 layers) and the MoE
+FFN is the dominant MAC, so halving it across two ranks is worth an order of magnitude more than the extra
+sync — R4's one-collective-per-layer design has margin, unlike R3's, whose `wo`-only slice saves 6.2% of layer
+MAC and could never repay 16 x 40 µs. The ceiling of "remove synchronisations" is also measured now: taking the
+count from 16 to 0 is worth at most 0.65 ms (~8%), against ~3% of compute saved, so the next move is *making the
+extra synchronisation buy compute*, not removing synchronisations.
+
+**10. Scope.** Every number above is a CPU-backend measurement (`--ngl 0`); `libggml-hip` still differs between
+the two boxes. Per-leg p99 is the 15th of 15 decode samples (the sample count travels with every figure), so
+p99 columns are "the worst step of that leg", not a percentile of thousands.
