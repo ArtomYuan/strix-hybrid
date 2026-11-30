@@ -869,8 +869,14 @@ int main(int argc, char ** argv) {
         // then zeroed. An mmap'd expert tensor is the file itself, so the loader would
         // either write into the mapping or have nowhere to put the zero expert. Same
         // rule as above: only `auto` is upgraded, an explicit mode is obeyed.
+        //
+        // Round 45: the line names the value that asked for it instead of hard-coding
+        // "sentinel" — the extra-op arms (xop/xop3) widen the same tensor, and a log that
+        // says `sentinel` on an `xop` leg is the kind of mislabel these gates exist for.
+        const char * tp_mask_env = std::getenv("TP_MASK_OPS");
         mp.load_mode = LLAMA_LOAD_MODE_NONE;
-        std::printf("LOAD_MODE none (forced by TP_MASK_OPS=sentinel)\n");
+        std::printf("LOAD_MODE none (forced by TP_MASK_OPS=%s)\n",
+                    tp_mask_env != nullptr ? tp_mask_env : "sentinel");
     } else {
         mp.load_mode = llama_load_mode_from_str(a.load_mode.c_str());
     }

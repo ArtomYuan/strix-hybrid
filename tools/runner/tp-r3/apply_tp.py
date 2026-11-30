@@ -3431,6 +3431,251 @@ def patch_v19_mt(text: str) -> str:
     return text.replace(V19_MT_OLD, V19_MT_NEW, 1)
 
 
+MARK_V20 = "E3 R45"
+
+# Round 45 closes round 41's other half. Round 42 showed that *any* arm whose ids change is
+# dominated by something else: `idsidle` (every slot at expert 0) ran 1.53 ms/token faster
+# than the control because the eight expert GEMMs of a layer then read one weight matrix
+# instead of eight. So the price of "the op the GEMM indexes with" (65.6 µs/layer) could not
+# be split by changing what that op computes. These three arms change nothing it computes:
+#
+#   xop / xop3  the remap op *again*, same input, same body, expanded into the graph and
+#               read by nothing. ggml executes every node in the graph, so what these cost
+#               cannot be a wait — that is the "one crossing" unit price, one and three
+#               times, and the slope is a check on the per-op reading.
+#   order       the same two ops, same bodies, same answer, with the ids op put in the graph
+#               *before* the mask chain. If the rest of the 65.6 were "the GEMM waits for
+#               the crossing", dispatch order is the only knob that moves it without touching
+#               what the GEMM reads — so this arm is the direct test of that reading.
+#
+# The extra op calls a body-identical callback *without* the R39 dump, so an instrumented leg
+# still prints one dump row per layer and the route check's counts do not move with the arm.
+V20_ENUM_OLD = V17_ENUM_NEW
+V20_ENUM_NEW = """    LLAMA_TP_MASK_MASKIDLE = 2,  // both ops, mask body is `1` -- wrong by design
+    LLAMA_TP_MASK_SENTINEL = 3,  // v17: a zero expert absorbs foreign ids, one op
+    LLAMA_TP_MASK_INGRAPH  = 4,  // v17: the mask is ggml arithmetic, no custom op
+    LLAMA_TP_MASK_IDSIDLE  = 5,  // v17: the remap body is a constant -- wrong by design
+    LLAMA_TP_MASK_XOP1     = 6,  // v20: sentinel + one remap op nothing reads
+    LLAMA_TP_MASK_XOP3     = 7,  // v20: sentinel + three remap ops nothing reads
+    LLAMA_TP_MASK_ORDER    = 8,  // v20: both ops, the ids op is dispatched first
+};
+
+// E3 R45: how many *extra* remap ops an arm adds per layer. The note line and the graph
+// block both ask this, so an arm cannot print one number and build another.
+static int llama_tp_mask_xops(int mode) {
+    return mode == LLAMA_TP_MASK_XOP3 ? 3 : (mode == LLAMA_TP_MASK_XOP1 ? 1 : 0);
+}
+"""
+
+V20_PARSE_OLD = V17_PARSE_NEW
+V20_PARSE_NEW = """        if (e != nullptr && e[0] == 'i' && e[1] == 'd' && e[2] == 'l') {
+            m = LLAMA_TP_MASK_MASKIDLE;
+        }
+        // E3 R42: three names that cannot be told apart by prefix — `idsidle` starts
+        // with "ids" exactly like the v16 arm does. Compared whole, and appended after
+        // the v16 compares so a tree that already carries v16 keeps its answers and the
+        // new names can only ever upgrade them.
+        if (e != nullptr) {
+            const std::string v(e);
+            if (v == "sentinel" || v == "sent") {
+                m = LLAMA_TP_MASK_SENTINEL;
+            } else if (v == "ingraph" || v == "graph") {
+                m = LLAMA_TP_MASK_INGRAPH;
+            } else if (v == "idsidle" || v == "idsid") {
+                m = LLAMA_TP_MASK_IDSIDLE;
+            } else if (v == "xop" || v == "xop1") {
+                m = LLAMA_TP_MASK_XOP1;
+            } else if (v == "xop3") {
+                m = LLAMA_TP_MASK_XOP3;
+            } else if (v == "order") {
+                m = LLAMA_TP_MASK_ORDER;
+            }
+        }
+    }
+    return m;
+}
+
+// E3 R42: the loader's half of the sentinel arm. It has to know, at create_tensor
+// time, whether the expert tensors are one expert wider — long before any graph
+// exists. The enum stays in this file; the loader only needs the yes/no, and a
+// second copy of the enum in a C header would have to be kept in sync by hand.
+//
+// E3 R45: the extra-op arms ride on the same zero expert (a foreign id is pointed at
+// it), so they answer yes here too — otherwise they would index one expert past a
+// tensor that was never widened, i.e. measure an out-of-bounds read.
+int llama_tp_shard_sentinel(void) {
+    const int m = llama_tp_mask_mode();
+    return (m == LLAMA_TP_MASK_SENTINEL || m == LLAMA_TP_MASK_XOP1 ||
+            m == LLAMA_TP_MASK_XOP3) ? 1 : 0;
+}
+"""
+
+V20_NOTE_OLD = V17_NOTE_NEW
+V20_NOTE_NEW = """    // E3 R42: the name has to be the arm that ran, and `gops` has to be non-zero on
+    // the in-graph arm — a silent fallback would make an arm measure its neighbour,
+    // which is the failure round 41's own gate caught in v16.0.
+    const char * tp_name =
+        mode == LLAMA_TP_MASK_IDS_ONLY ? "ids" :
+        mode == LLAMA_TP_MASK_MASKIDLE ? "maskidle" :
+        mode == LLAMA_TP_MASK_SENTINEL ? "sentinel" :
+        mode == LLAMA_TP_MASK_INGRAPH  ? "ingraph" :
+        mode == LLAMA_TP_MASK_IDSIDLE  ? "idsidle" :
+        mode == LLAMA_TP_MASK_XOP1     ? "xop" :
+        mode == LLAMA_TP_MASK_XOP3     ? "xop3" :
+        mode == LLAMA_TP_MASK_ORDER    ? "order" : "both";
+    // E3 R45: `order` has two ops like `both`; the extra-op arms have one op the GEMM
+    // reads plus `xops` it does not, and `xops` is what the gate reads back.
+    const int tp_ops  = (mode == LLAMA_TP_MASK_BOTH || mode == LLAMA_TP_MASK_MASKIDLE ||
+                         mode == LLAMA_TP_MASK_ORDER) ? 2 : 1;
+    const int tp_gops = mode == LLAMA_TP_MASK_INGRAPH ? 9 : 0;
+    LLAMA_LOG_WARN("TP_MASK_MODE mode=%s ops=%d gops=%d xops=%d first_layer=%d\\n",
+                   tp_name, tp_ops, tp_gops, llama_tp_mask_xops(mode), il);
+"""
+
+V20_NODUMP_OLD = """static void llama_tp_shard_ids_zero_cb(struct ggml_tensor * dst, const struct ggml_tensor * a,
+"""
+V20_NODUMP_NEW = """// E3 R45: the extra-op arms' body. Byte for byte the remap op's arithmetic, minus the
+// R39 dump row: a dump line per extra op would move the route check's counts with the
+// arm, and this round's arms must not touch anything the gates count.
+static void llama_tp_shard_ids_nodump_cb(struct ggml_tensor * dst, const struct ggml_tensor * a,
+                                         int ith, int nth, void * ud) {
+    (void) nth;
+    if (ith != 0) {
+        return;
+    }
+    const auto * m = static_cast<const llama_tp_shard_mask *>(ud);
+    llama_tp_shard_map(a, dst, m, false);
+    // Once per process, so a leg's log proves the node was *executed* — an unconsumed
+    // node that the scheduler dropped would otherwise read as "one op is free".
+    static bool tp_said = false;
+    if (!tp_said) {
+        tp_said = true;
+        LLAMA_LOG_WARN("TP_MASK_XOP ran=1 layer=%d\\n", (int) m->layer);
+    }
+}
+
+static void llama_tp_shard_ids_zero_cb(struct ggml_tensor * dst, const struct ggml_tensor * a,
+"""
+
+V20_SHAPE_OLD = """        const int64_t tp_nexp_local = g_tp_shard.n_local +
+            (llama_tp_mask_mode() == LLAMA_TP_MASK_SENTINEL ? 1 : 0);
+"""
+V20_SHAPE_NEW = """        // E3 R45: one source of truth for "was this tensor widened". The extra-op arms
+        // ride on the same zero expert, and asking the enum here instead of the loader's
+        // own question is what let the first smoke leg build 33-expert tensors while this
+        // check expected 32: every MoE layer then fell back to "left whole", the GEMM
+        // indexed a 33-wide tensor with global ids 0..63, and both GPUs took a memory
+        // fault in quantize_mmq_q8_1 (no mask line, CLI_RC=143, 0.9 s of run then a hang).
+        const int64_t tp_nexp_local = g_tp_shard.n_local +
+            (llama_tp_shard_sentinel() != 0 ? 1 : 0);
+"""
+
+V20_BLOCK_OLD = V17_BLOCK_NEW
+V20_BLOCK_NEW = """            // E3 R42/R45: TP_MASK_OPS picks how a foreign id is cancelled (see the enum at
+            // the top of this file). `tp_own` is built from the *original* ids, so the
+            // mask reads what v6 read; the arms that need no mask leave it null.
+            const int tp_mask_mode = llama_tp_mask_mode();
+            llama_tp_mask_note(tp_mask_mode, il);
+            const int     tp_xops    = llama_tp_mask_xops(tp_mask_mode);
+            ggml_tensor * tp_ids_src = selected_experts;   // E3 R45: what v6 read
+            // E3 R42: in the sentinel family a foreign id is pointed at the zero expert
+            // instead of multiplied away; every other arm masks it.
+            if (tp_mask_mode == LLAMA_TP_MASK_SENTINEL || tp_xops > 0) {
+                tp_m->sentinel = (int32_t) tp_m->n_local;
+            } else {
+                tp_m->sentinel = -1;
+            }
+            // E3 R45: `order` builds the ids op first and puts it in the graph before the
+            // mask chain — the same two ops, the same bodies, the same answer, the
+            // opposite dispatch order. This is the one knob that can move "the GEMM waits
+            // for the crossing" without changing what the GEMM reads.
+            ggml_tensor * tp_ids = nullptr;
+            int tp_ids_node = -1;
+            if (tp_mask_mode == LLAMA_TP_MASK_ORDER) {
+                tp_ids = ggml_map_custom1(ctx0, tp_ids_src, llama_tp_shard_ids_cb, 1, tp_m);
+                ggml_build_forward_expand(gf, tp_ids);
+                tp_ids_node = (int) ggml_graph_n_nodes(gf);
+            }
+            ggml_tensor * tp_own = nullptr;
+            if (tp_mask_mode == LLAMA_TP_MASK_INGRAPH) {
+                // E3 R42 (b): the same 0/1 indicator, computed on whatever backend the
+                // ids already live on. The two thresholds cannot be `ggml_new_f32()`
+                // constants — llama.cpp builds graphs in a `no_alloc` context and that
+                // helper aborts there ("GGML_ASSERT(!ggml_get_no_alloc(ctx)) failed",
+                // round 42's first in-graph leg crashed exactly like this), so they are
+                // generated by `ggml_arange`, which takes its values as op parameters and
+                // materialises them at execution. step(x) is 1 for x > 0, and the ids are
+                // integers while both thresholds are half-integers, so `step(id-base+0.5)
+                // - step(id-base-n+0.5)` is 1 exactly on [base, base+n) and 0 outside.
+                ggml_tensor * tp_idsf = ggml_cast(ctx0, tp_ids_src, GGML_TYPE_F32);
+                ggml_tensor * tp_c1 = ggml_arange(ctx0, (float) tp_m->base - 0.5f,
+                                                  (float) tp_m->base + 0.5f, 1.0f);
+                ggml_tensor * tp_c2 = ggml_arange(ctx0, (float) (tp_m->base + tp_m->n_local) - 0.5f,
+                                                  (float) (tp_m->base + tp_m->n_local) + 0.5f, 1.0f);
+                ggml_tensor * tp_lo = ggml_step(ctx0, ggml_sub(ctx0, tp_idsf, tp_c1));
+                ggml_tensor * tp_hi = ggml_step(ctx0, ggml_sub(ctx0, tp_idsf, tp_c2));
+                tp_own = ggml_sub(ctx0, tp_lo, tp_hi);
+                tp_own = ggml_reshape_3d(ctx0, tp_own, 1, n_expert_used, n_tokens);
+            } else if (tp_mask_mode == LLAMA_TP_MASK_MASKIDLE) {
+                tp_own = ggml_map_custom1(ctx0, tp_ids_src, llama_tp_shard_ones_cb,
+                                          1, tp_m);
+                tp_own = ggml_cast(ctx0, tp_own, GGML_TYPE_F32);
+                tp_own = ggml_reshape_3d(ctx0, tp_own, 1, n_expert_used, n_tokens);
+            } else if (tp_mask_mode == LLAMA_TP_MASK_BOTH ||
+                       tp_mask_mode == LLAMA_TP_MASK_ORDER) {
+                tp_own = ggml_map_custom1(ctx0, tp_ids_src,
+                                          llama_tp_shard_inrange_cb, 1, tp_m);
+                tp_own = ggml_cast(ctx0, tp_own, GGML_TYPE_F32);
+                tp_own = ggml_reshape_3d(ctx0, tp_own, 1, n_expert_used, n_tokens);
+            }
+            if (tp_ids == nullptr) {
+                tp_ids = ggml_map_custom1(
+                    ctx0, tp_ids_src,
+                    tp_mask_mode == LLAMA_TP_MASK_IDSIDLE ? llama_tp_shard_ids_zero_cb
+                                                          : llama_tp_shard_ids_cb, 1, tp_m);
+            }
+            selected_experts = tp_ids;
+            // E3 R45: the extra-op arms. The op the GEMM indexes with, once more (or three
+            // times), on the same input and into a tensor nothing reads. ggml executes
+            // every node in the graph, and `ggml_build_forward_expand` is what puts them
+            // there — so this is a price, not a wait.
+            for (int tp_i = 0; tp_i < tp_xops; ++tp_i) {
+                ggml_tensor * tp_x = ggml_map_custom1(ctx0, tp_ids_src,
+                                                      llama_tp_shard_ids_nodump_cb, 1, tp_m);
+                cb(tp_x, "ffn_moe_ids_extra", il);
+                ggml_build_forward_expand(gf, tp_x);
+            }
+            if (tp_own != nullptr) {
+                weights = ggml_mul(ctx0, weights, tp_own);
+                cb(weights, "ffn_moe_weights_sharded", il);
+                ggml_build_forward_expand(gf, weights);
+                if (tp_mask_mode == LLAMA_TP_MASK_ORDER) {
+                    LLAMA_LOG_WARN("TP_MASK_ORDER layer=%d ids_node=%d own_node=%d xops=%d\\n",
+                                   il, tp_ids_node, (int) ggml_graph_n_nodes(gf), tp_xops);
+                }
+            }
+"""
+
+
+def patch_v20_gc(text: str) -> str:
+    """llama-graph.cpp: two arms that price the remap op without changing its answer."""
+    if MARK_V20 in text:
+        return text
+    for old, new, what in (
+        (V20_ENUM_OLD, V20_ENUM_NEW, "mask enum"),
+        (V20_PARSE_OLD, V20_PARSE_NEW, "mask mode parse"),
+        (V20_NOTE_OLD, V20_NOTE_NEW, "mask mode line"),
+        (V20_NODUMP_OLD, V20_NODUMP_NEW, "extra-op body"),
+        (V20_SHAPE_OLD, V20_SHAPE_NEW, "shard shape check"),
+        (V20_BLOCK_OLD, V20_BLOCK_NEW, "mask block"),
+    ):
+        n = text.count(old)
+        if n != 1:
+            raise SystemExit("llama-graph.cpp: v20 %s anchor matched %d times" % (what, n))
+        text = text.replace(old, new, 1)
+    return text + "\n// " + MARK_V20 + ": TP_MASK_OPS = xop | xop3 | order (price, not wait).\n"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=os.path.expanduser("~/src/llama-k1"))
@@ -3540,6 +3785,15 @@ def main() -> int:
                  "llama_tp_ubatch_pos(ubatch.pos" in cxt,
                  "tp_row_stride" in mtt,
                  "llama_tp_ubatch_pos" in h))
+        print("v20                      : mark=%s xops=%s order=%s nodump_cb=%s "
+              "order_line=%s sentinel_covers_xop=%s parsed=%s"
+              % (MARK_V20 in c,
+                 "llama_tp_mask_xops" in c,
+                 "LLAMA_TP_MASK_ORDER" in c,
+                 "llama_tp_shard_ids_nodump_cb" in c,
+                 "TP_MASK_ORDER layer=%d ids_node=%d own_node=%d xops=%d" in c,
+                 "m == LLAMA_TP_MASK_XOP1" in c,
+                 all(x in c for x in ('"xop"', '"xop3"', '"order"'))))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)
@@ -3578,8 +3832,8 @@ def main() -> int:
         # one ran is printed — round 43 added this because a build log that says nothing
         # can be read as the other chain.
         print("chain: tree is already %s -> applying %s"
-              % ("v18" if MARK_V18 in c0 else "v17",
-                 "v19 only" if MARK_V18 in c0 else "v18 + v19"))
+              % ("v19" if MARK_V19 in c0 else ("v18" if MARK_V18 in c0 else "v17"),
+                 "v20 only" if MARK_V19 in c0 else "v18..v20"))
         h1, g1, c1 = h0, g0, patch_v18_gc(c0)
         lh1, lc1 = patch_v18_loader_h(lh0), patch_v18_loader_cpp(lc0)
         cx1, md1, ih1 = cx0, md0, ih0
@@ -3637,6 +3891,10 @@ def main() -> int:
     c1 = patch_v19_gc(c1)
     cx1 = patch_v19_cx(cx1)
     mt1 = patch_v19_mt(mt0)
+    # v20 (round 45): three arms that price the remap op without changing a single id it
+    # computes — the op expanded twice/three times and read by nothing, and the same two
+    # ops in the opposite dispatch order. Graph-side only, one file.
+    c1 = patch_v20_gc(c1)
 
     pairs = (("include/llama.h", h0, h1),
              ("src/llama-graph.h", g0, g1),

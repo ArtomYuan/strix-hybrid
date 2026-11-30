@@ -2825,3 +2825,103 @@ format itself did not change.
 is now instrumentable but was not moved; the four-rank composition (Addendum 40); a byte-level
 proof that the mode-3 loader reads the right experts; the mixed `ngl` ladder; and coverage
 beyond one GPU backend, one model, one prompt and one machine pair.
+
+## 42. Addendum 42 - an op nothing reads is free, so the 65.6 µs/layer was never the crossing (2026-12-01, round 45, local)
+
+Addendum 39 priced the mask pair at +88.37 µs/layer and left one question open: of the
+65.6 µs/layer that "follows the op the GEMM indexes with", how much is *one op crossing the
+host boundary* and how much is *the GEMM waiting for it*? Addendum 40 answered a different
+question better - it stopped the speed line and turned the expert shard into a capacity
+statement - and left that split untouched. Addendum 41's proposal for it (an identity-ids arm)
+was dead on arrival: Addendum 40 measured why, namely that any arm changing the ids is
+dominated by the distinct-expert working set (−95.8 µs/layer of aliasing when every slot
+points at expert 0, larger than the thing to be measured).
+
+**1. The method: price an op by adding one nobody reads.** v20 adds three arms that change
+nothing the remap op computes, so the answer stays `48ed5e045be53d2f`:
+
+* `xop` / `xop3` - the remap op *again*, same input, same body, expanded into the graph with
+  `ggml_build_forward_expand` and read by nothing (once and three times). ggml executes every
+  node in the graph, and the callback's one-shot line `TP_MASK_XOP ran=1` is in every such leg,
+  so this measures a price, not a dropped node. The extra op uses a body-identical callback
+  *without* the R39 dump, so the route check's counts cannot move with the arm.
+* `order` - the same two ops, same bodies, same ids, with the ids op put into the graph before
+  the mask chain (`TP_MASK_ORDER ids_node=41 own_node=45` on all 48 layer-builds of every leg).
+  This is the one knob that can move "the GEMM waits" without touching what the GEMM reads.
+
+**2. The numbers (39 legs, 8 arms, one binary pair, no instrumented legs).** Client
+`PIPE p50_ms` per token, median `[min..max]`; `µs/layer` = ms/token × 1000 / 16:
+
+| arm | n | p50 ms/token | ids |
+|:--|--:|--:|:--|
+| `ref` single machine | 3 | **4.973** [4.970..4.974] | `48ed5e045be53d2f` |
+| `both` (two ops, Addendum 39's control) | 6 | **6.344** [6.169..6.427] | ✓ |
+| `sentinel` (one op) | 6 | **5.971** [5.898..6.103] | ✓ |
+| `xop` (one unconsumed op) | 6 | **6.020** [5.943..6.124] | ✓ |
+| `xop3` (three unconsumed ops) | 6 | **6.011** [5.964..6.046] | ✓ |
+| `order` (two ops, ids first) | 6 | **6.216** [6.103..6.321] | ✓ |
+| `ingraph` (nine ggml nodes) | 3 | 6.452 [6.408..6.460] | ✓ |
+| `ids` (weights unmasked) | 3 | 5.899 [5.839..5.942] | `01b9441f457b407a` (wrong by design) |
+
+Exact permutation on the mean, all relabellings of the pooled legs: `sentinel − both`
+p=0.0022, `order − both` p=0.0476, `xop − sentinel` **p=0.43**, `xop3 − sentinel` **p=0.44**,
+`ingraph − both` p=0.071, `both − ref` and `sentinel − ref` p=0.0119. Three legs per arm did
+not separate the two small prices; five arms were extended to n=6 before anything was claimed,
+and that extension is what turned `order` from "inside the spread" into a separable −8.00
+µs/layer while leaving the per-op price inseparable from zero.
+
+**3. The split, and the answer.** An op nothing waits for costs **≤3.06 µs/layer**
+(`xop − sentinel` +0.049 ms/token) and its three-op slope **+0.84 µs/layer** is the same
+reading within 2.2 µs/layer. So of the 62.38 µs/layer this round measures for
+`sentinel − ref`, at most ~5% is one crossing; the other ~59 is the shard itself (half the
+experts resident per rank, the router ids and weights travelling to where the GEMM reads them,
+different GEMM shapes) and is not a per-op price at all. What does cost is being on the
+**consumed** path: removing the mask op is worth **−23.28 µs/layer** (p=0.0022), it still pays
+exactly the sentinel bytes (2,322,327,552 B - an op is not a byte, which is what lets it be
+priced), and of that 23.28 exactly **−8.00** is dispatch order (`order − both`, p=0.0476),
+leaving ≈15 for the op's own round trip on a path whose result is read.
+
+Two readings die here, deliberately: "the 65.6 is the host crossing" (one unconsumed crossing
+is free within resolution, and the in-graph arm that removes the crossing entirely is +6.78 -
+its replacement costs more than what it removes), and "an identity-ids arm could have measured
+it" (Addendum 40's aliasing; the way to price an op without changing an answer is to add one
+nobody reads).
+
+**4. One failure worth keeping.** The first v20 made both GPUs fault. The MoE shape check asked
+the enum (`llama_tp_mask_mode() == SENTINEL ? 1 : 0`) while the loader asked
+`llama_tp_shard_sentinel()`, which v20 widened for the new arms: tensors 33 experts wide, check
+expecting 32, every MoE layer logged `expert shard shape mismatch … layer left whole` (no mask
+line: `MASK_GATE=0 mode_lines=0`), the GEMMs then indexed a 33-wide tensor with global ids
+0..63, and both ranks died in `quantize_mmq_q8_1 … HSA_STATUS_ERROR_MEMORY_FAULT`
+(`CLI_RC=143`, `GPU HANG ANALYSIS` on both queues). The loader's question is now the single
+source of truth. The tree was reverted to v19 (`b73d7288` on both ends, checked) and
+re-patched; the first build (`libllama 4be97a9c`) and its smoke leg are on record and are in no
+median. Both hung processes were killed by PID.
+
+**5. Identity.** `runner 7bcee8fc43cfe7dc` (172,888 B; changed by one printf - the sentinel
+load-mode line now names the env value that forced it, so an `xop` leg cannot print
+`TP_MASK_OPS=sentinel`), `libllama ebd6ad7e615d51d8` (6,092,696 B) byte-identical on both ends,
+`llama-graph.cpp fb4a6b00`, `src/llama-model-loader.cpp 0561fab9` and `include/llama.h
+b94f5023` **unchanged**, `libggml-hip` and `libggml-cpu` unchanged by the build on each end
+(`85b76cd2`/`14f26248`, `bcabc6d9`) - Addendum 31's verdict not disturbed. `BUILD_RC=0`,
+errors 0, warnings 0.
+
+**6. Verdict: the speed line stays stopped, for the fourth time.** Best correct arm `sentinel`
+5.971 vs `ref` 4.973 = **+20.07%**; `xop` +21.05%, `xop3` +20.88%, `order` +24.98%. Parity
+needs another **−46.83 µs/layer**, which is twice what removing one op in five rounds has
+bought (23.28), and §3 says that money is not in the ops. Same line, four binaries: +21.64
+(Addendum 39), +20.98 (40), +22.13 (41), +20.07 (this one). `V14_VERDICT=STOP_SPEED_LINE`.
+
+The value of this pair is therefore **capacity, not speed**, and the ledger says it in the same
+breath: two ranks hold 53.692-55.140% of the file each (2,261,379,072 / 2,322,327,552 B of
+4,211,730,432), 2439.2-2497.2 MiB of device against 4299.2 MiB, about 7.3 GB per rank and 1.7×
+a single machine - enough to hold a model a single 395 cannot, with `nff` the axis to prefer
+(Addendum 40). A reader who wants the one-line version: **the dual machine is not faster; it is
+bigger.**
+
+**7. Not done (kept).** The ~59 µs/layer of non-op cost inside the shard (mechanism untouched;
+this round only bounds the op part); the four-rank composition (Addendum 40); a byte-level
+proof that the mode-3 loader reads the right experts; the mixed `ngl` ladder and any
+capacity-arm long generation; and coverage beyond one GPU backend, one model, one prompt and
+one machine pair.
+
