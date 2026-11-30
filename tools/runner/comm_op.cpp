@@ -69,6 +69,20 @@ int ggml_comm::stat_index(const char * tag) {
     if (slow_us == 0) {
         slow_us = slow_threshold_us();
     }
+    // Round 49: the per-call phase log is opened here too — stat_index() runs while the
+    // graph is being built, before the first collective can execute, and only when the
+    // caller asked for it.
+    if (call_log == nullptr) {
+        const char * path = std::getenv("TP_CALL_LOG");
+        if (path != nullptr && *path != '\0') {
+            call_log = std::fopen(path, "w");
+            if (call_log != nullptr) {
+                std::fprintf(call_log,
+                             "# step seq tag bytes us post_us wait1_us wait2_us move_us first"
+                             " entry_us\n");
+            }
+        }
+    }
     if (slow_us > 0 && slow_out_us == 0) {
         slow_out_us = slow_out_threshold_us();
         // A split at or below the threshold would file every slow call as an
@@ -87,6 +101,38 @@ int ggml_comm::stat_index(const char * tag) {
     stats.push_back(s);
     return static_cast<int>(stats.size()) - 1;
 }
+
+namespace {
+
+// Round 49: one row per collective, the transport's own decomposition of it. `seq` is
+// sampled by the caller *before* account() advances it, so the key is the same one the
+// wait log uses: (step, seq) names the same node on both ranks.
+void log_phases(struct ggml_comm * comm, int idx, size_t bytes, int64_t t_entry, int64_t us,
+                const roce::ExchPhases & ph, int64_t seq) {
+    comm->ph_calls++;
+    comm->ph_post_ns += ph.post_ns;
+    comm->ph_wait1_ns += ph.wait1_ns;
+    comm->ph_wait2_ns += ph.wait2_ns;
+    comm->ph_move_ns += ph.move_ns;
+    comm->ph_us_sum += us;
+    if (ph.wait1_is_send) {
+        comm->ph_first_send++;
+    } else {
+        comm->ph_first_recv++;
+    }
+    if (comm->call_log == nullptr) {
+        return;
+    }
+    const char * tag = (idx >= 0 && static_cast<size_t>(idx) < comm->stats.size())
+                           ? comm->stats[static_cast<size_t>(idx)].tag : "?";
+    std::fprintf(comm->call_log, "%lld %lld %s %zu %lld %lld %lld %lld %lld %c %lld\n",
+                 (long long) comm->step, (long long) seq, tag, bytes, (long long) us,
+                 (long long) (ph.post_ns / 1000), (long long) (ph.wait1_ns / 1000),
+                 (long long) (ph.wait2_ns / 1000), (long long) (ph.move_ns / 1000),
+                 ph.wait1_is_send ? 's' : 'r', (long long) (t_entry - comm->step_origin_us));
+}
+
+}  // namespace
 
 namespace {
 
@@ -172,12 +218,17 @@ void allreduce_cb(struct ggml_tensor * dst, const struct ggml_tensor * a, int it
         return;
     }
     const int64_t t0 = ggml_time_us();
+    // The wait log's key, taken before account() advances it (round 49).
+    const int64_t t_seq = comm->seq;
     std::memcpy(dst->data, a->data, bytes);
     // SUM over the two ranks. Inactive comm keeps the copy only, so the exact
     // same graph runs as the single-machine reference.
     if (comm->active && comm->rs) {
+        const bool want_ph = comm->call_log != nullptr;
+        roce::ExchPhases ph;
         try {
-            roce::allreduce(*comm->rs, dst->data, bytes, roce::DType::F32);
+            roce::allreduce(*comm->rs, dst->data, bytes, roce::DType::F32,
+                            want_ph ? &ph : nullptr);
         } catch (const std::exception & e) {
             // A rail deadline expiring inside a graph node used to surface as an
             // anonymous `terminate called after throwing` (round 23 saw three of
@@ -191,6 +242,9 @@ void allreduce_cb(struct ggml_tensor * dst, const struct ggml_tensor * a, int it
                          tag, bytes, (long long) (ggml_time_us() - t0), e.what());
             std::fflush(stderr);
             throw;
+        }
+        if (want_ph) {
+            log_phases(comm, arg->idx, bytes, t0, ggml_time_us() - t0, ph, t_seq);
         }
     }
     account(comm, arg->idx, bytes, t0, ggml_time_us() - t0);
@@ -269,8 +323,12 @@ void allgather_cb(struct ggml_tensor * dst, const struct ggml_tensor * a, int it
         std::memcpy(packed_in.data() + (size_t) r * half_row,
                     src + (size_t) r * row_bytes + (size_t) rank * half_row, half_row);
     }
+    const bool want_ph = comm->call_log != nullptr;
+    const int64_t t_seq = comm->seq;  // same key as the wait log (round 49)
+    roce::ExchPhases ph;
     try {
-        roce::allgather(*comm->rs, packed_in.data(), half_bytes, packed_out.data());
+        roce::allgather(*comm->rs, packed_in.data(), half_bytes, packed_out.data(),
+                        want_ph ? &ph : nullptr);
     } catch (const std::exception & e) {
         // Same reasoning as allreduce_cb: name the node before the abort.
         const int tidx = arg->idx;
@@ -280,6 +338,9 @@ void allgather_cb(struct ggml_tensor * dst, const struct ggml_tensor * a, int it
                      tag, half_bytes, (long long) (ggml_time_us() - t0), e.what());
         std::fflush(stderr);
         throw;
+    }
+    if (want_ph) {
+        log_phases(comm, arg->idx, half_bytes, t0, ggml_time_us() - t0, ph, t_seq);
     }
     auto * d = static_cast<uint8_t *>(dst->data);
     for (int64_t r = 0; r < rows; ++r) {
@@ -536,6 +597,24 @@ int ggml_comm_report(const struct ggml_comm * comm) {    std::printf("COMM_OPS c
                         (unsigned long long) pk_all, (long long) pkt_all,
                         (unsigned long long) out_all, (long long) outt_all);
         }
+    }
+    // Round 49: the per-call phase split, summarised. Printed only when the caller opened
+    // TP_CALL_LOG, so every existing digest of this report is unchanged. `us_mean` is the
+    // callback time (what COMM_STAT averages); the four phase means decompose it, and
+    // first_send + first_recv == calls is the check that every call was decomposed.
+    if (comm->call_log != nullptr) {
+        const double n = comm->ph_calls > 0 ? (double) comm->ph_calls : 1.0;
+        std::printf("TP_CALL_SUM calls=%llu first_send=%llu first_recv=%llu us_mean=%.1f "
+                    "post_us_mean=%.1f wait1_us_mean=%.1f wait2_us_mean=%.1f "
+                    "move_us_mean=%.1f\n",
+                    (unsigned long long) comm->ph_calls,
+                    (unsigned long long) comm->ph_first_send,
+                    (unsigned long long) comm->ph_first_recv,
+                    (double) comm->ph_us_sum / n, (double) comm->ph_post_ns / 1000.0 / n,
+                    (double) comm->ph_wait1_ns / 1000.0 / n,
+                    (double) comm->ph_wait2_ns / 1000.0 / n,
+                    (double) comm->ph_move_ns / 1000.0 / n);
+        std::fflush(comm->call_log);
     }
     return static_cast<int>(comm->stats.size());
 }

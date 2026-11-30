@@ -38,7 +38,7 @@ size_t half(const RailSet& rs) { return rs.buf_len / 2; }
 int ops_retries() { return g_retries; }
 void ops_reset_retries() { g_retries = 0; }
 
-void allreduce(RailSet& rs, void* data, size_t bytes, DType dt) {
+void allreduce(RailSet& rs, void* data, size_t bytes, DType dt, ExchPhases* ph) {
     if (rs.rank < 0) fail("allreduce before handshake");
     if (rs.size != 2) fail("allreduce: M1 supports exactly 2 ranks");
     const size_t k = half(rs);
@@ -64,7 +64,7 @@ void allreduce(RailSet& rs, void* data, size_t bytes, DType dt) {
             Rail& r = rs.staging();
             std::memcpy(r.buf.addr, d + done, n);
             if (L) t_mem = now_ns();
-            rs.exchange(/*off_send=*/0, /*off_recv=*/k, n);
+            rs.exchange(/*off_send=*/0, /*off_recv=*/k, n, ph);
             const void* peer = static_cast<uint8_t*>(r.buf.addr) + k;
             if (dt == DType::I64) {
                 auto* a = reinterpret_cast<int64_t*>(d + done);

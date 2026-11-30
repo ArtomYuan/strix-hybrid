@@ -4145,6 +4145,51 @@ def patch_v24_cx(text: str) -> str:
     return text + "\n// " + MARK_V24 + ": TP_SPLIT_PROBE prints n_splits/cust per graph compute.\n"
 
 
+MARK_V25 = "E3 R50"
+
+# Round 49 turns round 48's observation into a check at the place it is printed. Round 48
+# recorded the law `n_splits = 2 + 2 x cust` on 54 lines (36 expert-axis, 18 single machine)
+# and then read it by hand. A law that only exists in a record cannot fail an arm: an arm
+# that quietly picks up one more custom op per layer prints a bigger `cust` and a bigger
+# `n_splits`, and both look exactly like the arm working as intended. So the line now
+# carries the verdict itself, and a violation prints its own greppable row:
+#
+#   TP_SPLITS step=… nodes=… cust=… n_splits=… law=<0|1> n_backends=… batched=…
+#   TP_SPLITS_LAW_VIOLATION step=… cust=… n_splits=… want=…
+#
+# `law=1` on every line of a leg is what SPLITS_GATE demands, and `law=0` is a leg-level
+# failure even when the numbers around it look plausible. Nothing off the probe path changes:
+# the check sits inside the round-48 guard, so a timing leg pays nothing for it.
+V25_CTX_OLD = """        LLAMA_LOG_WARN("TP_SPLITS step=%d nodes=%d cust=%d n_splits=%d n_backends=%d batched=%d\\n",
+                       tp_split_step++, tp_gn, tp_cust,
+                       ggml_backend_sched_get_n_splits(sched.get()),
+                       ggml_backend_sched_get_n_backends(sched.get()), (int) batched);"""
+V25_CTX_NEW = """        // E3 R50: check the island law where it is printed, so a new arm cannot
+        // inherit a plausible-looking island count that breaks it.
+        const int tp_nsplit = (int) ggml_backend_sched_get_n_splits(sched.get());
+        const int tp_want = 2 + 2 * tp_cust;
+        const int tp_law = tp_nsplit == tp_want ? 1 : 0;
+        if (tp_law == 0) {
+            LLAMA_LOG_WARN("TP_SPLITS_LAW_VIOLATION step=%d cust=%d n_splits=%d want=%d\\n",
+                           tp_split_step, tp_cust, tp_nsplit, tp_want);
+        }
+        LLAMA_LOG_WARN("TP_SPLITS step=%d nodes=%d cust=%d n_splits=%d law=%d n_backends=%d "
+                       "batched=%d\\n",
+                       tp_split_step++, tp_gn, tp_cust, tp_nsplit, tp_law,
+                       ggml_backend_sched_get_n_backends(sched.get()), (int) batched);"""
+
+
+def patch_v25_cx(text: str) -> str:
+    """llama-context.cpp: the island law becomes a checked field, not a recorded one."""
+    if MARK_V25 in text:
+        return text
+    if text.count(V25_CTX_OLD) != 1:
+        raise SystemExit("llama-context.cpp: v25 probe print anchor matched %d times"
+                         % text.count(V25_CTX_OLD))
+    text = text.replace(V25_CTX_OLD, V25_CTX_NEW, 1)
+    return text + "\n// " + MARK_V25 + ": TP_SPLITS carries law=, violations print their own line.\n"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=os.path.expanduser("~/src/llama-k1"))
@@ -4298,6 +4343,11 @@ def main() -> int:
                  "TP_SPLITS step=%d nodes=%d cust=%d" in cxt,
                  "const int tp_gn = ggml_graph_n_nodes(gf);" in cxt,
                  V24_CTX_BROKEN in cxt))
+        print("v25                      : mark=%s law_field=%s violation_line=%s nsplit_var=%s"
+              % (MARK_V25 in cxt,
+                 "law=%d n_backends=%d" in cxt,
+                 "TP_SPLITS_LAW_VIOLATION step=%d" in cxt,
+                 "const int tp_nsplit = (int) ggml_backend_sched_get_n_splits" in cxt))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)
@@ -4423,6 +4473,10 @@ def main() -> int:
     # the number of custom-op nodes in the graph, so "a host node puts an island in the graph"
     # stops being an inference from the backend claim table. llama-context.cpp only.
     cx1 = patch_v24_cx(cx1)
+    # v25 (round 49): the round-48 probe now checks its own law where it prints it, so a
+    # later arm's island count is a gate (SPLITS_GATE reads `law=`) instead of a reading.
+    # llama-context.cpp only, inside the existing probe guard.
+    cx1 = patch_v25_cx(cx1)
 
     pairs = (("include/llama.h", h0, h1),
              ("src/llama-graph.h", g0, g1),

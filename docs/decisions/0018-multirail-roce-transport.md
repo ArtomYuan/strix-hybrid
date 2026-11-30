@@ -3215,3 +3215,148 @@ that fits every number here, but it is not instrumented per call; the four-rank 
 (Addendum 40); a byte-level proof of the mode-3 loader; capacity-arm long generation and the
 mixed `ngl` ladder; and coverage beyond one model, one prompt and one machine pair.
 
+## 46. Addendum 46 - the collective's content is measured, and it is a ninth of the gap (2026-12-01, round 49, local)
+
+Addendum 45 closed with one sentence it could not measure: *"the call contains the other rank's
+progress"* fit every number, and the split table was still the only instrument on the graph side.
+This round asks the transport itself, per call, and puts the island law on the same footing as the
+other gates. Two changes, no answer changes, one correction to Addendum 45's arithmetic.
+
+**1. v25, `llama-context.cpp` — the island law becomes a checked field.** Addendum 45 recorded
+`n_splits = 2 + 2*cust` on 54 lines and read it by hand. The line now carries the verdict and a
+violation prints its own row:
+
+```
+TP_SPLITS step=%d nodes=%d cust=%d n_splits=%d law=%d n_backends=%d batched=%d
+TP_SPLITS_LAW_VIOLATION step=%d cust=%d n_splits=%d want=%d
+```
+
+The check sits inside the round-48 probe guard, so nothing off the probe path pays for it. The law
+holds on every line of every probe leg this round (5 legs, 18 lines for the single machine, 36 for
+the two-rank arms), and `LAW_GATE=1` on all five:
+
+| leg | nodes | cust | n_splits | law |
+|:--|--:|--:|--:|--:|
+| `ref` | 937 | 0 | 2 | 1 |
+| `nff` | 953 | 16 | 34 | 1 |
+| `sentinel` / `ids` | 969 | 32 | 66 | 1 |
+| `both` | 1033 | 48 | 98 | 1 |
+
+**2. v25, the runner side — one row per collective, from the transport's own phase split.** The
+MoE collective is an `allreduce` (`moe.*` tags), which had no phase pointer; `roce::allreduce`
+gains the optional `ExchPhases*` the allgather already had, and both comm callbacks ask for it when
+`TP_CALL_LOG=<path>` is open. Each call writes
+`step seq tag bytes us post_us wait1_us wait2_us move_us first entry_us`, and the report gains
+`TP_CALL_SUM calls=… first_send=… first_recv=… us_mean=… post_us_mean=… wait1_us_mean=…
+wait2_us_mean=… move_us_mean=…`. `first=s` means the local SEND completed before the peer's message
+arrived, `first=r` the opposite; the fold uses that to name the *second* wait for what it was (for
+`first=s` it is the peer's SEND arriving; for `first=r` it is our own SEND completing, i.e. the
+peer's receive side). 288 rows per side per leg, and `rows == calls` is a gate (`CALL_GATE=1`
+4/4).
+
+**3. What the call contains, per arm (one instrumented leg per arm, 288 calls, client side).**
+
+| arm | us | post | move | wait1 | wait2 | peer arrival | own send | first s/r |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|
+| `sentinel` | **48.24** | 0.01 | 0.01 | 9.51 | 36.56 | **34.45** | 11.62 | 155/133 |
+| `both` | 34.48 | 0.01 | 0.03 | 9.83 | 22.35 | 20.80 | 11.38 | 148/140 |
+| `ids` (wrong) | 34.12 | 0.01 | 0.01 | 8.19 | 23.76 | 21.29 | 10.66 | 137/151 |
+| `nff` | **21.45** | 0.02 | 0.01 | 10.43 | 8.81 | **12.29** | 6.96 | 106/182 |
+
+Server side is the mirror (`sentinel` 38.19 us / peer arrival 25.65; `nff` 27.62 / 17.11; `both`
+41.58 / 29.06), which is what a rendezvous looks like from both ends.
+
+**The prediction this round was built to fail.** `sentinel` and `nff` carry the same 8192 B payload
+and the same 288 calls, so `post` (fill the staging buffer) and `move` (copy out) must not move:
+they do not (Δ `-0.00` and `+0.00` µs). Of the `+26.78 µs/call` difference, `+27.75` is the two
+completions and **+22.17 of it (83%) is the peer's message arriving late**; our own SEND completing
+costs `+4.66`. So the reading Addendum 45 borrowed is now a measurement: on the expert axis the
+same bytes arrive later, because the other rank is still computing when we get there.
+
+**4. And the correction: that is a ninth of the gap, not most of it.** The clean legs' own
+per-graph collective budget (`TP_BUDGET coll_us_per_graph`) separates the arms by far less than the
+per-token p50 does:
+
+| arm (clean legs, median of 3) | coll_us_per_graph | p50 ms/token |
+|:--|--:|--:|
+| `sentinel` | 665.2 | 5.956 |
+| `both` | 706.5 | 6.373 |
+| `ids` | 639.2 | 5.911 |
+| `nff` | 524.8 | 4.657 |
+
+`sentinel - nff` is **+140.4 µs/token inside the collective = 8.8 µs/layer**, and **+1.299
+ms/token = 81.19 µs/layer** on the step. So of the placement penalty Addendum 45 assigned to "the
+GEMM waits for it", only about **11% is inside the collective at all**; the other **72 µs/layer
+happens outside every collective callback**, where this instrument cannot see who waits. Addendum
+45's number was a whole-step number and its label was the call's - the direction survives (the
+peer-arrival half dominates), the magnitude does not. The next candidate is therefore not another
+collective knob: on the expert axis the GEMM indexes a 33-slice tensor with a route-dependent set
+of eight, while the n_ff axis halves a symmetric GEMM, and both carry the same 11% collective
+share (`coll_share_pct` 11.38 vs 11.35) while being 21% apart on the step. That is a statement
+about shapes and locality, and it is not measured here.
+
+**5. Timing and the verdict (clean legs only; every `-call`/`-split` leg excluded).**
+
+| arm | n | p50 ms/token [min..max] | p99 | steady | tok/s |
+|:--|--:|:--|--:|--:|--:|
+| `ref` (single machine) | 3 | **4.975** [4.967..4.979] | 5.470 | 5.00 | 198.25 |
+| `sentinel` | 3 | **5.956** [5.873..5.959] | 6.991 | 6.00 | 165.10 |
+| `both` | 3 | **6.373** [6.373..6.411] | 7.457 | 6.30 | 154.19 |
+| `nff` | 3 | **4.657** [4.623..4.684] | 5.664 | 4.60 | 206.45 |
+| `ids` (wrong by design) | 3 | 5.911 [5.902..5.988] | 6.774 | 5.80 | 167.71 |
+
+```
+sentinel - ref     +0.981 ms/token = +61.31 µs/layer  (+19.72%)
+both     - ref     +1.398         = +87.38           (+28.10%)
+both     - sentinel +0.417        = +26.06           the mask op
+nff      - ref     -0.318         = -19.87           (-6.39%)
+nff      - sentinel -1.299        = -81.19
+ids      - both    -0.462         = -28.88           wrong by design
+```
+
+The criterion is unchanged: best correct `moeshard` arm `sentinel` **+19.72%** over the single
+machine - the eighth binary to land in 19.7-22.1% (+21.64, +20.98, +22.13, +20.07, +19.74, +19.96,
++20.14 before it) ⇒ **`V14_VERDICT=STOP_SPEED_LINE` stands**, and parity at ≤5% would need another
+**-45.77 µs/layer**. `nff`, the other axis, is **-6.39%** with p99 +0.194 ms.
+
+**6. What the pair is for, restated with this round's own ledger.** Two ranks hold
+**2,261,379,072 B = 53.692%** of the file each (`both`, `nff`), **2,439.2 MiB** of device and
+**VmRSS 413,340-414,924 kB**; the sentinel family holds **2,322,327,552 B = 55.140%** and
+**2,497.2 MiB**; one machine holds **100.000%**, **4,299.2 MiB**, VmRSS 409,248-409,528 kB. At the
+same per-rank device budget that is a ~7.3 GB file against 4.3 GB: **the pair is not faster, it
+holds a bigger model** - and the axis to default to for that job is `nff` (same footprint as
+`both`, less than the sentinel family, and the only correct arm that is faster than one machine).
+
+**7. Two recorder failures, kept.** (a) The gate exported `TP_CALL_LOG=$OUT-$H.calls` for the client
+while `CALL_GATE` looked for `$OUT-cli.calls`; the smoke leg read `cli_rows=0/288` and failed the
+gate on a file that existed under the hostname-keyed name. The client's file is now `-cli` because
+the client always runs on the gate's own host. (b) The first version exported it *before* `$OUT`
+existed, and the smoke leg died in `OUT: unbound variable` before any model load - the two-axis
+lesson from round 43 (a variable that only exists later) in its cheapest form. Also worth writing:
+the applier's dry-run check "the patch must be a pure insert" is wrong for a patch that rewrites one
+statement; v25 adds 14 lines and removes 3, and the check now proves the removals all belong to the
+`v24` print statement instead.
+
+**8. Statistical honesty.** Three legs per arm is what this round ran (the budget went into the two
+instrumentations), and the exact permutation test on 3+3 can never go below **p=0.10** (2 of 20
+relabellings): every comparison above reads `p=0.1000`, which is the floor, not a result. The
+sign/magnitude reading here rests on 20 legs whose smallest arm spread is 22 µs, and on the earlier
+binaries' n=6 legs where separability was available.
+
+**9. Identity.** `runner 449db25e2b56b79a` (177,120 B) **changed** - unlike rounds 46-48, where an
+unchanged runner was the evidence: `comm_op.cpp`/`comm_op.h` and `tools/roce/ops.{h,cpp}` are
+compiled into it. `runner.cpp ac11df6c` **unchanged**. `libllama abdcd189bad3b4a4` (6,093,104 B)
+byte-identical on both ends; `llama-context.cpp 87491f95` (+586 B over round 48's `05512b8b`),
+`llama-graph.cpp a1d78d34`, `llama-model-loader.cpp 0561fab9`, `include/llama.h b94f5023`
+**unchanged**; `libggml-hip` A `85b76cd2`/B `14f26248` and `libggml-cpu bcabc6d9` unchanged by the
+build on each end; both ends `BUILD_RC=0`, errors 0, warnings 0. Gates across 20 legs: `LEDGER_GATE`
+20/20, `MASK_GATE` 20/20, `MOE_GATE` 16/16, `SENTINEL_GATE` 4/4, `SPLITS_GATE` 5/5, `LAW_GATE` 5/5,
+`CALL_GATE` 4/4, `ARM_GATE` 15/15 (the `ids` arm must differ, and does, four legs); ids
+`48ed5e045be53d2f` on every correct leg, `01b9441f457b407a` on the wrong arm; 0 nonzero rc, 0 error
+lines.
+
+**10. Not done (kept).** The 72 µs/layer that is *outside* the collective has no instrument yet -
+the per-call phase split cannot see it, and the per-node path would need a scheduler hook; the
+mode-3 loader's byte-level proof; four ranks for the 2x2; capacity-arm long generation and the
+mixed `ngl` ladder; and coverage beyond one model, one prompt, one pair of machines.
+

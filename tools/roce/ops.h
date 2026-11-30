@@ -20,7 +20,11 @@ namespace roce {
 enum class DType { I64, F32 };
 
 // In-place: data[i] = data_rank0[i] <op> data_rank1[i].
-void allreduce(RailSet& rs, void* data, size_t bytes, DType dt);
+// `ph` (optional) receives the phase split of the data-plane exchange, same contract
+// as allgather's below. A payload larger than one exchange is chunked; the split then
+// describes the *last* chunk, which is why callers that want to attribute a delay ask
+// only for payloads that fit one exchange (the MoE collectives are 4 KiB).
+void allreduce(RailSet& rs, void* data, size_t bytes, DType dt, ExchPhases* ph = nullptr);
 
 // out receives rank 0's `in` at [rank==0 ? 0 : 0] layout: out is the peer-ordered
 // concatenation, i.e. out[rank * in_bytes .. +in_bytes) is this rank's own input

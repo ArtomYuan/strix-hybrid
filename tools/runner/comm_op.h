@@ -164,6 +164,30 @@ struct ggml_comm {
     int64_t step_us = 0;
     std::vector<std::pair<int64_t, int64_t>> step_totals;  // (step, us), closed steps
 
+    // Round 49: where inside a collective the time went. Rounds 47/48 priced the residual
+    // by subtraction and were left with one sentence that fit the numbers without being
+    // measured: "the call contains the other rank's progress". The transport already
+    // splits an exchange into post / first completion / second completion / copy-out and
+    // says which direction the first completion carried (rail.h, ExchPhases); this is the
+    // graph-side caller that asks for it, per call, under TP_CALL_LOG=<path>:
+    //
+    //     # step seq tag bytes us post_us wait1_us wait2_us move_us first entry_us
+    //
+    // `first=s` means the local SEND completed first (the peer had already posted its
+    // receive and its NIC acked), `first=r` means the peer's message arrived first. The
+    // two mean opposite things about who was late, so they are counted apart. Null log =
+    // off, and then the callback passes `nullptr` to the transport: nothing about the
+    // default path changes.
+    std::FILE * call_log = nullptr;
+    uint64_t ph_calls = 0;
+    uint64_t ph_first_send = 0;
+    uint64_t ph_first_recv = 0;
+    int64_t ph_post_ns = 0;
+    int64_t ph_wait1_ns = 0;
+    int64_t ph_wait2_ns = 0;
+    int64_t ph_move_ns = 0;
+    int64_t ph_us_sum = 0;
+
     int stat_index(const char * tag);  // intern a tag; -1 only for nullptr
 };
 
