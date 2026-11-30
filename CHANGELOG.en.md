@@ -7,6 +7,25 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- `e3/scripts/r13_memlock.c`: a probe for the locked-memory budget in three shapes (`mlock`, back-to-back
+  `ibv_reg_mr`, and one buffer per rail), with raw logs in `e3/state/r13-memlock-*.txt`. It closes
+  `STATE.md` precondition 5: **the cap is cumulative `RLIMIT_MEMLOCK`**, which is 8 MiB for non-root on
+  395-A (`mlock` of 8 MiB succeeds and 9 MiB returns `ENOMEM`; the 8th 1 MiB MR fails; two rails of 4 MiB
+  each just fit and 5 MiB each fails on the second). Root and `setcap cap_ipc_lock+ep` both bypass it
+  (measured: 32 MiB `mlock`, 64 MiB of MRs). Two traps: `/tmp` is a `nosuid` mount, so file capabilities
+  are ignored there; and `tools/roce/mem.cpp` rounds every buffer up to 2 MiB, so `--staging-mib 3` locks
+  4 MiB per rail. The two boxes differ (on 395-B non-root is unlimited), so a larger window degrades
+  silently and only on 395-A, as "second rail `ENOMEM`" (ADR-0018 addendum 9). The deployed binary hits
+  the same wall: the same `comm_pair --staging-mib 8 --mode idle` fails on 395-A as non-root with
+  `transport setup failed: ibv_reg_mr: Cannot allocate memory` (rc=1, no `INFO` line), and succeeds as
+  root with `rails_up=2`, `MODE idle OK`, rc=0.
+- `e3/scripts/r13_ssd_scan.sh`: a read-only removable-disk inventory (`lsblk -S`, `blkid`, `lsusb -t`,
+  `dmesg`, mount points) that makes the "the models on that disk skip the 78 GB transfer" shortcut
+  checkable instead of remembered. Third measurement: the disk is still not attached.
+- `e3/artifacts/r13-gates.md`: R1/R2 re-verification numbers on the currently deployed binaries (R1 text
+  sha256 `eee3ff50…`, byte-identical to round 10; R2 `Z_FNV64 1fcce799edeede7a`, rel `1.09441352e-07`,
+  `A2AV_VERIFY PASS`), a five-size D2H/H2D re-measurement, the disk inventory, the locked-memory write-up
+  and the next round's entry conditions.
 - `tools/roce/`: the data-plane completion deadline is no longer hard-coded. `RailSet::poll_slice_ns` is set from
   `ROCE_POLL_SLICE_US` (clamped to 50 µs–60 s) or `comm_pair --poll-ms`, `exchange2()`/`write_to()` use it instead
   of the old fixed 2 s, and the live value is printed as `INFO ... poll_slice_us=`. That number **is** the cost of
@@ -154,6 +173,15 @@
   128693673984).
 
 ### Changed
+- `e3/scripts/r2_gate.py` gained `--tag-prefix`: artifact names carry the prefix (a re-run no longer
+  overwrites earlier evidence) while the `/tmp` pid/log tag keeps the plain name (no stale pid file left
+  behind). That is exactly what this round needed: re-running the R1/R2 gates rewrites files like
+  `graph-*.txt`, and overwriting them would drop the raw output a previous conclusion was checked against.
+- Erratum (round 5/6 conclusion): "non-root on 395-A cannot register even 3 MiB per rail" should read
+  "the **cumulative** locked-memory budget of 8 MiB can be eaten by rails × slots". It does not reproduce
+  with plain MRs (two rails of 3 MiB, and even of 4 MiB, both succeed); what matches 8 MiB is round 6's
+  24-slot case (13.1 MB), and only if that process was non-root (as root, 64 MiB of MRs succeeds here).
+  Why that 3 MiB run failed is still unknown and recorded as such.
 - `comm_pair`'s completion deadline default drops from 2 s to **100 ms** (`--poll-ms 2000` reproduces the old
   behaviour exactly, so historical data stays comparable); the `tools/roce` library keeps 2 s because it also
   serves one-off bench and bring-up paths where a slow peer is not a dead rail. Basis: the linear

@@ -7,6 +7,21 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- `e3/scripts/r13_memlock.c`：量锁页预算的探针（`mlock` / 连续 `ibv_reg_mr` / 两 rail 各一块三种形状），
+  配 `e3/state/r13-memlock-*.txt` 的原始日志。它把 STATE §9.8 前置 ⑤ 结掉：**上限是累计
+  `RLIMIT_MEMLOCK`**，395-A 非 root 为 8 MiB（`mlock` 8 MiB 成功、9 MiB `ENOMEM`；1 MiB MR 第 8 个失败；
+  两 rail 各 4 MiB 恰好成功、各 5 MiB 第二个失败），root 与 `setcap cap_ipc_lock+ep` 都能绕过
+  （实测 32 MiB `mlock`、64 MiB MR）。两个坑：`/tmp` 是 `nosuid` 挂载 → file capability 被忽略；
+  `tools/roce/mem.cpp` 把每个 buffer 向上取整到 2 MiB，`--staging-mib 3` 实际锁 4 MiB/rail。
+  两台不对称（B 非 root 是 unlimited），所以大窗口只会在 395-A 上以"第二条 rail ENOMEM"静默降级
+  （ADR-0018 附录 9）。现役二进制同样撞这堵墙：同一份 `comm_pair --staging-mib 8 --mode idle`，
+  A 上非 root 直接 `transport setup failed: ibv_reg_mr: Cannot allocate memory`（rc=1、没有 `INFO` 行），
+  root 下 `rails_up=2`、`MODE idle OK`、rc=0。
+- `e3/scripts/r13_ssd_scan.sh`：只读的移动固态盘点（`lsblk -S`/`blkid`/`lsusb -t`/`dmesg`/挂载点），
+  给"盘上有现成模型就不用传 78 GB"这条捷径一个可重跑的判据。第三次实测仍是盘不在机器上。
+- `e3/artifacts/r13-gates.md`：R1/R2 在现二进制上的复验数字（R1 文本 sha256 `eee3ff50…` 与 round 10
+  逐字节相同；R2 `Z_FNV64 1fcce799edeede7a`、rel `1.09441352e-07`、`A2AV_VERIFY PASS`）、
+  D2H/H2D 五档复测、固态盘点、锁页预算全文与下一轮开工条件。
 - `tools/roce/`：数据面完成超时从硬编码改成**可配**。`RailSet::poll_slice_ns` 由
   `ROCE_POLL_SLICE_US`（钳位 50 µs–60 s）或 `comm_pair --poll-ms` 设定，`exchange2()`/`write_to()`
   用它代替原来写死的 2 s，实际值打进 `INFO ... poll_slice_us=`。这条值就是**拔掉一条 rail 的代价**：
@@ -117,6 +132,13 @@
   128693673984）。
 
 ### 变更
+- `e3/scripts/r2_gate.py` 加 `--tag-prefix`：artifact 名带前缀（复跑不覆盖旧证据），`/tmp` 的 pid/log
+  tag 保持原名（避免旧 pid 文件残留）。理由就是本轮：R1/R2 复验会重写 `graph-*.txt` 这类同名证据，
+  一旦覆盖，前一轮的结论就失去了可核对的原始输出。
+- 勘误（round 5/6 的旧结论）："395-A 非 root 连 3 MiB/rail 都注册不了"应改成"**累计**锁页预算 8 MiB
+  会被 rail×槽位吃穿"。本轮用纯 MR 复现不出来（两 rail 各 3 MiB、甚至各 4 MiB 都成功），能对上 8 MiB
+  的是 round 6 的 24 槽案例（13.1 MB），且只有当时进程是非 root 才成立（root 下 64 MiB MR 都行）。
+  那次 3 MiB 为何失败仍未查清，按"未知"记录。
 - `comm_pair` 的完成超时默认值从 2 s 改为 **100 ms**（`--poll-ms 2000` 精确复现旧行为，便于和历史数据对比）；
   `tools/roce` 库自身仍是 2 s —— 它还要服务一次性 bench / 建链路径，那里"对端慢"不等于"rail 死了"。
   依据：同一拔线闸门 2 s/200 ms/50 ms → 2002/202/52 ms 的线性关系，加上不拔线对照 20000 次 `retries=0`、

@@ -458,3 +458,65 @@ misbehaves" to the plan: **explicit D2H/H2D with the layer's collective run on a
 root-cause understanding of the copy semantics in the CPU-after-accel split. `set_tensor_backend()` is
 not a foundation for TP slicing.
 
+## Addendum 9 — the locked-memory budget is cumulative, and only one box has one (2026-11-30, round 13)
+
+Precondition 5 of the R3 list (`STATE.md` §9.8) — "on 395-A a non-root process cannot even register
+3 MiB per rail (`ibv_reg_mr: ENOMEM`), while root registers 1–16 MiB with the same `ulimit -l`, cause
+unknown" — is closed. Probe: `e3/scripts/r13_memlock.c`; logs `e3/state/r13-memlock-*.txt`; write-up
+`e3/artifacts/r13-gates.md` §7. All numbers measured this round.
+
+**1. The wall is `RLIMIT_MEMLOCK`, counted over the whole process.** On 395-A as `euid=1000` the limit
+is 8388608 B (soft = hard), and three independent probes stop at the same 8 MiB:
+
+| probe | result |
+|:--|:--|
+| `mlock()` anonymous mappings | 1/2/4/6/8 MiB ok (`VmLck` 8192 kB at the top), 9/12/16/32 MiB `ENOMEM` |
+| `ibv_reg_mr()` of 1 MiB buffers, back to back | 7 ok, **8th fails** |
+| two buffers, the shape of a 2-rail staging allocation | 3 MiB each ok (6 MiB), 4 MiB each ok (8 MiB), **5 MiB each: second fails** (10 MiB) |
+
+**2. Root does not have a bigger limit, it bypasses it.** As root `/proc/self/limits` still says
+8388608 bytes, yet `mlock` of 32 MiB succeeds and 64 consecutive 1 MiB MRs (64 MiB) succeed. That is
+`CAP_IPC_LOCK`, not a different `ulimit`. The same bypass works for a non-root binary carrying
+`setcap cap_ipc_lock+ep` — measured: `mlock` 32 MiB and 64 MiB of MRs as `euid=1000`.
+
+**3. `VmLck` does not count mlx4 MRs.** It stays at 0 while seven 1 MiB MRs are held; only `mlock()`
+moves it. That is why the budget cannot be read out of `/proc` and had to be measured by registering
+until failure — and why it looked like driver folklore.
+
+**4. Two deployment traps this round found.**
+
+- File capabilities are ignored on `nosuid` mounts. The same probe with `cap_ipc_lock+ep` works from
+  `/home/<user>/` and does nothing from `/tmp`, which is `tmpfs rw,nosuid,nodev`. A "just setcap it"
+  fix silently does nothing if the binary lives on a nosuid mount.
+- `tools/roce/mem.cpp` rounds every staging buffer up to a 2 MiB multiple (`posix_memalign` +
+  `aligned`), so `--staging-mib 3` locks 4 MiB per rail and `--staging-mib 5` locks 6 MiB. Budget
+  against the rounded value.
+
+**5. The two boxes are not symmetric, and that asymmetry is the risk.**
+
+| box | non-root `RLIMIT_MEMLOCK` | 2 × 8 MiB rails | 2 × 32 MiB rails |
+|:--|:--|:--|:--|
+| 395-A | 8 MiB (hard limit, cannot be raised from inside) | impossible | impossible |
+| 395-B | unlimited | ok | ok |
+
+A larger communication window therefore fails *only* on 395-A, and fails as a silent degradation
+(second rail's `ibv_reg_mr` returns `ENOMEM`), which is exactly the shape of the round-6 incident where
+rail 2 disappeared. Rule for R3 onward: any window above roughly 3 MiB per rail must run as root or
+with `cap_ipc_lock`, and any per-rail buffer count change must be re-budgeted against this table.
+
+**7. The deployed binary demonstrates it, not just the probe.** The same `comm_pair` and the same
+command (`--role client --staging-mib 8 --mode idle`, peer started the same way) differ only by uid:
+as `euid=1000` on 395-A it prints `comm_pair: transport setup failed: ibv_reg_mr: Cannot allocate
+memory` and exits 1 without ever reaching the `INFO` line; as root it reports `rails_up=2`,
+`MODE idle OK`, rc=0. The same server command on 395-B as `euid=1000` works, because that box has no
+budget. So the gates run under `sudo` for a measured reason, and anything that runs the runner as a
+service on 395-A will fail at bring-up while looking like a hardware fault.
+
+**8. Correction to a historical claim.** Round 5/6 recorded "non-root cannot register even 3 MiB per
+rail". That does not reproduce with plain MRs — two 3 MiB (and two 4 MiB) buffers both succeed. What
+does match the 8 MiB budget is round 6's 24-slot case (6.55 MB per rail, 13.1 MB for two), and only if
+that process was non-root (as root, 64 MiB of MRs succeeds here). The honest statement is "the non-root
+budget is 8 MiB *cumulative*, and rails × slots can eat it"; why that particular 3 MiB run failed is
+still unexplained (the process likely held other locked pages).
+
+
