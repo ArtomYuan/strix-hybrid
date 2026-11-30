@@ -22,6 +22,8 @@
 //   survive   one allreduce node executed --iters times while an external
 //             process pulls a rail: does the *op layer* fail over the way the
 //             transport layer does (R2 gap 2)
+//   staged    explicit D2H -> CPU collective -> H2D around accel matmuls, with
+//             per-stage p50/p99 and two single-machine references (the R3 base)
 //   idle      transport only (bring-up check, no ggml)
 //
 // Roles: server = rank 0 (395-A), client = rank 1 (395-B).
@@ -57,6 +59,7 @@ struct Args {
     bool no_comm = false;
     int iters = 20;
     int bench_mib = 1;
+    int bench_kib = 0;  // overrides bench_mib when > 0 (payload sweep below 1 MiB)
     int check_every = 50;
     int report_every = 200;
     bool verbose = false;
@@ -72,6 +75,10 @@ struct Args {
     // collective on the CPU, so "sched costs ~1 ms" would really be "sched
     // pushed the graph onto the CPU".
     bool pin_accel = false;
+    // staged mode only, diagnostic: keep the big accel buffers allocated but skip
+    // the matmuls inside the loop. Separates 'the allocation exists' from 'the GPU
+    // is executing' when the collective's in-pipeline cost is being accounted.
+    bool skip_compute = false;
     // problem sizes for the graph mode
     int64_t K = 512;  // in-features
     int64_t M = 256;  // out-features (per-rank partials sum to the same M)
@@ -80,9 +87,9 @@ struct Args {
 
 void usage(const char * p) {
     std::printf(
-        "usage: %s [--role server|client] [--mode graph|bench|alltoall|d2h|sched|survive|idle]\n"
+        "usage: %s [--role server|client] [--mode graph|bench|alltoall|d2h|sched|staged|survive|idle]\n"
         "          [--peer IP] [--port N] [--devs a,b] [--staging-mib N]\n"
-        "          [--no-comm] [--iters N] [--bench-mib N] [--K N] [--M N] [--L N]\n"
+        "          [--no-comm] [--iters N] [--bench-mib N|--bench-kib N] [--K N] [--M N] [--L N]\n"
         "          [--check-every N] [--report-every N] [--poll-ms N] [--pin-accel] [--verbose]\n"
         "        (--poll-ms defaults to 100; 2000 restores the old 2 s behaviour)\n",
         p);
@@ -111,6 +118,7 @@ Args parse(int argc, char ** argv) {
         else if (k == "--staging-mib" && i + 1 < argc) a.staging_mib = (size_t) std::stoul(val());
         else if (k == "--iters" && i + 1 < argc) a.iters = std::stoi(val());
         else if (k == "--bench-mib" && i + 1 < argc) a.bench_mib = std::stoi(val());
+        else if (k == "--bench-kib" && i + 1 < argc) a.bench_kib = std::stoi(val());
         else if (k == "--K" && i + 1 < argc) a.K = std::stoll(val());
         else if (k == "--M" && i + 1 < argc) a.M = std::stoll(val());
         else if (k == "--L" && i + 1 < argc) a.L = std::stoll(val());
@@ -119,6 +127,7 @@ Args parse(int argc, char ** argv) {
         else if (k == "--report-every" && i + 1 < argc) a.report_every = std::max(1, std::stoi(val()));
         else if (k == "--poll-ms" && i + 1 < argc) a.poll_ms = std::stoi(val());
         else if (k == "--pin-accel") a.pin_accel = true;
+        else if (k == "--skip-compute") a.skip_compute = true;
         else if (k == "--verbose") a.verbose = true;
         else { usage(argv[0]); std::exit(2); }
     }
@@ -273,7 +282,8 @@ int run_bench_mode(const Args & a) {
     ggml_backend_t cpu = ggml_backend_cpu_init();
     if (!cpu) return 1;
 
-    const size_t bytes = (size_t) a.bench_mib * 1024u * 1024u;
+    const size_t bytes = a.bench_kib > 0 ? (size_t) a.bench_kib * 1024u
+                                        : (size_t) a.bench_mib * 1024u * 1024u;
     const size_t n = bytes / sizeof(float);
     ggml_context * ctx = nullptr;
     if (!make_ctx(&ctx, ggml_tensor_overhead() * 8 + ggml_graph_overhead())) return 1;
@@ -746,6 +756,345 @@ int run_sched_mode(const Args & a) {
     return max_rel <= 1e-3 ? 0 : 1;
 }
 
+// --- staged: explicit D2H/H2D around a CPU-side collective -------------------
+//
+// The R3 foundation, gated before any graph in the fork is touched. The
+// alternative route died in round 12: asking ggml_backend_sched to keep the
+// consumer on the accel backend after a CPU-only collective produced values that
+// were wrong by 1.0e7 *and* bit-identical on both ranks (ADR-0018 addendum 8),
+// so cross-rank digest equality would have certified it. R3 therefore stages the
+// collective through host memory by hand, and this mode is that handoff:
+//
+//   matmul on accel -> tensor_get straight into the CPU tensor (D2H)
+//   -> allreduce as a CPU graph node -> tensor_set straight out of it (H2D)
+//   -> matmul on accel
+//
+// No intermediate host buffers: the copy lands in, and leaves from, the exact
+// memory the collective callback reads and writes. That is what R3 would do.
+//
+// Two single-machine references from the same fixtures:
+//   * CPU   (W0+W1, same kernels)       — the gate criterion
+//   * accel (same graph, no collective) — so a numeric delta of the iGPU backend
+//     is not blamed on the handoff, and so "staging costs X" has a control
+//
+// Per-stage cost is reported as p50/p99 next to the mean: R3's "is TP=2 faster"
+// is a budget question, and round 14/15 measured the same op-level mean drifting
+// 834 -> 1513 -> 8671 us across runs, which a single mean cannot express.
+int run_staged_mode(const Args & a) {
+    ggml_backend_load_all();
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    if (!cpu) {
+        std::printf("STAGED_NO_CPU\n");
+        return 1;
+    }
+
+    ggml_backend_dev_t accdev = nullptr;
+    const size_t nd = ggml_backend_dev_count();
+    for (size_t i = 0; i < nd; ++i) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+        std::printf("DEV %zu %s type=%d\n", i, ggml_backend_dev_name(d),
+                    (int) ggml_backend_dev_type(d));
+        if (!accdev && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            accdev = d;
+        }
+    }
+    if (!accdev) {
+        std::printf("STAGED_NO_ACCEL detail=only-CPU-devices\n");
+        ggml_backend_free(cpu);
+        return 1;
+    }
+    ggml_backend_t acc = ggml_backend_dev_init(accdev, nullptr);
+    if (!acc) {
+        std::printf("STAGED_ACCEL_INIT_FAIL dev=%s\n", ggml_backend_dev_name(accdev));
+        ggml_backend_free(cpu);
+        return 1;
+    }
+
+    const int64_t K = a.K, M = a.M, L = a.L;
+    const size_t payload = (size_t) M * sizeof(float);
+    const int iters = a.iters < 1 ? 1 : a.iters;
+
+    ggml_context * cA = nullptr;   // accel: partial product of this rank
+    ggml_context * cB = nullptr;   // accel: consumer matmul, y fed from host
+    ggml_context * cR = nullptr;   // accel: single-machine reference
+    ggml_context * cX = nullptr;   // CPU:   single-machine reference
+    ggml_context * cC = nullptr;   // CPU:   the collective
+    ggml_cgraph * gA = nullptr;
+    ggml_cgraph * gB = nullptr;
+    ggml_cgraph * gR = nullptr;
+    ggml_cgraph * gX = nullptr;
+    ggml_cgraph * gC = nullptr;
+    ggml_backend_buffer_t bA = nullptr, bB = nullptr, bR = nullptr, bX = nullptr,
+                          bC = nullptr;
+    ggml_tensor *W_loc = nullptr, *x = nullptr, *yA = nullptr;
+    ggml_tensor *V2 = nullptr, *yH = nullptr, *zA = nullptr;
+    ggml_tensor *Wsum = nullptr, *rx = nullptr, *rV = nullptr, *zAR = nullptr;
+    ggml_tensor *rW0 = nullptr, *rW1 = nullptr, *rxx = nullptr, *rVV = nullptr, *rY = nullptr,
+                *rZ = nullptr;
+    ggml_tensor *hIn = nullptr, *yC = nullptr;
+
+    const size_t ctx_bytes = ggml_tensor_overhead() * 32 + ggml_graph_overhead();
+    auto cleanup = [&]() {
+        if (bA) ggml_backend_buffer_free(bA);
+        if (bB) ggml_backend_buffer_free(bB);
+        if (bR) ggml_backend_buffer_free(bR);
+        if (bX) ggml_backend_buffer_free(bX);
+        if (bC) ggml_backend_buffer_free(bC);
+        if (cA) ggml_free(cA);
+        if (cB) ggml_free(cB);
+        if (cR) ggml_free(cR);
+        if (cX) ggml_free(cX);
+        if (cC) ggml_free(cC);
+    };
+
+    if (!make_ctx(&cA, ctx_bytes) || !make_ctx(&cB, ctx_bytes) || !make_ctx(&cR, ctx_bytes) ||
+        !make_ctx(&cX, ctx_bytes) || !make_ctx(&cC, ctx_bytes)) {
+        std::printf("STAGED_CTX_FAIL\n");
+        cleanup();
+        ggml_backend_free(acc);
+        ggml_backend_free(cpu);
+        return 1;
+    }
+
+    // (1) accel: y_partial = W_loc * x
+    W_loc = ggml_new_tensor_2d(cA, GGML_TYPE_F32, K, M);
+    x     = ggml_new_tensor_2d(cA, GGML_TYPE_F32, K, 1);
+    yA    = ggml_mul_mat(cA, W_loc, x);
+    gA    = ggml_new_graph(cA);
+    ggml_build_forward_expand(gA, yA);
+
+    // (2) accel: z = V * y, y written by the host copy
+    V2 = ggml_new_tensor_2d(cB, GGML_TYPE_F32, M, L);
+    yH = ggml_new_tensor_2d(cB, GGML_TYPE_F32, M, 1);
+    zA = ggml_mul_mat(cB, V2, yH);
+    gB = ggml_new_graph(cB);
+    ggml_build_forward_expand(gB, zA);
+
+    // (3) accel reference: same two matmuls, no collective at all
+    Wsum = ggml_new_tensor_2d(cR, GGML_TYPE_F32, K, M);
+    rx   = ggml_new_tensor_2d(cR, GGML_TYPE_F32, K, 1);
+    rV   = ggml_new_tensor_2d(cR, GGML_TYPE_F32, M, L);
+    zAR  = ggml_mul_mat(cR, rV, ggml_mul_mat(cR, Wsum, rx));
+    gR   = ggml_new_graph(cR);
+    ggml_build_forward_expand(gR, zAR);
+
+    // (4) CPU reference: the same computation, same kernels as the graph mode
+    rW0 = ggml_new_tensor_2d(cX, GGML_TYPE_F32, K, M);
+    rW1 = ggml_new_tensor_2d(cX, GGML_TYPE_F32, K, M);
+    rxx = ggml_new_tensor_2d(cX, GGML_TYPE_F32, K, 1);
+    rVV = ggml_new_tensor_2d(cX, GGML_TYPE_F32, M, L);
+    rY  = ggml_mul_mat(cX, ggml_add(cX, rW0, rW1), rxx);
+    rZ  = ggml_mul_mat(cX, rVV, rY);
+    gX  = ggml_new_graph(cX);
+    ggml_build_forward_expand(gX, rZ);
+
+    // (5) CPU: the collective, reading/writing the tensors the copies target
+    hIn = ggml_new_tensor_2d(cC, GGML_TYPE_F32, M, 1);
+    yC  = ggml_comm_allreduce_tagged(cC, hIn, &g_comm, "staged.allreduce");
+    gC  = ggml_new_graph(cC);
+    ggml_build_forward_expand(gC, yC);
+
+    bA = ggml_backend_alloc_ctx_tensors(cA, acc);
+    bB = ggml_backend_alloc_ctx_tensors(cB, acc);
+    bR = ggml_backend_alloc_ctx_tensors(cR, acc);
+    bX = ggml_backend_alloc_ctx_tensors(cX, cpu);
+    bC = ggml_backend_alloc_ctx_tensors(cC, cpu);
+    if (!bA || !bB || !bR || !bX || !bC) {
+        std::printf("STAGED_ALLOC_FAIL A=%d B=%d R=%d X=%d C=%d\n", bA != nullptr, bB != nullptr,
+                    bR != nullptr, bX != nullptr, bC != nullptr);
+        cleanup();
+        ggml_backend_free(acc);
+        ggml_backend_free(cpu);
+        return 1;
+    }
+
+    std::vector<float> h((size_t) (K * M)), h1((size_t) (K * M)), hsum((size_t) (K * M));
+    std::vector<float> hx((size_t) K), hv((size_t) (M * L));
+    fill_lcg(h.data(), h.size(), 1000u);    // W0
+    fill_lcg(h1.data(), h1.size(), 2000u);  // W1
+    fill_lcg(hx.data(), hx.size(), 3000u);  // x
+    fill_lcg(hv.data(), hv.size(), 4000u);  // V
+    for (size_t i = 0; i < h.size(); ++i) hsum[i] = h[i] + h1[i];
+
+    const int rank = g_comm.rs ? g_comm.rs->rank : 0;
+    ggml_backend_tensor_set(W_loc, (rank == 0 ? h : h1).data(), 0, ggml_nbytes(W_loc));
+    ggml_backend_tensor_set(x, hx.data(), 0, ggml_nbytes(x));
+    ggml_backend_tensor_set(V2, hv.data(), 0, ggml_nbytes(V2));
+    ggml_backend_tensor_set(yH, hx.data(), 0, ggml_nbytes(yH));  // placeholder, overwritten
+    ggml_backend_tensor_set(Wsum, hsum.data(), 0, ggml_nbytes(Wsum));
+    ggml_backend_tensor_set(rx, hx.data(), 0, ggml_nbytes(rx));
+    ggml_backend_tensor_set(rV, hv.data(), 0, ggml_nbytes(rV));
+    ggml_backend_tensor_set(rW0, h.data(), 0, ggml_nbytes(rW0));
+    ggml_backend_tensor_set(rW1, h1.data(), 0, ggml_nbytes(rW1));
+    ggml_backend_tensor_set(rxx, hx.data(), 0, ggml_nbytes(rxx));
+    ggml_backend_tensor_set(rVV, hv.data(), 0, ggml_nbytes(rVV));
+    ggml_backend_tensor_set(hIn, std::vector<float>((size_t) M, 0.0f).data(), 0,
+                            ggml_nbytes(hIn));
+
+    std::vector<double> t_mm1, t_d2h, t_comm, t_h2d, t_mm2, t_all;
+    int fail_stage = -1;
+
+    // it == -1 is the untimed warm-up: first ROCm launch loads kernels, first
+    // transport call touches QP caches, and neither belongs in a p50.
+    for (int it = -1; it < iters && fail_stage < 0; ++it) {
+        const int64_t t0 = ggml_time_us();
+        if (!a.skip_compute && ggml_backend_graph_compute(acc, gA) != GGML_STATUS_SUCCESS) {
+            fail_stage = 1;
+            break;
+        }
+        ggml_backend_synchronize(acc);
+        const int64_t t1 = ggml_time_us();
+        // D2H straight into the CPU tensor the collective will read.
+        ggml_backend_tensor_get(yA, hIn->data, 0, payload);
+        ggml_backend_synchronize(acc);
+        const int64_t t2 = ggml_time_us();
+        // The collective itself: a graph node, not a side channel.
+        if (ggml_backend_graph_compute(cpu, gC) != GGML_STATUS_SUCCESS) {
+            fail_stage = 3;
+            break;
+        }
+        ggml_backend_synchronize(cpu);
+        const int64_t t3 = ggml_time_us();
+        // H2D straight out of the collective's output tensor.
+        ggml_backend_tensor_set(yH, yC->data, 0, payload);
+        ggml_backend_synchronize(acc);
+        const int64_t t4 = ggml_time_us();
+        if (!a.skip_compute && ggml_backend_graph_compute(acc, gB) != GGML_STATUS_SUCCESS) {
+            fail_stage = 5;
+            break;
+        }
+        ggml_backend_synchronize(acc);
+        const int64_t t5 = ggml_time_us();
+        if (it >= 0) {
+            t_mm1.push_back((double) (t1 - t0));
+            t_d2h.push_back((double) (t2 - t1));
+            t_comm.push_back((double) (t3 - t2));
+            t_h2d.push_back((double) (t4 - t3));
+            t_mm2.push_back((double) (t5 - t4));
+            t_all.push_back((double) (t5 - t0));
+        }
+    }
+    if (fail_stage >= 0) {
+        std::printf("STAGED_COMPUTE_FAIL stage=%d\n", fail_stage);
+        cleanup();
+        ggml_backend_free(acc);
+        ggml_backend_free(cpu);
+        return 1;
+    }
+
+    // --- references (computed after the timed loop, so they cost it nothing) --
+    if (ggml_backend_graph_compute(acc, gR) != GGML_STATUS_SUCCESS ||
+        ggml_backend_graph_compute(cpu, gX) != GGML_STATUS_SUCCESS) {
+        std::printf("STAGED_REF_FAIL\n");
+        cleanup();
+        ggml_backend_free(acc);
+        ggml_backend_free(cpu);
+        return 1;
+    }
+    ggml_backend_synchronize(acc);
+    ggml_backend_synchronize(cpu);
+
+    int64_t t_ref_sum = 0;
+    for (int i = 0; i < 3; ++i) {
+        const int64_t ti = ggml_time_us();
+        ggml_backend_graph_compute(cpu, gX);
+        ggml_backend_synchronize(cpu);
+        t_ref_sum += ggml_time_us() - ti;
+    }
+    int64_t t_accref_sum = 0;
+    for (int i = 0; i < 3; ++i) {
+        const int64_t ti = ggml_time_us();
+        ggml_backend_graph_compute(acc, gR);
+        ggml_backend_synchronize(acc);
+        t_accref_sum += ggml_time_us() - ti;
+    }
+
+    std::vector<float> hz((size_t) L), hzcpu((size_t) L), hzacc((size_t) L);
+    std::vector<float> hy((size_t) M), hyref((size_t) M);
+    ggml_backend_tensor_get(zA, hz.data(), 0, ggml_nbytes(zA));
+    ggml_backend_tensor_get(rZ, hzcpu.data(), 0, ggml_nbytes(rZ));
+    ggml_backend_tensor_get(zAR, hzacc.data(), 0, ggml_nbytes(zAR));
+    ggml_backend_tensor_get(rY, hyref.data(), 0, ggml_nbytes(rY));
+    std::memcpy(hy.data(), yC->data, ggml_nbytes(yC) < payload ? ggml_nbytes(yC) : payload);
+
+    auto rel = [](const std::vector<float> & got, const std::vector<float> & want, double & mx) {
+        double scale = 0.0;
+        mx = 0.0;
+        for (float v : want) scale = std::fmax(scale, std::fabs((double) v));
+        for (size_t i = 0; i < got.size(); ++i) {
+            const double d = std::fabs((double) got[i] - (double) want[i]);
+            if (scale > 0) mx = std::fmax(mx, d / scale);
+        }
+    };
+    double z_vs_cpu = 0.0, z_vs_acc = 0.0, acc_vs_cpu = 0.0, y_vs_cpu = 0.0;
+    rel(hz, hzcpu, z_vs_cpu);
+    rel(hz, hzacc, z_vs_acc);
+    rel(hzacc, hzcpu, acc_vs_cpu);
+    rel(hy, hyref, y_vs_cpu);
+
+    auto mean = [](const std::vector<double> & v) {
+        if (v.empty()) return 0.0;
+        double s = 0.0;
+        for (double x : v) s += x;
+        return s / (double) v.size();
+    };
+    auto quant = [](std::vector<double> v, double q) {
+        if (v.empty()) return 0.0;
+        std::sort(v.begin(), v.end());
+        size_t i = (size_t) (q * (double) (v.size() - 1) + 0.5);
+        if (i >= v.size()) i = v.size() - 1;
+        return v[i];
+    };
+
+    const double p50_mm1 = quant(t_mm1, 0.50), p50_d2h = quant(t_d2h, 0.50);
+    const double p50_comm = quant(t_comm, 0.50), p50_h2d = quant(t_h2d, 0.50);
+    const double p50_mm2 = quant(t_mm2, 0.50), p50_all = quant(t_all, 0.50);
+    const double sum_p50 = p50_mm1 + p50_d2h + p50_comm + p50_h2d + p50_mm2;
+
+    std::printf("MODE staged BLOCK 1\n");
+    std::printf("RANK %d ACTIVE %d\n", rank, g_comm.active ? 1 : 0);
+    std::printf("STAGED_ACCEL %s\n", ggml_backend_name(acc));
+    std::printf("PROBLEM K=%lld M=%lld L=%lld PAYLOAD_BYTES %zu ITERS %d\n", (long long) K,
+                (long long) M, (long long) L, payload, iters);
+    std::printf("STAGE_P50_US matmul1=%.1f d2h=%.1f comm=%.1f h2d=%.1f matmul2=%.1f total=%.1f\n",
+                p50_mm1, p50_d2h, p50_comm, p50_h2d, p50_mm2, p50_all);
+    std::printf("STAGE_P99_US matmul1=%.1f d2h=%.1f comm=%.1f h2d=%.1f matmul2=%.1f total=%.1f\n",
+                quant(t_mm1, 0.99), quant(t_d2h, 0.99), quant(t_comm, 0.99), quant(t_h2d, 0.99),
+                quant(t_mm2, 0.99), quant(t_all, 0.99));
+    std::printf("STAGE_MEAN_US matmul1=%.1f d2h=%.1f comm=%.1f h2d=%.1f matmul2=%.1f total=%.1f\n",
+                mean(t_mm1), mean(t_d2h), mean(t_comm), mean(t_h2d), mean(t_mm2), mean(t_all));
+    if (sum_p50 > 0) {
+        std::printf("STAGE_SHARE_P50 d2h=%.1f%% h2d=%.1f%% copies=%.1f%% comm=%.1f%% "
+                    "matmul=%.1f%%\n",
+                    100.0 * p50_d2h / sum_p50, 100.0 * p50_h2d / sum_p50,
+                    100.0 * (p50_d2h + p50_h2d) / sum_p50, 100.0 * p50_comm / sum_p50,
+                    100.0 * (p50_mm1 + p50_mm2) / sum_p50);
+    }
+    std::printf("COPY_BW_GBPS d2h=%.2f h2d=%.2f comm_p05=%.2f\n",
+                p50_d2h > 0 ? payload / (p50_d2h * 1e3) : 0.0,
+                p50_h2d > 0 ? payload / (p50_h2d * 1e3) : 0.0,
+                p50_comm > 0 ? payload / (p50_comm * 1e3) : 0.0);
+    std::printf("T_CPUREF_AVG_US %.1f T_ACCELREF_AVG_US %.1f\n", t_ref_sum / 3.0, t_accref_sum / 3.0);
+    std::printf("Y_FNV64 %016llx YREF_FNV64 %016llx Y_MAX_REL_ERR %.9g\n",
+                (unsigned long long) fnv1a(hy.data(), hy.size() * sizeof(float)),
+                (unsigned long long) fnv1a(hyref.data(), hyref.size() * sizeof(float)), y_vs_cpu);
+    std::printf("Z_FNV64 %016llx\n", (unsigned long long) fnv1a(hz.data(), hz.size() * sizeof(float)));
+    std::printf("ZREF_FNV64 %016llx\n",
+                (unsigned long long) fnv1a(hzcpu.data(), hzcpu.size() * sizeof(float)));
+    std::printf("ZACC_FNV64 %016llx\n",
+                (unsigned long long) fnv1a(hzacc.data(), hzacc.size() * sizeof(float)));
+    std::printf("MAX_REL_ERR %.9g MAX_REL_ERR_VS_ACCEL %.9g ACCEL_REF_VS_CPU %.9g\n", z_vs_cpu,
+                z_vs_acc, acc_vs_cpu);
+    std::printf("EQUAL_WITHIN_FP16 %s\n", z_vs_cpu <= 1e-3 ? "PASS" : "FAIL");
+    ggml_comm_report(&g_comm);
+
+    const int rc = z_vs_cpu <= 1e-3 ? 0 : 1;
+    cleanup();
+    ggml_backend_free(acc);
+    ggml_backend_free(cpu);
+    return rc;
+}
+
 // --- survive: the op layer under a physical rail pull ------------------------
 //
 // R2's second gap. One allreduce node, executed --iters times, each iteration
@@ -757,7 +1106,8 @@ int run_survive_mode(const Args & a) {
     ggml_backend_t cpu = ggml_backend_cpu_init();
     if (!cpu) return 1;
 
-    const size_t bytes = (size_t) a.bench_mib * 1024u * 1024u;
+    const size_t bytes = a.bench_kib > 0 ? (size_t) a.bench_kib * 1024u
+                                        : (size_t) a.bench_mib * 1024u * 1024u;
     const size_t n = bytes / sizeof(float);
     ggml_context * ctx = nullptr;
     if (!make_ctx(&ctx, ggml_tensor_overhead() * 8 + ggml_graph_overhead())) return 1;
@@ -884,6 +1234,7 @@ int main(int argc, char ** argv) {
     else if (a.mode == "alltoall") rc = run_alltoall_mode(a);
     else if (a.mode == "d2h") rc = run_d2h_mode(a);
     else if (a.mode == "sched") rc = run_sched_mode(a);
+    else if (a.mode == "staged") rc = run_staged_mode(a);
     else if (a.mode == "survive") rc = run_survive_mode(a);
     else if (a.mode == "idle") std::printf("MODE idle OK\n");
     else { std::printf("MODE unknown %s\n", a.mode.c_str()); rc = 2; }

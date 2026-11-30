@@ -131,6 +131,17 @@
 - `AGENTS.md`：人与 Agent 共用的协作规则（启动/收尾顺序、修改边界、不可逆操作审批清单、身份与归属、安全基线、完成判定、交接契约、门禁位置、元规则）。
 - `docs/HANDOFF.template.md`：交接快照字段模板（实例只存内网 docs 树，不进公开库）。
 - `tools/security/scan_identifiers.py` + `make security-scan`：推送前硬门禁（标识与凭据扫描，占位命名空间白名单，输出脱敏）。
+- `tools/runner/comm_pair --mode staged`（+ `--bench-kib`、`--skip-compute`）与
+  `e3/scripts/r2_gate.py staged`：R3 的底座闸门——accel 上算 matmul → 显式 D2H（直接写进集合算子要读的
+  CPU 张量）→ CPU 图里的 `allreduce` → 显式 H2D（直接取该节点输出）→ accel 上算第二个 matmul，
+  并且**同时**给单机 CPU 参考（判据）与单机 accel 参考（分离 iGPU 归约顺序的贡献），每阶段报 p50/p99。
+  两机四个尺寸全 PASS，最差相对误差 `2.35e-07`（判据 `1e-3`）。`--bench-kib` 给单算子补上 1 MiB 以下的
+  尺寸曲线（4 KiB–1 MiB，无断崖，1 MiB = 429 µs = 2.44 GB/s = 70% 单 rail 线速）。
+- `e3/artifacts/r16-gates.md`：本轮全部数字与口径——R3 底座的四个尺寸闸门与分档预算、单算子尺寸曲线、
+  **"同进程里跑一次 accel matmul 会让随后的集合算子从 35 µs 变 1.6 ms"**（跳过 matmul 立刻回到 35 µs，
+  机制未分离，三个一分钟级的判定实验已写死）、`--skip-compute` 负向对照（两端 digest 相同而答案是错的）、
+  R1/R2 第五次复验、`calls=1` 的 `COMM_STAT` 在同一天 349→105,954 µs（303×）、固态第 6 查、
+  以及 G12 的新证据：源侧 `SHA256SUMS`/`sizes.expected` **只有 5 片**，缺片在发布侧清单里就不存在。
 
 ### 修复
 - `tools/roce/rpc-multirail/`：分条现在是**有据的无损**，不再只有「rc=0」——30 轮 / 390 连接全部 rc=0、

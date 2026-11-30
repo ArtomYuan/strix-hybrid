@@ -634,3 +634,66 @@ item of that decision that did not need new data.
 **7. Rollback.** Runtime: `GGML_RPC_NO_STRIPE=1` (five legs above). Build: restore the three `.r8` files
 and rebuild `libggml-rpc` — the gate for the restored binaries is the round 8/9 evidence, which still
 describes them.
+
+## Addendum 12 — the R3 foundation is a handoff, and the hop that costs is not the transport (2026-11-30, round 16)
+
+R3 has to run a collective *between* an accel op and its consumer. Addendum 8 killed the scheduler route
+(`set_tensor_backend` after a CPU-only op produced values wrong by 1e7 that were bit-identical on both ranks).
+That left the documented fallback: stage the collective through host memory by hand. This round built that
+fallback as a gate (`comm_pair --mode staged`) before touching any graph in the fork, exactly as
+STATE §9.12/§9.13 required. No TP slice, no expert shard, and the fork's graph builder was not modified.
+
+**1. The mechanism that is now the base.** Per rank, per iteration, one explicit hop sequence:
+accel `mul_mat` → `ggml_backend_tensor_get` **directly into the CPU tensor the collective node reads** →
+the collective as a CPU graph node (`ggml_map_custom1`, unchanged from Addendum 7) →
+`ggml_backend_tensor_set` **directly out of that node's output** → accel `mul_mat`. No intermediate host
+buffers, so the numbers below are the copies R3 would actually pay.
+
+**2. It passes against a single-machine reference, not against the peer.** Two references are built from the
+same fixtures: the CPU one (`z = V·(W0+W1)·x`, the gate) and an accel one (same graph, no collective).
+Worst relative error against the CPU reference over four shapes is `2.35e-07` (criterion `1e-3`), the two
+ranks report the same `Z_FNV64` on every shape, and both ranks report the same reference digest. The accel
+reference exists so that "the numbers match" cannot be an accident of two backends sharing one rounding:
+on the 64 KiB shape the staged answer is `1.16e-07` from the accel reference while that reference is
+`2.33e-07` from the CPU one, i.e. most of the visible error is the iGPU's F32 reduction order, not the hop.
+
+**3. The budget, and why the obvious reading of it is wrong.** p50 (100 timed iterations, both ends within 5 %):
+
+| payload | D2H | collective | H2D | two matmuls | pipeline |
+|--:|--:|--:|--:|--:|--:|
+| 1 KiB | 11 µs | 11 µs | 10 µs | 27 µs | 58 µs |
+| 16 KiB | 13 µs | 24–32 µs | 16–18 µs | 207–209 µs | 264 µs |
+| 64 KiB | 8 µs | **1606 µs** | 60 µs | 269–271 µs | 1980 µs |
+
+The 64 KiB collective is not the transport. The bare transport at 64 KiB is 35 µs (§4), and the same
+staged pipeline with the matmuls skipped — same allocations, same copies, same binary — is 35 µs too.
+The 1.6 ms appears only when the loop actually executes an accel matmul each iteration, and it appears at a
+32 MiB weight but not at 4 MiB (47 µs). **The trigger is executing GPU work in the same process, not
+allocating it.** Two candidates remain unseparated (ROCm runtime queue/interrupt handling contending with the
+transport's spin-wait completion path; or a copy completion deferred into the next stage), and the three
+one-line experiments that separate them are written into `e3/artifacts/r16-gates.md` §4.3. Until they run,
+this addendum does not claim a mechanism — only the measurement.
+
+**4. Consequence for how R3 must report.** The per-stage p50s cannot be summed into a layer budget:
+the arithmetic sum for the 64 KiB shape is ~310 µs while the pipeline is 1980 µs. R3 must report the whole
+pipeline as a distribution (p50/p99) plus the coupling term separately, and never "transport + memcpy".
+
+**5. The negative control, again.** With `--skip-compute` the two ranks still agree
+(`Z_FNV64 c8a6259ce7a13383` on both) while the answer is wrong (`EQUAL_WITHIN_FP16 FAIL`). This is
+Addendum 8's trap reproduced on purpose: cross-rank digest equality certifies that the transport did not alter
+bytes, not that the computation is right. The staged gate therefore compares against the single-machine CPU
+reference, and any future gate that only compares the two ranks is not a correctness gate.
+
+**6. The transport size curve now has sub-MiB points** (new `--bench-kib`, 50 runs each, single rail):
+p50 18 / 13 / 16 / 22 / 35 / 65 / 111 / 429 µs at 4 / 8 / 16 / 32 / 64 / 128 / 256 / 1024 KiB.
+No cliff, 1 MiB = 2.44 GB/s = 70 % of the 3.46 GB/s single-rail line rate. Two caveats are recorded rather
+than smoothed: p99 hit ~100 ms at two points (the poller's post-200 µs `sleep_us(50)`, whose real cost is
+1–2 ms of timer slack), and the same 1 MiB op read 1.006 ms in round 10 versus 429 µs today, so op-level
+means are not comparable across days — the shape is, the magnitude is not.
+
+**7. What is deliberately not claimed.** All copies are measured on an APU where the accel buffer and the
+host buffer are the same physical memory; a discrete GPU would pay more. `calls=1` `COMM_STAT` lines are
+"this once" — the same 1 KiB graph leg measured 8671, 1461, 105954, 102393, 1571, 349, 1742 and 1291 µs
+in seven runs today with identical digests. No throughput conclusion is drawn from the staged pipeline;
+the only throughput numbers here are the bench curve. Nothing in this addendum says "TP=2 is faster" — that
+question is R3's and it now has a measured reason to be asked as a whole-pipeline question.

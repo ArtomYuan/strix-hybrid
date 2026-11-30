@@ -169,6 +169,22 @@
 - `AGENTS.md`: shared working rules for humans and agents (startup/close-out order, edit boundaries, irreversible-operation approval list, identity and attribution, security baseline, definition of done, handoff contract, gate location, meta-rules).
 - `docs/HANDOFF.template.md`: field template for handoff snapshots (instances live in the intranet docs tree, never in the public repo).
 - `tools/security/scan_identifiers.py` + `make security-scan`: hard pre-push gate (identifier and credential scan, placeholder namespace whitelisted, masked output).
+- `tools/runner/comm_pair --mode staged` (plus `--bench-kib` and `--skip-compute`) and
+  `e3/scripts/r2_gate.py staged`: the R3 foundation as a gate — accel matmul → explicit D2H straight into
+  the CPU tensor the collective reads → the collective as a CPU graph node → explicit H2D straight out of
+  that node's output → accel matmul, compared against **both** a single-machine CPU reference (the criterion)
+  and a single-machine accel reference (which separates the iGPU's reduction order from the handoff), with
+  p50/p99 per stage. Two-machine PASS on four shapes, worst relative error `2.35e-07` (criterion `1e-3`).
+  `--bench-kib` adds the sub-MiB part of the single-op size curve (4 KiB–1 MiB, no cliff, 1 MiB = 429 µs =
+  2.44 GB/s = 70 % of single-rail line rate).
+- `e3/artifacts/r16-gates.md`: every number and its convention this round — the four-shape R3 foundation gate
+  and its per-stage budget, the single-op size curve, **"one accel matmul per iteration makes the next
+  collective 35 µs → 1.6 ms"** (skipping the matmul restores 35 µs; the mechanism is not separated and the
+  three one-minute experiments that decide it are written down), the `--skip-compute` negative control
+  (both ranks agree while the answer is wrong), R1/R2 re-verified for the fifth time, the same-day
+  `calls=1` `COMM_STAT` spread of 349→105,954 µs (303×), the sixth read-only removable-disk inventory, and
+  the new G12 evidence: the source-side `SHA256SUMS`/`sizes.expected` list **only five shards**, so the
+  missing shard does not exist in the publisher's manifest at all.
 
 ### Fixed
 - `tools/roce/rpc-multirail/`: striping is now **lossless on evidence**, not just "exit code 0" — 30 runs over
