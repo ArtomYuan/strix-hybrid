@@ -3033,4 +3033,84 @@ scheduler split table (`GGML_SCHED_DEBUG=2` produced nothing readable, so "no ho
 byte-level proof that the mode-3 loader reads the right experts; the mixed `ngl` ladder and any
 capacity-arm long generation; and coverage beyond one model, one prompt and one machine pair.
 
+## 44. Addendum 44 - the mask costs its return trip, not the multiply (2026-12-01, round 47, local)
 
+Addendum 43 ended with a name it could not measure: "what the mask op costs is not that it
+crosses, it is what `both` does besides crossing - the `ggml_mul(weights, own)` node that
+rewrites the tensor the expert GEMM consumes." One arm, `nomul`, separates the two candidates,
+and it says the name was wrong.
+
+**1. The arms (v22 + v23, graph-side only).** `nomul` is the sentinel answer (a foreign id is
+pointed at the loader's all-zero expert, so the router weights need no mask to stay correct)
+**plus** the mask node `both` builds - same ids, same body, same `cast`/`reshape` - expanded into
+the graph and read by nobody. The only difference from `both` is that `weights` is not
+multiplied. `nomulraw` is that node *without* the cast and reshape, i.e. in the geometry
+Addendum 42 priced for an unconsumed op (<=3.06 µs/layer). The arm line now carries `mul=`
+(`mode=both ops=2 ... mul=1` vs `mode=sentinel ops=1 ... mul=0`), and the dead node prints
+`TP_MASK_NOMUL ran=1` once per process from inside its body, so "the node ran and nothing read
+it" is read back rather than assumed. Both arms answer correctly, bitwise identically to
+`sentinel` (18/18 legs).
+
+**2. The split.** 30 legs, 6 arms, one binary pair; client `PIPE p50_ms`, median over the arm's
+legs, µs/layer = ms/token x 1000 / 16:
+
+| arm | n | p50 ms/token | ids |
+|:--|--:|--:|:--|
+| `ref` single machine | 3 | **4.971** [4.970..4.971] | `48ed5e045be53d2f` |
+| `both` (2 ops + weights mul) | 6 | **6.353** [6.291..6.520] | ok |
+| `sentinel` (1 op, no mask) | 6 | **5.963** [5.921..6.081] | ok |
+| `nomul` (2 ops, no mul) | 6 | **6.256** [6.193..6.481] | ok |
+| `nomulraw` (2 ops, no mul, no cast) | 6 | **6.062** [5.870..6.163] | ok |
+| `ids` (weights unmasked) | 3 | 6.001 | wrong by design |
+
+```
+both     - nomul      +6.03 µs/layer  p=0.2316  NOT separable  <- the multiply on weights
+nomul    - nomulraw  +12.09           p=0.0022  separable     <- the cast + reshape
+nomulraw - sentinel   +6.22           p=0.5606  NOT separable  <- the bare host node
+sentinel - both      -24.34           p=0.0022  separable     <- the whole difference
+```
+
+A same-night replication on v22 (24 legs, before `nomulraw` existed) gave multiply +2.81 and
+node +22.84: the split moves by a few µs with run order, but both matrices put the multiply in
+the noise and the node at 18-23. So of the -24.34 µs/layer that removing the mask op buys, **the
+multiply on the weights is not it**. The one component that separates on its own is the `cast`
+(+12.09): the node that puts the mask tensor back on the accelerator. The bare node is free
+(+6.22, n.s.), which is Addendum 42's <=3.06 for an unconsumed op, and the mul consumes a tensor
+that has already returned to the device, so it adds little on top. The account closes:
+6.03 + 12.09 + 6.22 = 24.34.
+
+**3. Verdict: the speed line stays stopped, sixth binary on the same line.** Best correct arm
+`sentinel` 5.963 vs `ref` 4.971 = **+19.96%** (+21.64 Add. 39, +20.98 40, +22.13 41, +20.07 42,
++19.74 43). Parity needs another **-46.47 µs/layer**, and this round shows that is not a node to
+remove but the shard's op+shape overhead as a whole. `V14_VERDICT=STOP_SPEED_LINE`.
+
+The pair's value is therefore **capacity, not speed**, and the ledger says it per rank: the
+mask arms hold 2,322,327,552 B = **55.140%** of the 4,211,730,432-byte file, 2,497.2 MiB of
+device, VmRSS 413.1-413.6 MB; `both`/`ids` hold 53.692% and 2,439.2 MiB; a single machine holds
+100.000% and 4,299.2 MiB. About 7.3 GB per rank, 1.7x a single 395: **the dual machine is not
+faster; it is bigger.**
+
+**4. Identity.** `runner 7bcee8fc43cfe7dc` (172,888 B) **unchanged from Addendum 43** - rebuilt
+from unchanged source and byte-identical, which is the check that no runner source was edited.
+`libllama 7060369f3c6c42d0` (6,092,952 B) byte-identical on both ends, `llama-graph.cpp
+a1d78d34cfe35cf0` (+3,848 B over v21), `llama-model-loader.cpp 0561fab9` and `include/llama.h
+b94f5023` **unchanged**, `libggml-hip`/`libggml-cpu` unchanged by the build on each end
+(`85b76cd2`/`14f26248`, `bcabc6d9`). Both ends `BUILD_RC=0`, errors 0, warnings 0. Local
+dry-run against the deployed v21 bytes (`f6879a60`): v22 8/8 anchors, v23 8/8 anchors, both
+idempotent, +2,862 / +984 B, no dump/position/shape/xop/order/sgraph line touched.
+
+**5. Gates.** 30/30 `LEDGER_GATE`, 30/30 `MASK_GATE` (`mul=` read back per arm), 27/27
+`MOE_GATE`, 12/12 `SENTINEL_GATE` (`forced_by` = the arm's env value), **12/12 `NOMUL_GATE`**
+(`mode=nomul|nomulraw ops=2 mul=0 gops=0 xops=0`, body's `ran=1` present), 27/27
+`RANKS_AGREE`/`RANK_LOGITS_BITWISE`, ids `48ed5e045be53d2f` on all 27 correct legs and
+`01b9441f457b407a` on the 3 wrong ones, 0 nonzero rc, 0 error lines, and
+`LOGITS_VS_SENTINEL=bitwise_same` on 18/18 `both`+`nomul`+`nomulraw` legs.
+
+**6. Not done (kept).** Why the cast costs 12 and not more or less - that the copy happens is
+inferred from which arm separates plus the backend claim table, not from a per-graph split table
+(`GGML_SCHED_DEBUG=2` still prints nothing readable); the mul's +6.03 needs a larger n or a
+device-constant arm to be priced on its own; the four-rank composition (Addendum 40); a
+byte-level proof of the mode-3 loader; the mixed `ngl` ladder and capacity-arm long generation;
+and coverage beyond one model, one prompt and one machine pair. The `nff` axis was not
+re-measured: the speed line is stopped by the criterion, and chasing parity is not this round's
+question.

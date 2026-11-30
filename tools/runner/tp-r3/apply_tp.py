@@ -3789,6 +3789,279 @@ def patch_v21_gc(text: str) -> str:
     return text + "\n// " + MARK_V21 + ": TP_MASK_OPS = sgraph (the remap, in the graph).\n"
 
 
+MARK_V22 = "E3 R47"
+
+# Round 47 closes the one sentence round 46 had to leave as a name. Round 46 removed the
+# crossing outright (`sgraph`) and got +0.84 µs/layer, so the mask's −26.44 could not be
+# the crossing; it said the price must be `both`'s second act - the `ggml_mul(weights,
+# own)` node that rewrites the tensor the expert GEMM consumes - and left that mechanism
+# named, not measured. One arm separates the two candidates:
+#
+#   nomul   the sentinel answer (foreign id -> the loader's zero expert, so the weights
+#           need no mask to be right) PLUS the mask node, expanded into the graph and
+#           read by nobody. Same body as `both`'s mask, same input ids, same cast and
+#           reshape. The only difference from `both` is that `weights` is not multiplied.
+#
+# So `both − nomul` is the multiply (including the copy of the mask that has to come back
+# to the accelerator for it), and `nomul − sentinel` is the CPU node with no consumer -
+# the two halves round 46 could not tell apart. `nomul` answers correctly, which is why
+# it needs no widening beyond the sentinel question; the deliberate wrong control stays
+# `ids` (weights unmasked, foreign ids pointed at local expert 0).
+V22_ENUM_OLD = """    LLAMA_TP_MASK_SGRAPH   = 9,  // v21: the sentinel remap as graph arithmetic, no op
+};"""
+V22_ENUM_NEW = """    LLAMA_TP_MASK_SGRAPH   = 9,  // v21: the sentinel remap as graph arithmetic, no op
+    LLAMA_TP_MASK_NOMUL    = 10, // v22: the mask node runs, the weights multiply does not
+};"""
+
+V22_PARSE_OLD = """            } else if (v == "sgraph") {
+                m = LLAMA_TP_MASK_SGRAPH;
+            }"""
+V22_PARSE_NEW = """            } else if (v == "sgraph") {
+                m = LLAMA_TP_MASK_SGRAPH;
+            } else if (v == "nomul") {
+                m = LLAMA_TP_MASK_NOMUL;
+            }"""
+
+V22_SENT_OLD = """    return (m == LLAMA_TP_MASK_SENTINEL || m == LLAMA_TP_MASK_XOP1 ||
+            m == LLAMA_TP_MASK_XOP3 || m == LLAMA_TP_MASK_SGRAPH) ? 1 : 0;"""
+V22_SENT_NEW = """    return (m == LLAMA_TP_MASK_SENTINEL || m == LLAMA_TP_MASK_XOP1 ||
+            m == LLAMA_TP_MASK_XOP3 || m == LLAMA_TP_MASK_SGRAPH ||
+            m == LLAMA_TP_MASK_NOMUL) ? 1 : 0;"""
+
+V22_NOTE_OLD = """    const char * tp_name =
+        mode == LLAMA_TP_MASK_IDS_ONLY ? "ids" :
+        mode == LLAMA_TP_MASK_MASKIDLE ? "maskidle" :
+        mode == LLAMA_TP_MASK_SENTINEL ? "sentinel" :
+        mode == LLAMA_TP_MASK_INGRAPH  ? "ingraph" :
+        mode == LLAMA_TP_MASK_IDSIDLE  ? "idsidle" :
+        mode == LLAMA_TP_MASK_XOP1     ? "xop" :
+        mode == LLAMA_TP_MASK_XOP3     ? "xop3" :
+        mode == LLAMA_TP_MASK_ORDER    ? "order" :
+        mode == LLAMA_TP_MASK_SGRAPH   ? "sgraph" : "both";
+    // E3 R45: `order` has two ops like `both`; the extra-op arms have one op the GEMM
+    // reads plus `xops` it does not, and `xops` is what the gate reads back.
+    // E3 R46: `sgraph` has *zero* custom ops — the gate reads `ops=0` back, so an arm that
+    // fell back to the callback cannot pass as the one that removed it.
+    const int tp_ops  = mode == LLAMA_TP_MASK_SGRAPH ? 0 :
+                        ((mode == LLAMA_TP_MASK_BOTH || mode == LLAMA_TP_MASK_MASKIDLE ||
+                          mode == LLAMA_TP_MASK_ORDER) ? 2 : 1);
+    const int tp_gops = (mode == LLAMA_TP_MASK_INGRAPH ||
+                         mode == LLAMA_TP_MASK_SGRAPH) ? 9 : 0;
+    LLAMA_LOG_WARN("TP_MASK_MODE mode=%s ops=%d gops=%d xops=%d first_layer=%d\\n",
+                   tp_name, tp_ops, tp_gops, llama_tp_mask_xops(mode), il);"""
+V22_NOTE_NEW = """    const char * tp_name =
+        mode == LLAMA_TP_MASK_IDS_ONLY ? "ids" :
+        mode == LLAMA_TP_MASK_MASKIDLE ? "maskidle" :
+        mode == LLAMA_TP_MASK_SENTINEL ? "sentinel" :
+        mode == LLAMA_TP_MASK_INGRAPH  ? "ingraph" :
+        mode == LLAMA_TP_MASK_IDSIDLE  ? "idsidle" :
+        mode == LLAMA_TP_MASK_XOP1     ? "xop" :
+        mode == LLAMA_TP_MASK_XOP3     ? "xop3" :
+        mode == LLAMA_TP_MASK_ORDER    ? "order" :
+        mode == LLAMA_TP_MASK_NOMUL    ? "nomul" :
+        mode == LLAMA_TP_MASK_SGRAPH   ? "sgraph" : "both";
+    // E3 R45: `order` has two ops like `both`; the extra-op arms have one op the GEMM
+    // reads plus `xops` it does not, and `xops` is what the gate reads back.
+    // E3 R46: `sgraph` has *zero* custom ops — the gate reads `ops=0` back, so an arm that
+    // fell back to the callback cannot pass as the one that removed it.
+    // E3 R47: `mul=` is the arm's own statement about the weights tensor, so the gate can
+    // tell "no mask at all" (`sentinel`) from "a mask node that runs and is read by
+    // nobody" (`nomul`) from "a mask the GEMM waits for" (`both`) without reading source.
+    const int tp_ops  = mode == LLAMA_TP_MASK_SGRAPH ? 0 :
+                        ((mode == LLAMA_TP_MASK_BOTH || mode == LLAMA_TP_MASK_MASKIDLE ||
+                          mode == LLAMA_TP_MASK_ORDER ||
+                          mode == LLAMA_TP_MASK_NOMUL) ? 2 : 1);
+    const int tp_gops = (mode == LLAMA_TP_MASK_INGRAPH ||
+                         mode == LLAMA_TP_MASK_SGRAPH) ? 9 : 0;
+    const int tp_mul  = (mode == LLAMA_TP_MASK_BOTH || mode == LLAMA_TP_MASK_MASKIDLE ||
+                         mode == LLAMA_TP_MASK_ORDER) ? 1 : 0;
+    LLAMA_LOG_WARN("TP_MASK_MODE mode=%s ops=%d gops=%d xops=%d mul=%d first_layer=%d\\n",
+                   tp_name, tp_ops, tp_gops, llama_tp_mask_xops(mode), tp_mul, il);"""
+
+V22_FLAG_OLD = """            if (tp_mask_mode == LLAMA_TP_MASK_SENTINEL ||
+                tp_mask_mode == LLAMA_TP_MASK_SGRAPH || tp_xops > 0) {"""
+V22_FLAG_NEW = """            if (tp_mask_mode == LLAMA_TP_MASK_SENTINEL ||
+                tp_mask_mode == LLAMA_TP_MASK_SGRAPH ||
+                tp_mask_mode == LLAMA_TP_MASK_NOMUL || tp_xops > 0) {"""
+
+V22_CB_OLD = """        LLAMA_LOG_WARN("TP_MASK_XOP ran=1 layer=%d\\n", (int) m->layer);
+    }
+}
+
+static void llama_tp_shard_ids_zero_cb(struct ggml_tensor * dst, const struct ggml_tensor * a,
+"""
+V22_CB_NEW = """        LLAMA_LOG_WARN("TP_MASK_XOP ran=1 layer=%d\\n", (int) m->layer);
+    }
+}
+
+// E3 R47: `nomul`'s mask body — `both`'s arithmetic, plus the one-shot line that proves the
+// node ran. This arm's whole claim is "the node still executes and nothing reads it", so a
+// node the scheduler dropped would read as "the CPU node is free" when it was never priced.
+static void llama_tp_shard_inrange_nomul_cb(struct ggml_tensor * dst,
+                                            const struct ggml_tensor * a,
+                                            int ith, int nth, void * ud) {
+    llama_tp_shard_inrange_cb(dst, a, ith, nth, ud);
+    if (ith != 0) {
+        return;
+    }
+    const auto * m = static_cast<const llama_tp_shard_mask *>(ud);
+    static bool tp_said = false;
+    if (!tp_said) {
+        tp_said = true;
+        LLAMA_LOG_WARN("TP_MASK_NOMUL ran=1 layer=%d mul=0\\n", (int) m->layer);
+    }
+}
+
+static void llama_tp_shard_ids_zero_cb(struct ggml_tensor * dst, const struct ggml_tensor * a,
+"""
+
+V22_OWN_OLD = """            } else if (tp_mask_mode == LLAMA_TP_MASK_BOTH ||
+                       tp_mask_mode == LLAMA_TP_MASK_ORDER) {
+                tp_own = ggml_map_custom1(ctx0, tp_ids_src,
+                                          llama_tp_shard_inrange_cb, 1, tp_m);
+                tp_own = ggml_cast(ctx0, tp_own, GGML_TYPE_F32);
+                tp_own = ggml_reshape_3d(ctx0, tp_own, 1, n_expert_used, n_tokens);
+            }"""
+V22_OWN_NEW = """            } else if (tp_mask_mode == LLAMA_TP_MASK_BOTH ||
+                       tp_mask_mode == LLAMA_TP_MASK_ORDER) {
+                tp_own = ggml_map_custom1(ctx0, tp_ids_src,
+                                          llama_tp_shard_inrange_cb, 1, tp_m);
+                tp_own = ggml_cast(ctx0, tp_own, GGML_TYPE_F32);
+                tp_own = ggml_reshape_3d(ctx0, tp_own, 1, n_expert_used, n_tokens);
+            } else if (tp_mask_mode == LLAMA_TP_MASK_NOMUL) {
+                // E3 R47: byte for byte the mask `both` builds, from the same ids — only the
+                // multiply into `weights` is missing (see the tail of this block).
+                tp_own = ggml_map_custom1(ctx0, tp_ids_src,
+                                          llama_tp_shard_inrange_nomul_cb, 1, tp_m);
+                tp_own = ggml_cast(ctx0, tp_own, GGML_TYPE_F32);
+                tp_own = ggml_reshape_3d(ctx0, tp_own, 1, n_expert_used, n_tokens);
+            }"""
+
+V22_TAIL_OLD = """            if (tp_own != nullptr) {
+                weights = ggml_mul(ctx0, weights, tp_own);"""
+V22_TAIL_NEW = """            if (tp_own != nullptr && tp_mask_mode == LLAMA_TP_MASK_NOMUL) {
+                // E3 R47: the node stays, the multiply goes. Expanded on its own so the
+                // scheduler still executes it (round 45 read `TP_MASK_XOP ran=1` back); its
+                // output is read by nobody, so nothing of it returns to the accelerator.
+                // The answer stays correct because `nomul` is in the sentinel family: a
+                // foreign id already points at the loader's all-zero expert.
+                cb(tp_own, "ffn_moe_own_nomul", il);
+                ggml_build_forward_expand(gf, tp_own);
+            } else if (tp_own != nullptr) {
+                weights = ggml_mul(ctx0, weights, tp_own);"""
+
+
+def patch_v22_gc(text: str) -> str:
+    """llama-graph.cpp: `nomul` — the mask node without the multiply it feeds."""
+    if MARK_V22 in text:
+        return text
+    for old, new, what in (
+        (V22_ENUM_OLD, V22_ENUM_NEW, "mask enum"),
+        (V22_PARSE_OLD, V22_PARSE_NEW, "mask mode parse"),
+        (V22_SENT_OLD, V22_SENT_NEW, "loader's sentinel question"),
+        (V22_NOTE_OLD, V22_NOTE_NEW, "mask mode line"),
+        (V22_FLAG_OLD, V22_FLAG_NEW, "sentinel flag"),
+        (V22_CB_OLD, V22_CB_NEW, "nomul callback"),
+        (V22_OWN_OLD, V22_OWN_NEW, "nomul mask chain"),
+        (V22_TAIL_OLD, V22_TAIL_NEW, "nomul tail"),
+    ):
+        n = text.count(old)
+        if n != 1:
+            raise SystemExit("llama-graph.cpp: v22 %s anchor matched %d times" % (what, n))
+        text = text.replace(old, new, 1)
+    return text + "\n// " + MARK_V22 + ": TP_MASK_OPS = nomul (the node, without its mul).\n"
+
+
+MARK_V23 = "E3 R48"
+
+# The first `nomul` measurement (same night, 6 legs) put the mask's −26 µs/layer on the *node*,
+# not on the multiply: `both − nomul` came out at +2.8 µs/layer while `nomul − sentinel` came
+# out at +22.8. That is the opposite of what round 46 predicted, and it needs one more degree
+# of freedom pinned: round 45 priced an unconsumed custom op at ≤3.06 µs/layer, so what makes
+# `nomul`'s node 23 and that one 3 is the difference between the two arms. `xop`'s node is a
+# bare custom op whose i32 output nothing reads; `nomul`'s is the same kind of node followed by
+# a `ggml_cast` to f32 and a reshape. The cast is claimed by the accelerator too, so the
+# scheduler can put it back on the device — i.e. put the mask on the ids path's critical path
+# even though the GEMM reads none of it.
+#
+#   nomulraw   sentinel + the same unconsumed mask op, **no cast, no reshape**: the node in
+#              `xop`'s geometry. `nomul − nomulraw` is then the cast (and its return to the
+#              accelerator), and `nomulraw − sentinel` the bare node.
+V23_ENUM_OLD = """    LLAMA_TP_MASK_NOMUL    = 10, // v22: the mask node runs, the weights multiply does not
+};"""
+V23_ENUM_NEW = """    LLAMA_TP_MASK_NOMUL    = 10, // v22: the mask node runs, the weights multiply does not
+    LLAMA_TP_MASK_NOMULRAW = 11, // v23: that node without the cast/reshape it fed
+};"""
+
+V23_PARSE_OLD = """            } else if (v == "nomul") {
+                m = LLAMA_TP_MASK_NOMUL;
+            }"""
+V23_PARSE_NEW = """            } else if (v == "nomul") {
+                m = LLAMA_TP_MASK_NOMUL;
+            } else if (v == "nomulraw") {
+                m = LLAMA_TP_MASK_NOMULRAW;
+            }"""
+
+V23_SENT_OLD = """            m == LLAMA_TP_MASK_XOP3 || m == LLAMA_TP_MASK_SGRAPH ||
+            m == LLAMA_TP_MASK_NOMUL) ? 1 : 0;"""
+V23_SENT_NEW = """            m == LLAMA_TP_MASK_XOP3 || m == LLAMA_TP_MASK_SGRAPH ||
+            m == LLAMA_TP_MASK_NOMUL || m == LLAMA_TP_MASK_NOMULRAW) ? 1 : 0;"""
+
+V23_NOTE_OLD = """        mode == LLAMA_TP_MASK_NOMUL    ? "nomul" :"""
+V23_NOTE_NEW = """        mode == LLAMA_TP_MASK_NOMULRAW ? "nomulraw" :
+        mode == LLAMA_TP_MASK_NOMUL    ? "nomul" :"""
+
+V23_OPS_OLD = """                          mode == LLAMA_TP_MASK_NOMUL) ? 2 : 1);"""
+V23_OPS_NEW = """                          mode == LLAMA_TP_MASK_NOMUL ||
+                          mode == LLAMA_TP_MASK_NOMULRAW) ? 2 : 1);"""
+
+V23_FLAG_OLD = """                tp_mask_mode == LLAMA_TP_MASK_NOMUL || tp_xops > 0) {"""
+V23_FLAG_NEW = """                tp_mask_mode == LLAMA_TP_MASK_NOMUL ||
+                tp_mask_mode == LLAMA_TP_MASK_NOMULRAW || tp_xops > 0) {"""
+
+V23_CHAIN_OLD = """                tp_own = ggml_map_custom1(ctx0, tp_ids_src,
+                                          llama_tp_shard_inrange_nomul_cb, 1, tp_m);
+                tp_own = ggml_cast(ctx0, tp_own, GGML_TYPE_F32);
+                tp_own = ggml_reshape_3d(ctx0, tp_own, 1, n_expert_used, n_tokens);
+            }"""
+V23_CHAIN_NEW = """                tp_own = ggml_map_custom1(ctx0, tp_ids_src,
+                                          llama_tp_shard_inrange_nomul_cb, 1, tp_m);
+                tp_own = ggml_cast(ctx0, tp_own, GGML_TYPE_F32);
+                tp_own = ggml_reshape_3d(ctx0, tp_own, 1, n_expert_used, n_tokens);
+            } else if (tp_mask_mode == LLAMA_TP_MASK_NOMULRAW) {
+                // E3 R47: the same node in `xop`'s geometry — i32 out, nothing after it. The
+                // cast in the arm above is what can put this tensor back on the accelerator,
+                // so leaving it out prices the cast and not the host work.
+                tp_own = ggml_map_custom1(ctx0, tp_ids_src,
+                                          llama_tp_shard_inrange_nomul_cb, 1, tp_m);
+            }"""
+
+V23_TAIL_OLD = """            if (tp_own != nullptr && tp_mask_mode == LLAMA_TP_MASK_NOMUL) {"""
+V23_TAIL_NEW = """            if (tp_own != nullptr && (tp_mask_mode == LLAMA_TP_MASK_NOMUL ||
+                                      tp_mask_mode == LLAMA_TP_MASK_NOMULRAW)) {"""
+
+
+def patch_v23_gc(text: str) -> str:
+    """llama-graph.cpp: `nomulraw` — the unconsumed mask node without its cast/reshape."""
+    if MARK_V23 in text:
+        return text
+    for old, new, what in (
+        (V23_ENUM_OLD, V23_ENUM_NEW, "mask enum"),
+        (V23_PARSE_OLD, V23_PARSE_NEW, "mask mode parse"),
+        (V23_SENT_OLD, V23_SENT_NEW, "loader's sentinel question"),
+        (V23_NOTE_OLD, V23_NOTE_NEW, "mask mode name"),
+        (V23_OPS_OLD, V23_OPS_NEW, "mask ops count"),
+        (V23_FLAG_OLD, V23_FLAG_NEW, "sentinel flag"),
+        (V23_CHAIN_OLD, V23_CHAIN_NEW, "nomulraw chain"),
+        (V23_TAIL_OLD, V23_TAIL_NEW, "nomul tail"),
+    ):
+        n = text.count(old)
+        if n != 1:
+            raise SystemExit("llama-graph.cpp: v23 %s anchor matched %d times" % (what, n))
+        text = text.replace(old, new, 1)
+    return text + "\n// " + MARK_V23 + ": TP_MASK_OPS = nomulraw (the node, no cast).\n"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=os.path.expanduser("~/src/llama-k1"))
@@ -3916,6 +4189,23 @@ def main() -> int:
                  "LLAMA_TP_MASK_XOP3 || m == LLAMA_TP_MASK_SGRAPH" in c,
                  "mode == LLAMA_TP_MASK_INGRAPH ||" in c and
                  "mode == LLAMA_TP_MASK_SGRAPH) ? 9 : 0" in c))
+        print("v22                      : mark=%s nomul=%s cb=%s own=%s tail=%s mul_note=%s "
+              "loader_q=%s"
+              % (MARK_V22 in c,
+                 "LLAMA_TP_MASK_NOMUL" in c,
+                 "llama_tp_shard_inrange_nomul_cb" in c,
+                 c.count("ffn_moe_own_nomul"),
+                 "tp_own != nullptr && tp_mask_mode == LLAMA_TP_MASK_NOMUL" in c,
+                 "mul=%d first_layer=%d" in c,
+                 "m == LLAMA_TP_MASK_SGRAPH ||" in c and
+                 "m == LLAMA_TP_MASK_NOMUL) ? 1 : 0" in c))
+        print("v23                      : mark=%s raw=%s note=%s ops=%s tail=%s sent_q=%s"
+              % (MARK_V23 in c,
+                 "LLAMA_TP_MASK_NOMULRAW" in c,
+                 '? "nomulraw" :' in c,
+                 "mode == LLAMA_TP_MASK_NOMULRAW) ? 2 : 1);" in c,
+                 "tp_mask_mode == LLAMA_TP_MASK_NOMULRAW)) {" in c,
+                 "m == LLAMA_TP_MASK_NOMULRAW) ? 1 : 0" in c))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)
@@ -3954,11 +4244,17 @@ def main() -> int:
         # one ran is printed — round 43 added this because a build log that says nothing
         # can be read as the other chain.
         print("chain: tree is already %s -> applying %s"
-              % ("v20" if MARK_V20 in c0 else
-                 ("v19" if MARK_V19 in c0 else ("v18" if MARK_V18 in c0 else "v17")),
-                 "v21 only" if MARK_V20 in c0 else
-                 ("v20..v21" if MARK_V19 in c0 else
-                  ("v19..v21" if MARK_V18 in c0 else "v18..v21"))))
+              % ("v23" if MARK_V23 in c0 else
+                 ("v22" if MARK_V22 in c0 else
+                  ("v21" if MARK_V21 in c0 else
+                   ("v20" if MARK_V20 in c0 else
+                    ("v19" if MARK_V19 in c0 else ("v18" if MARK_V18 in c0 else "v17"))))),
+                 "nothing" if MARK_V23 in c0 else
+                 ("v23 only" if MARK_V22 in c0 else
+                  ("v22..v23" if MARK_V21 in c0 else
+                   ("v21..v23" if MARK_V20 in c0 else
+                    ("v20..v23" if MARK_V19 in c0 else
+                     ("v19..v23" if MARK_V18 in c0 else "v18..v23")))))))
         h1, g1, c1 = h0, g0, patch_v18_gc(c0)
         lh1, lc1 = patch_v18_loader_h(lh0), patch_v18_loader_cpp(lc0)
         cx1, md1, ih1 = cx0, md0, ih0
@@ -4024,6 +4320,13 @@ def main() -> int:
     # the first arm in this line with no custom op on the ids path at all. Graph-side only:
     # the loader already answers the widening question through llama_tp_shard_sentinel().
     c1 = patch_v21_gc(c1)
+    # v22 (round 47): `nomul` — the sentinel answer plus the mask node that runs and is read
+    # by nobody, without the multiply into `weights`. Graph-side only, same as v21: it prices
+    # the one mechanism round 46 could only name.
+    c1 = patch_v22_gc(c1)
+    # v23 (round 47, same round): `nomulraw` — the same unconsumed mask node without the cast
+    # and reshape, i.e. in `xop`'s geometry, so the node and the cast are priced separately.
+    c1 = patch_v23_gc(c1)
 
     pairs = (("include/llama.h", h0, h1),
              ("src/llama-graph.h", g0, g1),
