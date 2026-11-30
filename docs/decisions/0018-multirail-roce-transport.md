@@ -3114,3 +3114,104 @@ byte-level proof of the mode-3 loader; the mixed `ngl` ladder and capacity-arm l
 and coverage beyond one model, one prompt and one machine pair. The `nff` axis was not
 re-measured: the speed line is stopped by the criterion, and chasing parity is not this round's
 question.
+
+## 45. Addendum 45 - every custom op costs two islands, and the residual is the collective's placement (2026-12-01, round 48, local)
+
+Addenda 39-44 removed pieces of the graph and priced each one by subtraction. The number they
+never explained is `sentinel - ref`: about 66 µs/layer of "everything else". This round adds no
+arm that changes an answer. It measures the mechanism that the earlier rounds could only name:
+how many times the scheduler cuts the graph, and what disappears when the per-layer collective
+does.
+
+**1. The probe (v24, `llama-context.cpp` only).** `TP_SPLIT_PROBE=1` prints one line per
+`llama_context::graph_compute()`:
+
+```
+TP_SPLITS step=%d nodes=%d cust=%d n_splits=%d n_backends=%d batched=%d
+```
+
+`cust` counts nodes whose op is `GGML_OP_MAP_CUSTOM1/2`; `n_splits` is
+`ggml_backend_sched_get_n_splits()`. A custom op is claimed by `ggml-cpu` alone, so each one
+puts a CPU island in the graph - the claim Addendum 43 made from the backend claim table is now
+read out of the scheduler.
+
+**2. The law: `n_splits = 2 + 2 x cust`.** It holds on all 36 lines of every six-layer-per-token
+probe leg (and on 18/18 for the single machine):
+
+| arm | nodes | cust | n_splits | p50 ms/token |
+|:--|--:|--:|--:|--:|
+| `ref` single machine | 937 | 0 | **2** | **4.972** |
+| `both` (ids op + mask op + comm op) | 1033 | 48 | **98** | **6.349** |
+| `sentinel` (ids op + comm op) | 969 | 32 | **66** | **6.029** |
+| `sgraph` (comm op only) | 1097 | 16 | **34** | **5.973** |
+| `nff` (comm op only) | 953 | 16 | **34** | **4.661** |
+| `moeshard`+`sentinel`, `--tp-no-comm` (wrong by design) | 953 | 16 | **34** | **4.824** |
+
+So the MoE-EP graph is cut 33x more often than the single-machine graph (66 islands vs 2), and
+`both` is cut 49x. **The island count is not the price**: `sgraph` removes half of `sentinel`'s
+islands (66 -> 34) and buys **+3.44 µs/layer** (p=0.4667, not separable), which is Addendum 43's
++0.84 measured a second way on a different binary.
+
+**3. What does carry the residual: the collective, and where it sits.** `moeshard` + `sentinel`
+with `--tp-no-comm` keeps the shard, the widened zero expert and the graph, removes only the
+per-layer collective, and answers wrongly by design (ids `2813e27beca83e6a`, the two ranks no
+longer equal). It runs **4.824** against `sentinel`'s 6.029:
+
+```
+sentinel        - negcomm/sentinel   +1.205 ms/token = +75.28 µs/layer  p=0.0048  <- the collective
+sentinel        - sgraph             +0.055 ms/token =  +3.44 µs/layer  p=0.4667  <- the ids host op
+nff             - ref                -0.311 ms/token = -19.44 µs/layer  p=0.0357  <- one island count, other axis
+nff             - sentinel           -1.368 ms/token = -85.47 µs/layer  p=0.0022
+both            - sentinel           +0.321 ms/token = +20.06 µs/layer  p=0.0048  <- the mask op
+sentinel        - ref                +1.056 ms/token = +66.03 µs/layer  p=0.0119  (+21.25%)
+```
+
+The decisive pair is `nff` vs `sentinel`: **identical communication - `COMM_OPS calls=288
+bytes=2,850,816` on both - and 1.37 ms apart.** The bytes are the same and the call count is the
+same; what differs is *placement*. In the n_ff shard each rank calls the collective with the same
+payload at the same point in its own symmetric work, and the call itself measures 356-493
+µs/token (`TP_BUDGET coll_us_per_graph`); in the expert shard the ids and hidden states must
+*arrive* before any remote expert can be computed, so the same call measures 610-814 µs/token
+because it now contains the other rank's progress. That is the "the GEMM waits for it" half of
+the question Addendum 39 left open - and it is worth 70-75 µs/layer, not the 65.6 that was
+attributed to the remap op.
+
+**4. Verdict: the expert shard's speed line stays stopped; the other axis is the one that fits.**
+Best `moeshard` arm `sgraph` 5.973 vs `ref` 4.972 = **+20.14%** (+21.64 Add. 39, +20.98 40,
++22.13 41, +20.07 42, +19.74 43, +19.96 44): parity would need another **-47.06 µs/layer**, and
+the round shows that money is in the collective's dependency, not in any op that can be removed.
+`nff` - the load-time n_ff axis, correct, same 53.692% capacity footprint - reads **4.661** =
+**-6.26%** against the single machine (p=0.0357 at n=5/3), with a slightly worse p99 (+0.213 ms).
+This does not lift the stop for `moeshard`: a different axis was measured. What it does say is
+that if the pair is used for capacity, **the axis to default to is `n_ff`**, because it holds the
+same 2,261,379,072 B / 53.692% / 2,439.2 MiB as `both` and does not pay the routing-dependent
+collective.
+
+**5. Two recorder failures, both kept.** (a) The first matrix ran the `nff` arm as
+`MODE=moeshard MASK_OPS=nff`; `nff` is a shard mode, not a mask value, so the parse fell back to
+`both` and those five legs are `both` a fifth time (`MASK_GATE=0 want=nff got=both`). They stay in
+the record; the corrected arm is the `r48-nffx-*` set. (b) `SPLITS_GATE` first claimed `nff` and
+`sgraph` carry no host node; both keep the per-layer collective, which *is* a custom op, so the
+gate read `SPLITS_GATE=0 custs=16` while the arm was right and the gate was wrong. Fixed, and the
+strict reading re-run on the same arms. A third, smaller one: the `nff` legs inherited
+`EXPECT_LOAD=0` from the expert-shard arms, so `MOE_GATE` failed on an arm whose own counter
+(`moe_sliced=0 moe_load_split=48`) was exactly right; re-read once with the default expectation.
+
+**6. Identity.** `runner 7bcee8fc43cfe7dc` (172,888 B) **unchanged from Addendum 44** - rebuilt
+from unchanged source, byte-identical. `libllama 34089c3af513e4d5` (6,093,104 B) byte-identical
+on both ends, `llama-context.cpp 05512b8b` (+909 B over round 47's `3a9866fe`), `llama-graph.cpp
+a1d78d34`, `llama-model-loader.cpp 0561fab9`, `include/llama.h b94f5023` **unchanged**,
+`libggml-hip`/`libggml-cpu` unchanged by the build on each end (`85b76cd2`/`14f26248`,
+`bcabc6d9`). Both ends `BUILD_RC=0`, errors 0, warnings 0. The probe's first version used
+`gf->n_nodes`/`gf->nodes[i]` and both builds stopped in one second with four "invalid use of
+incomplete type 'struct ggml_cgraph'" errors; the fix is stepwise (the broken text is replaced in
+the tree that already carries it, exactly as v16 had to be in round 41) and the local dry-run
+reproduces the tree both ends actually had (`b6783a94`, 190,761 B) and shows the mended result is
+byte-identical to a clean apply.
+
+**7. Not done (kept).** Why the collective's *measured* duration differs by ~250 µs/token with
+identical bytes and call counts - "the call contains the other rank's progress" is the reading
+that fits every number here, but it is not instrumented per call; the four-rank composition
+(Addendum 40); a byte-level proof of the mode-3 loader; capacity-arm long generation and the
+mixed `ngl` ladder; and coverage beyond one model, one prompt and one machine pair.
+

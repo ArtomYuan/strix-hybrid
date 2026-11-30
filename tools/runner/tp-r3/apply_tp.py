@@ -4062,6 +4062,89 @@ def patch_v23_gc(text: str) -> str:
     return text + "\n// " + MARK_V23 + ": TP_MASK_OPS = nomulraw (the node, no cast).\n"
 
 
+MARK_V24 = "E3 R49"
+
+# Round 48 measures what rounds 42-47 could only subtract: how many times the scheduler had to
+# cut the graph, per execution. A custom op is claimed by ggml-cpu alone
+# (`GGML_OP_MAP_CUSTOM1`), so every MoE layer that uses one puts a CPU island in the graph and
+# the ids have to cross to the host and come back before the expert GEMM can be dispatched.
+# Round 47 priced that return trip at 12.09 µs/layer by subtraction and wrote down that the
+# split table was still missing (`GGML_SCHED_DEBUG=2` prints nothing readable). The scheduler
+# already exports the count, so this is a probe at the compute site, not a scheduler rebuild:
+#
+#   TP_SPLIT_PROBE=1  ->  one WARN line per llama_context::graph_compute():
+#     TP_SPLITS step=%d nodes=%d cust=%d n_splits=%d n_backends=%d batched=%d
+#
+# `cust` is the number of custom-op nodes in this graph, so an arm that claims "no host node on
+# the ids path" has to read `cust=0` as well as a split count that does not grow per layer, and
+# an arm that claims "one op per MoE layer" has to read 16. Nothing off the probe path changes:
+# the arithmetic, the ids and every earlier arm are untouched, and the line only prints when
+# the env var is set.
+V24_CTX_OLD = """    // stop polling while the other backends wrap up
+    if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched.get()) > 1) {"""
+# v24.0 wrote the node loop against `gf->n_nodes` and `gf->nodes[i]`, and both ends refused it
+# in one second: llama-context.cpp sees `struct ggml_cgraph` only as an incomplete type, so the
+# four uses came back as "invalid use of incomplete type 'struct ggml_cgraph'". The graph API in
+# this file is the accessor pair (`ggml_graph_n_nodes` / `ggml_graph_node`, used 250 lines below
+# for the same purpose), so the probe uses that and nothing else. Fixed stepwise rather than by
+# re-running the patch: the marker is already in the deployed tree, and a marker-guarded patch
+# would leave the broken loop there forever — exactly the failure v16 had in round 41.
+V24_CTX_BROKEN = """        int tp_cust = 0;
+        for (int tp_i = 0; tp_i < gf->n_nodes; ++tp_i) {
+            if (gf->nodes[tp_i]->op == GGML_OP_MAP_CUSTOM1 ||
+                gf->nodes[tp_i]->op == GGML_OP_MAP_CUSTOM2) {
+                ++tp_cust;
+            }
+        }
+        LLAMA_LOG_WARN("TP_SPLITS step=%d nodes=%d cust=%d n_splits=%d n_backends=%d batched=%d\\n",
+                       tp_split_step++, gf->n_nodes, tp_cust,"""
+V24_CTX_FIXED = """        const int tp_gn = ggml_graph_n_nodes(gf);
+        int tp_cust = 0;
+        for (int tp_i = 0; tp_i < tp_gn; ++tp_i) {
+            const struct ggml_tensor * tp_node = ggml_graph_node(gf, tp_i);
+            if (tp_node->op == GGML_OP_MAP_CUSTOM1 || tp_node->op == GGML_OP_MAP_CUSTOM2) {
+                ++tp_cust;
+            }
+        }
+        LLAMA_LOG_WARN("TP_SPLITS step=%d nodes=%d cust=%d n_splits=%d n_backends=%d batched=%d\\n",
+                       tp_split_step++, tp_gn, tp_cust,"""
+V24_CTX_NEW = """    // E3 R49: the scheduler's own split count plus the number of custom-op nodes in this
+    // graph, printed from the compute site so the number belongs to this execution.
+    if (getenv("TP_SPLIT_PROBE") != nullptr) {
+        static int tp_split_step = 0;
+        const int tp_gn = ggml_graph_n_nodes(gf);
+        int tp_cust = 0;
+        for (int tp_i = 0; tp_i < tp_gn; ++tp_i) {
+            const struct ggml_tensor * tp_node = ggml_graph_node(gf, tp_i);
+            if (tp_node->op == GGML_OP_MAP_CUSTOM1 || tp_node->op == GGML_OP_MAP_CUSTOM2) {
+                ++tp_cust;
+            }
+        }
+        LLAMA_LOG_WARN("TP_SPLITS step=%d nodes=%d cust=%d n_splits=%d n_backends=%d batched=%d\\n",
+                       tp_split_step++, tp_gn, tp_cust,
+                       ggml_backend_sched_get_n_splits(sched.get()),
+                       ggml_backend_sched_get_n_backends(sched.get()), (int) batched);
+    }
+
+    // stop polling while the other backends wrap up
+    if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched.get()) > 1) {"""
+
+
+def patch_v24_cx(text: str) -> str:
+    """llama-context.cpp: print the scheduler's split count and custom-op node count."""
+    # Stepwise: a tree patched by v24.0 (the `gf->n_nodes` loop) gets only the loop replaced.
+    if V24_CTX_BROKEN in text:
+        text = text.replace(V24_CTX_BROKEN, V24_CTX_FIXED, 1)
+    if MARK_V24 in text:
+        return text
+    if text.count(V24_CTX_OLD) != 1:
+        raise SystemExit("llama-context.cpp: v24 compute-site anchor matched %d times"
+                         % text.count(V24_CTX_OLD))
+    # V24_CTX_NEW carries the anchor's own text at its end, so this is a plain replace once.
+    text = text.replace(V24_CTX_OLD, V24_CTX_NEW, 1)
+    return text + "\n// " + MARK_V24 + ": TP_SPLIT_PROBE prints n_splits/cust per graph compute.\n"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=os.path.expanduser("~/src/llama-k1"))
@@ -4206,6 +4289,15 @@ def main() -> int:
                  "mode == LLAMA_TP_MASK_NOMULRAW) ? 2 : 1);" in c,
                  "tp_mask_mode == LLAMA_TP_MASK_NOMULRAW)) {" in c,
                  "m == LLAMA_TP_MASK_NOMULRAW) ? 1 : 0" in c))
+        print("v24                      : mark=%s probe=%s cust_loop=%s get_n_splits=%s "
+              "compute_site=%s graph_api=%s broken_loop=%s"
+              % (MARK_V24 in cxt,
+                 'getenv("TP_SPLIT_PROBE")' in cxt,
+                 "GGML_OP_MAP_CUSTOM1 ||" in cxt,
+                 "ggml_backend_sched_get_n_splits(sched.get())" in cxt,
+                 "TP_SPLITS step=%d nodes=%d cust=%d" in cxt,
+                 "const int tp_gn = ggml_graph_n_nodes(gf);" in cxt,
+                 V24_CTX_BROKEN in cxt))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)
@@ -4327,6 +4419,10 @@ def main() -> int:
     # v23 (round 47, same round): `nomulraw` — the same unconsumed mask node without the cast
     # and reshape, i.e. in `xop`'s geometry, so the node and the cast are priced separately.
     c1 = patch_v23_gc(c1)
+    # v24 (round 48): a probe at the compute site, not an arm — the scheduler's split count and
+    # the number of custom-op nodes in the graph, so "a host node puts an island in the graph"
+    # stops being an inference from the backend claim table. llama-context.cpp only.
+    cx1 = patch_v24_cx(cx1)
 
     pairs = (("include/llama.h", h0, h1),
              ("src/llama-graph.h", g0, g1),
