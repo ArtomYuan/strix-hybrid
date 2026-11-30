@@ -7,6 +7,23 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- `tools/runner/comm_op.{h,cpp}`：慢峰普查**拆成两档 + 每 tag 首次调用单列**（`COMM_SLOW_OUT_US=<µs>`，
+  默认 3000；仍是 `COMM_SLOW_US` 打开才有输出）。每个 tag 多记 `first_calls`/`first_us`，
+  慢峰按 `threshold ≤ us < out` 与 `us ≥ out` 分成 `peak`/`out`（边缘钳到严格大于阈值，故 `peak + out == slow`
+  恒成立），`COMM_SLOW_ALL` 多一个 `first_slow_tags`。`slow_calls` 语义**不变**（仍含首次调用，与 round 19
+  的 45 可直接对比），要报的是 `slow_ex_first = slow - (first_us ≥ threshold)`。默认关、`COMM_STAT` 字段表
+  一个不变——本轮用机器检查（10 个日志 0 条 `COMM_SLOW` 行、3 处字段表与 round 19 同名日志相同）而不是声明。
+  **实测（staged 512×16384×256、65,536 B/rank、101 次、阈值 500 µs）**：默认 timer 12 → `slow` 62 与 51
+  （两次），`first_us` 在 rank 0 上是 **22667 / 15129 / 1487 / 16904 µs**、在 rank 1 上只有
+  814 / 1176 / 472 / 145 µs，
+  扣掉首次后两端相等（61=61、50=50）；`ROCE_MIN_RNR=1` → rank 0 的 1 次 **就是**那次 16904 µs 的首次调用，
+  扣掉后 0/0；把 `COMM_SLOW_OUT_US` 挪到 1000 时同一批调用从 `peak` 换到 `out`（61·1 → 0·62）。
+  **负结果**：同一形状同一天同一二进制，`slow` 是 45（round 19）/ 51 / 62 三个值——比例不可跨腿比较，
+  能当证据的是"同一次运行两端报同一个数"与"换 timer 档位就掉到 0–1"。`e3/artifacts/r20-gates.md` §4、
+  ADR-0018 附录 16。
+- `e3/scripts/r20_build.sh` / `r20_offcheck.py` / `r20_c1.cmd` / `r20_c12out.cmd` 与 `e3/state/r20-*`：
+  两端构建（`BUILD_RC=0`、errors=0 warnings=0、二进制 `e550f11f…` 152,816 B 两端逐字节相同）、
+  "默认关"的机器检查、两条普查腿、第 10 次固态只读盘点（仍不在机器上）与收盘检查。
 - `tools/runner/comm_op.{h,cpp}`：集合算子的**慢峰计数**（`COMM_SLOW_US=<µs>` 打开，默认关）。每个 tag 多记
   `slow_calls` / `slow_total_us`（计数器，不受样本上限影响），`ggml_comm_report()` 只在打开时多打一行
   per-tag `COMM_SLOW` 与一行 `COMM_SLOW_ALL`（`calls` / `slow` / `slow_pct` / `slow_total_us` /
@@ -197,6 +214,11 @@
   以及 G12 的新证据：源侧 `SHA256SUMS`/`sizes.expected` **只有 5 片**，缺片在发布侧清单里就不存在。
 
 ### 修复
+- 勘误（round 19 的读数）：`COMM_SLOW` 的 `slow_pct` **不是可比较的比例**。同一形状、同一二进制、同一天，
+  默认档测到 **50.5% 与 61.4%**，round 19 是 44.6%；三者的差别不在代码或参数，而在"离开传输循环多久"
+  （round 17 已量过 5%–50%）。因此 R3 报每层账时必须写测试时刻，且只允许与**同一次运行**的另一端对比；
+  另外 round 19 的 45 里含着一次 warm-up（本轮实测那一次是 15–23 ms，恰是每腿的 `max_us`），
+  扣除后是 44。判据口径见 `e3/artifacts/r20-gates.md` §4/§10、ADR-0018 附录 16 §2/§4。
 - `e3/scripts/r2_gate.py --expect-fail`：负向对照只翻数值判据、不翻退出码判据，导致"按预期失败"的腿
   报 `OVERALL FAIL`（`comm_pair` 数值不合格时以 1 退出，而闸门仍在找 `RUN_RC 0`）。现在负向分支要求
   `RUN_RC 1`、正向分支仍要求 `RUN_RC 0`；用 `--staged-extra=--skip-compute --expect-fail` 重跑验证：

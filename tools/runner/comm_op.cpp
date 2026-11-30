@@ -32,6 +32,21 @@ int64_t slow_threshold_us() {
     return thr;
 }
 
+// COMM_SLOW_OUT_US is the upper edge of the RNR peak (default 3000 us). Same
+// reasoning as the threshold: read once, and an explicit non-zero slow_out_us
+// set by a caller wins.
+int64_t slow_out_threshold_us() {
+    static const int64_t thr = [] {
+        const char * e = std::getenv("COMM_SLOW_OUT_US");
+        if (e == nullptr || *e == '\0') {
+            return (int64_t) 3000;
+        }
+        const long long v = std::strtoll(e, nullptr, 10);
+        return v > 0 ? (int64_t) v : (int64_t) 3000;
+    }();
+    return thr;
+}
+
 int64_t percentile(std::vector<uint32_t> v, double q) {
     if (v.empty()) {
         return 0;
@@ -53,6 +68,14 @@ int ggml_comm::stat_index(const char * tag) {
     if (slow_us == 0) {
         slow_us = slow_threshold_us();
     }
+    if (slow_us > 0 && slow_out_us == 0) {
+        slow_out_us = slow_out_threshold_us();
+        // A split at or below the threshold would file every slow call as an
+        // outlier and none in the peak, which reads as data but means nothing.
+        if (slow_out_us <= slow_us) {
+            slow_out_us = slow_us + 1;
+        }
+    }
     for (size_t i = 0; i < stats.size(); ++i) {
         if (std::strcmp(stats[i].tag, tag) == 0) {
             return static_cast<int>(i);
@@ -72,15 +95,31 @@ void account(struct ggml_comm * comm, int idx, size_t bytes, int64_t us) {
     const int64_t thr = comm->slow_us > 0 ? comm->slow_us : 0;
     if (idx >= 0 && static_cast<size_t>(idx) < comm->stats.size()) {
         ggml_comm_stat & s = comm->stats[static_cast<size_t>(idx)];
+        const bool first = s.calls == 0;
         s.calls++;
         s.bytes += bytes;
         s.total_us += us;
         if (us > s.max_us) {
             s.max_us = us;
         }
+        if (first) {
+            s.first_calls = 1;
+            s.first_us = us;
+        }
         if (thr > 0 && us >= thr) {
             s.slow_calls++;
             s.slow_total_us += us;
+            // Never let the band edge sit at or below the threshold: without the
+            // guard an explicit slow_us set without slow_out_us would turn every
+            // slow call into an "outlier".
+            const int64_t out_thr = comm->slow_out_us > thr ? comm->slow_out_us : thr + 1;
+            if (us >= out_thr) {
+                s.out_calls++;
+                s.out_total_us += us;
+            } else {
+                s.peak_calls++;
+                s.peak_total_us += us;
+            }
         }
         if (s.samples.size() < kCommSampleCap) {
             s.samples.push_back(static_cast<uint32_t>(us < 0 ? 0 : us));
@@ -227,9 +266,18 @@ int ggml_comm_report(const struct ggml_comm * comm) {
     // number p50/p99 cannot give. Rows appear only when the knob is on, so the
     // default output (and every digest taken from it) is unchanged.
     if (comm->slow_us > 0) {
+        // The edge actually used, same rule as account(), so "peak + out == slow"
+        // always holds on a row.
+        const int64_t out_thr = comm->slow_out_us > comm->slow_us ? comm->slow_out_us
+                                                                  : comm->slow_us + 1;
         uint64_t sc_all = 0;
         uint64_t c_all = 0;
         int64_t st_all = 0;
+        uint64_t pk_all = 0;
+        int64_t pkt_all = 0;
+        uint64_t out_all = 0;
+        int64_t outt_all = 0;
+        uint64_t first_slow_tags = 0;
         for (size_t i = 0; i < comm->stats.size(); ++i) {
             const ggml_comm_stat & s = comm->stats[i];
             if (s.calls == 0) {
@@ -237,19 +285,34 @@ int ggml_comm_report(const struct ggml_comm * comm) {
             }
             const double pct = 100.0 * (double) s.slow_calls / (double) s.calls;
             std::printf("COMM_SLOW tag=%s threshold_us=%lld calls=%llu slow=%llu slow_pct=%.1f "
-                        "slow_total_us=%lld\n",
+                        "slow_total_us=%lld first_us=%lld out_threshold_us=%lld peak=%llu "
+                        "peak_total_us=%lld out=%llu out_total_us=%lld\n",
                         s.tag, (long long) comm->slow_us, (unsigned long long) s.calls,
-                        (unsigned long long) s.slow_calls, pct, (long long) s.slow_total_us);
+                        (unsigned long long) s.slow_calls, pct, (long long) s.slow_total_us,
+                        (long long) s.first_us, (long long) out_thr,
+                        (unsigned long long) s.peak_calls, (long long) s.peak_total_us,
+                        (unsigned long long) s.out_calls, (long long) s.out_total_us);
             sc_all += s.slow_calls;
             c_all += s.calls;
             st_all += s.slow_total_us;
+            pk_all += s.peak_calls;
+            pkt_all += s.peak_total_us;
+            out_all += s.out_calls;
+            outt_all += s.out_total_us;
+            if (s.first_calls != 0 && s.first_us >= comm->slow_us) {
+                first_slow_tags++;
+            }
         }
         if (c_all > 0) {
             std::printf("COMM_SLOW_ALL threshold_us=%lld calls=%llu slow=%llu slow_pct=%.1f "
-                        "slow_total_us=%lld\n",
+                        "slow_total_us=%lld first_slow_tags=%llu out_threshold_us=%lld peak=%llu "
+                        "peak_total_us=%lld out=%llu out_total_us=%lld\n",
                         (long long) comm->slow_us, (unsigned long long) c_all,
                         (unsigned long long) sc_all,
-                        100.0 * (double) sc_all / (double) c_all, (long long) st_all);
+                        100.0 * (double) sc_all / (double) c_all, (long long) st_all,
+                        (unsigned long long) first_slow_tags, (long long) out_thr,
+                        (unsigned long long) pk_all, (long long) pkt_all,
+                        (unsigned long long) out_all, (long long) outt_all);
         }
     }
     return static_cast<int>(comm->stats.size());

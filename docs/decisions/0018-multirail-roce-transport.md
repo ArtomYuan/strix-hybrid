@@ -891,3 +891,47 @@ the numerics are `MAX_REL_ERR 1`. Two R2 gaps from round 11 were also re-run: `-
 **6. One open corner.** The census counts the warm-up call, so in R3 each layer's *first* call will look
 worse than the layer's steady state. Round 20 has to decide explicitly: skip the first call per layer, or
 report it as a separate row. Mixing them silently is the kind of number this repository does not accept.
+
+## Addendum 16 — the census is split into two bands, and the warm-up gets its own column (2026-11-30, round 20)
+
+Addendum 15 §6 left exactly one open corner: the slow-peak census counted the warm-up call, so in R3 every
+layer's *first* collective would look worse than that layer's steady state, and "skip it or report it
+separately" had to be decided explicitly rather than silently mixed. This round decides it, and while
+doing so finds that the census percentage itself is not a stable number.
+
+**1. What changed, all inside `comm_op`.** Per tag: `first_calls` / `first_us` (the tag's first call, timed
+on its own), and the slow census split at `COMM_SLOW_OUT_US` (default 3000 us) into `peak` and `out`. The
+existing `slow_calls` / `slow_total_us` keep their round-19 meaning — they still include the first call — so
+round 19's numbers stay comparable; the number to report is `slow_ex_first = slow - (first_us >= threshold)`
+and both terms are printed. The band edge is clamped to strictly above the threshold, so `peak + out == slow`
+holds on every row. `COMM_SLOW_ALL` also carries `first_slow_tags`, i.e. how many tags had their warm-up land
+in the peak. With `COMM_SLOW_US` unset there is no new line and the `COMM_STAT` field list is unchanged
+(checked mechanically, not asserted: 10 logs with zero census rows and three field-list comparisons against
+round 19's artifacts).
+
+**2. The warm-up is the client's, and it is 15-23 ms.** Four legs on the same shape (512×16384×256,
+65,536 B/rank, 101 calls, threshold 500 us): rank 0's `first_us` reads 22667, 15129, 1487 and 16904 us while
+rank 1's reads 814, 1176, 472 and 145 us. That asymmetry matters for R3: the first collective of a layer is
+expensive on the client side even when `min_rnr_timer` is 1 (16904 us), which is consistent with Addendum 13
+§5 and 14 §2 — it is the cost of re-entering the transport path, not an RNR artifact. After subtracting the
+first call, the two ranks agree: 61/61, 50/50, 0/0 (and 61/60 in the leg where rank 1's 472 us warm-up was
+below the threshold anyway — which `first_slow_tags` reports).
+
+**3. The band edge is a knob, not a label.** Moving `COMM_SLOW_OUT_US` from 3000 to 1000 on the same
+timer-12 profile moves the same calls from `peak` to `out` (61·1 -> 0·62 on rank 0, 62·0 -> 0·61 on rank 1).
+The 3 ms default is chosen from Addendum 14/15's peak positions (1.4-2.4 ms at timer 12, 45-450 us at
+timer 1) and the 6.2-15.1 ms single points, not measured as a property of anything.
+
+**4. Negative result: the percentage is run-dependent.** Same shape, same binary, same minute, default
+profile: `slow` = 62 of 101, then 51 of 101 on a repeat; round 19 measured 45. Both ranks agree *within* a
+run (62 = 62, 51 = 51), and switching `min_rnr_timer` to 1 drops it to 0-1 — those two facts are the
+evidence. The absolute share is not comparable across legs, exactly as Addendum 13 §1 said about p50. R3
+must therefore quote the test instant with every per-layer budget, and must not put percentages from
+different instants next to each other.
+
+**5. Rule for R3, decided here.** One tag per layer (`blk.3.attn`), and each layer reports
+`{first_us, slow, slow_ex_first, peak, out, mean, p99}` with `ROCE_MIN_RNR=1`, `ROCE_SPIN_US` at its
+shipping default, `COMM_SLOW_US=500` and `COMM_SLOW_OUT_US=3000`. The first call is neither skipped nor
+folded into `slow_pct`; it is printed, because "one 15-23 ms call per layer on rank 0" is itself a budget
+line for TP=2. The correctness criterion stays the single-machine CPU reference — the cross-rank digest
+agreement is demonstrably not a correctness criterion (Addendum 8).

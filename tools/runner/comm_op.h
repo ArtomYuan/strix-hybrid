@@ -55,6 +55,22 @@ struct ggml_comm_stat {
     // never dropped by the sample cap. Only touched when slow_us > 0.
     uint64_t slow_calls = 0;
     int64_t slow_total_us = 0;  // sum over the slow calls: cost of the tail
+    // The tag's first call, timed separately. Round 19's census counted it, and in
+    // a decode loop every layer's first collective is the one that pays
+    // "re-entering the transport path" (state section 9.15) — so without this
+    // column R3's per-layer slow_pct is inflated by one call per layer by
+    // construction. The subtraction is left to the reader: slow_calls minus
+    // (first_us >= threshold) is the number to report, and both terms are printed.
+    uint64_t first_calls = 0;  // 1 once the first call of this tag has been timed
+    int64_t first_us = 0;
+    // The slow census split in two bands by ggml_comm::slow_out_us: the RNR peak
+    // (threshold <= us < out) and outliers (us >= out). State section 9.16's rule
+    // ("4.7-32 ms single points are not the peak") then reads off the row instead
+    // of being reconstructed from slow_total_us by hand.
+    uint64_t peak_calls = 0;
+    int64_t peak_total_us = 0;
+    uint64_t out_calls = 0;
+    int64_t out_total_us = 0;
     std::vector<uint32_t> samples;  // per-call us, capped (see kCommSampleCap)
 };
 
@@ -85,6 +101,12 @@ struct ggml_comm {
     // per tag. Off by default: with no env var the COMM_STAT line is byte-identical
     // to the pre-round-19 one.
     int64_t slow_us = 0;
+    // Upper edge of the RNR peak in us, from COMM_SLOW_OUT_US (default 3000).
+    // Round 18 moved the peak between 1.4-2.4 ms (timer 12) and 45-450 us (timer 1),
+    // and round 19 saw outliers at 6.2-15.1 ms on both profiles, so 3 ms separates
+    // "the peak" from "a single point" on both. Only read when slow_us > 0; the
+    // value actually used is printed as out_threshold_us on every COMM_SLOW row.
+    int64_t slow_out_us = 0;
     std::vector<ggml_comm_stat> stats;              // by tag, in first-use order
     std::vector<std::unique_ptr<ggml_comm_arg>> args;  // op userdata, stable addresses
 

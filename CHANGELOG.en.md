@@ -7,6 +7,27 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- `tools/runner/comm_op.{h,cpp}`: the slow-peak census is **split into two bands, and each tag's first call
+  gets its own column** (`COMM_SLOW_OUT_US=<us>`, default 3000; still only printed when `COMM_SLOW_US` is
+  set). Per tag: `first_calls` / `first_us`, and the peak is filed as `peak` (`threshold <= us < out`) or
+  `out` (`us >= out`) with the edge clamped strictly above the threshold, so `peak + out == slow` always
+  holds; `COMM_SLOW_ALL` gains `first_slow_tags`. `slow_calls` keeps its meaning — it still includes the
+  first call, so round 19's 45 stays comparable — and the number to report is
+  `slow_ex_first = slow - (first_us >= threshold)`. Off by default, with the `COMM_STAT` field list
+  unchanged, and that is checked mechanically rather than asserted (10 logs with zero census rows, three
+  field-list comparisons against round 19's artifacts). **Measured** (staged 512x16384x256, 65,536 B/rank,
+  101 calls, threshold 500 µs): default timer 12 -> `slow` 62 and 51 on two legs; `first_us` is
+  **22667 / 15129 / 1487 / 16904 µs on rank 0** but only 814 / 1176 / 472 / 145 µs on rank 1, and after
+  removing the first call the two ranks agree (61 = 61, 50 = 50); `ROCE_MIN_RNR=1` -> rank 0's single slow
+  call **is** that 16904 µs first call, 0/0 after removing it; moving `COMM_SLOW_OUT_US` to 1000 re-files the
+  same calls from `peak` to `out` (61·1 -> 0·62). **Negative result**: same shape, same binary, same day, `slow` reads
+  45 (round 19) / 51 / 62, so the percentage is not comparable across legs; what is evidence is "both ranks
+  report the same number within one run" and "switching the timer rung drops it to 0-1". See
+  `e3/artifacts/r20-gates.md` section 4 and ADR-0018 Addendum 16.
+- `e3/scripts/r20_build.sh`, `r20_offcheck.py`, `r20_c1.cmd`, `r20_c12out.cmd` and `e3/state/r20-*`: the
+  two-end build (`BUILD_RC=0`, zero errors and warnings, binary `e550f11f…`, 152,816 B, byte-identical on
+  both ends), the mechanical default-off check, the two census legs, the tenth read-only SSD inventory
+  (still not attached) and the closeout checks.
 - `tools/runner/comm_op.{h,cpp}`: a **slow-peak census** for collectives (`COMM_SLOW_US=<us>`, off by
   default). Each tag also counts `slow_calls` / `slow_total_us` (counters, so the per-tag sample cap cannot
   drop them), and `ggml_comm_report()` prints one `COMM_SLOW` row per tag plus one `COMM_SLOW_ALL` row
@@ -253,6 +274,13 @@
   missing shard does not exist in the publisher's manifest at all.
 
 ### Fixed
+- Erratum on a round-19 reading: the census `slow_pct` is **not a comparable ratio**. Same shape, same
+  binary, same day, the default tier measured **50.5% and 61.4%** against round 19's 44.6%; the difference is
+  not code or parameters but how long the process spends away from the transport loop (round 17 measured
+  5%-50%). R3 must therefore quote the test instant with every per-layer budget and may only compare the two
+  ranks *within one run*. Round 19's 45 also contained one warm-up call (measured this round at 15-23 ms,
+  exactly each leg's `max_us`); minus it the count is 44. See `e3/artifacts/r20-gates.md` sections 4 and 10
+  and ADR-0018 Addendum 16 sections 2 and 4.
 - `e3/scripts/r2_gate.py --expect-fail`: the negative-control switch inverted the numerics check but not the
   exit-code check, so a leg that failed on purpose reported `OVERALL FAIL` (`comm_pair` exits 1 when its
   numerics fail, while the gate still looked for `RUN_RC 0`). The negative branch now requires `RUN_RC 1` and
