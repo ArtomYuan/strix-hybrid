@@ -7,6 +7,25 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **掩码的价是「过一次界」，不是按字节（round 41，新代码 `apply_tp.py` v16 + 故意错的对照臂）**：round 39/40
+  把 R4 v6 掩码的价算了两遍（87.5 与 90.4 µs/层，差 3%），都停在「两次 D2H/H2D = 假设」。v16 让这对
+  CPU 侧 custom op 变成可选择的：`TP_MASK_OPS=both`（默认，=round 40 的臂）/`ids`（只留 id 重映射：外来专家槽
+  照原路由权重读本地 0 号，**故意错**，但重映射正是把 id 压进 `[0,n_local)` 的那个 op，所以天然读不出界）/
+  `maskidle`（两个 op 都在，掩码体只写 `1`，同样故意错）。每腿打一行 `TP_MASK_MODE mode= ops= first_layer=`，
+  `MASK_GATE` 把它读回来——静默回落到默认会把三个臂变成一个臂量三遍。**每臂 3 腿，同一二进制**（`runner
+  987b57d1` 未变、`libllama 496ff351` 两端逐字节相同、`libggml-hip` 构建前后各自不变 A `85b76cd2`/B
+  `14f26248`）p50 ms/token 中位：`ref` **4.976**、`both` **6.390**、`ids` **6.026**、`maskidle` **6.326**。差分：
+  `both−ref` **+88.37 µs/层**、`ids−both` **−22.75 µs/层**、`maskidle−both` **−4.0 µs/层**（该臂 3 腿跨度
+  124 µs）⇒ **≥95% 的价与掩码算术无关**；去掉一个 op 只值 22.75，其余 65.6 跟着「喂专家 GEMM 的那个 op」；
+  两条通向「不掩码」的独立路径给出**同一组 ids**（`01b9441f457b407a`）——knob 确实生效。**负结果/未做照写**：
+  把掩码 op 真正去掉（值 22.75 µs/层，本臂约 6%）的哨兵专家或图内掩码都没做；那 65.6 已定位未解释；
+  route-check 的 75 行缺口未补。ADR-0018 附录 38、`e3/artifacts/r41-gates.md`。
+- **补丁自己的 bug 被自己的 gate 抓到（round 41，实测）**：v16.0 把 `maskidle` 的值比较写成 `idle`，于是
+  `TP_MASK_OPS=maskidle` 回落到 `both`——`MASK_GATE=0 want=maskidle got=both`、`IDS_VS_REF=same
+  (expect_wrong=1)`、`ARM_GATE=0 reason=no_change`，三条读数指向同一件事：那个臂跑的是对照。修法不是换
+  marker 而是把 parse 做成**可升级步骤**（已经报 v16 的树也会被修：原地 +376 B，`marker`/`ones_ternary`/
+  `ids_guard` 不变，`e3/state/r41-dryrun2.txt`），两端 5 s 重编、0 warning，**整轮矩阵重跑**；坏的那一轮
+  （`r41-legs-run.txt`）与引用的那轮（`r41-legs-run2.txt`）并存留档。
 - **`p99` 一直是第 0 步：起振两次被移出计时窗（round 40，新代码 `runner.cpp` v15 + 负结果）**：round 39 把
   「`nff` 的 p99 没变好」当开口留着；它其实是**样本数造成的**——`-n 16` 只有 15 个 decode 样本，`p99` 就是十五个里
   最大那个，而最大的永远是 decode 第 0 步。`runner.cpp` 从 round 32 起就打印 `DECODE_MS`，只是 round 39 的 gate

@@ -2399,6 +2399,185 @@ def patch_v14_h(text: str) -> str:
     return text.replace(V14_H_OLD, V14_H_NEW, 1)
 
 
+# ── v16 (round 41): the v6 mask gets a price per op, not per pair ──────────────
+# Round 39/40 priced the v6 mask as a pair: `moeshard` is 87.5–90.4 µs/layer above
+# the single-machine reference and above the `moe` arm, and the stated mechanism
+# ("two CPU-hosted custom ops per MoE layer, hence two host round trips") was never
+# split. Two things about that pair can be measured separately, and one arm is not
+# enough for either:
+#
+#   ids       only the id remap is in the graph. Foreign slots then keep their
+#             router weight and read local expert 0, so the answer is wrong *on
+#             purpose* — and it stays in bounds: the remap is what keeps every id
+#             inside [0, n_local). Difference to `both` = the price of one op.
+#   maskidle  both ops are still in the graph, but the mask op's body is `out[i]=1`
+#             (no compare, no branch). Same plumbing, no arithmetic, same wrong
+#             answer as `ids`. If `maskidle` ≈ `both`, the arithmetic is free and
+#             what the pair costs is the plumbing: node count and host round trips.
+#
+# With the pair at 87.5 µs/layer, `ids` at X and `maskidle` at Y:
+#   X ≈ both  ⇒ adding a second op is free, so the cost is not per op at all;
+#   X ≈ both − 44 µs and Y ≈ both ⇒ the cost is per op, and per op it is plumbing;
+#   Y > both  ⇒ the mask's arithmetic is not free either, which would put the price
+#              back on the compare and not on the movement.
+# The CPU-backend control is already on record (round 32: `moeshard` 6.30 ms/token
+# on 16 threads vs 7.96 for the single-machine CPU reference — the same two ops cost
+# nothing when the ids are already in host memory), which is why a GPU-only
+# difference is the plumbing and not the code.
+MARK_V16 = "E3 R41"
+
+V16_MODE_ANCHOR = """    const auto * m = static_cast<const llama_tp_shard_mask *>(ud);
+    llama_tp_shard_map(a, dst, m, true);
+}
+"""
+
+V16_MODE_ADD = """
+// E3 R41: which of the two v6 ops this process builds into the graph.
+enum {
+    LLAMA_TP_MASK_BOTH     = 0,  // ids remap + weight mask: what R4 v8 needs
+    LLAMA_TP_MASK_IDS_ONLY = 1,  // remap only -- foreign slots count, wrong by design
+    LLAMA_TP_MASK_MASKIDLE = 2,  // both ops, mask body is `1` -- wrong by design
+};
+
+// Parsed once (the environment cannot change mid-run), and *not* silently
+// defaulted: an unknown value falls back to BOTH exactly like an unset one, so a
+// typo cannot produce a third arm that looks like a fourth.
+//
+// The first v16 build compared the maskidle value as if it were spelled "idle", so
+// `TP_MASK_OPS=maskidle` fell through to BOTH — the gate caught it on the first leg
+// matrix (MASK_GATE=0 want=maskidle ran=both, ids identical to the reference as a
+// consequence) and this is the fix: 'm','a','s' plus the short 'i','d','l' alias.
+static int llama_tp_mask_mode(void) {
+    static int m = -2;
+    if (m == -2) {
+        const char * e = std::getenv("TP_MASK_OPS");
+        m = LLAMA_TP_MASK_BOTH;
+        if (e != nullptr && e[0] == 'i' && e[1] == 'd' && e[2] == 's') {
+            m = LLAMA_TP_MASK_IDS_ONLY;
+        }
+        if (e != nullptr && e[0] == 'm' && e[1] == 'a' && e[2] == 's') {
+            m = LLAMA_TP_MASK_MASKIDLE;
+        }
+        if (e != nullptr && e[0] == 'i' && e[1] == 'd' && e[2] == 'l') {
+            m = LLAMA_TP_MASK_MASKIDLE;
+        }
+    }
+    return m;
+}
+
+// `maskidle`'s body: the same call, the same output tensor, `1` instead of a compare.
+static void llama_tp_shard_ones_cb(struct ggml_tensor * dst, const struct ggml_tensor * a,
+                                   int ith, int nth, void * ud) {
+    (void) nth;
+    (void) a;
+    (void) ud;
+    if (ith != 0) {
+        return;
+    }
+    int32_t * out = static_cast<int32_t *>(dst->data);
+    const int64_t n = dst->ne[0] * dst->ne[1] * dst->ne[2] * dst->ne[3];
+    for (int64_t i = 0; i < n; ++i) {
+        out[i] = 1;
+    }
+}
+
+// Once per process, on the first masked layer: a leg's log has to say which arm it
+// ran. Silent fallback would turn three arms into one and the price into a rumour.
+static void llama_tp_mask_note(int mode, int il) {
+    static bool said = false;
+    if (said) {
+        return;
+    }
+    said = true;
+    LLAMA_LOG_WARN("TP_MASK_MODE mode=%s ops=%d first_layer=%d\\n",
+                   mode == LLAMA_TP_MASK_IDS_ONLY ? "ids" :
+                   (mode == LLAMA_TP_MASK_MASKIDLE ? "maskidle" : "both"),
+                   mode == LLAMA_TP_MASK_IDS_ONLY ? 1 : 2, il);
+}
+"""
+
+V16_BLOCK_OLD = """            ggml_tensor * tp_ids = ggml_map_custom1(ctx0, selected_experts,
+                                                    llama_tp_shard_ids_cb, 1, tp_m);
+            ggml_tensor * tp_own = ggml_map_custom1(ctx0, selected_experts,
+                                                    llama_tp_shard_inrange_cb, 1, tp_m);
+            tp_own = ggml_cast(ctx0, tp_own, GGML_TYPE_F32);
+            tp_own = ggml_reshape_3d(ctx0, tp_own, 1, n_expert_used, n_tokens);
+            selected_experts = tp_ids;
+            weights = ggml_mul(ctx0, weights, tp_own);
+            cb(weights, "ffn_moe_weights_sharded", il);
+            ggml_build_forward_expand(gf, weights);
+"""
+
+V16_BLOCK_NEW = """            // E3 R41: TP_MASK_OPS picks which op(s) the graph gets (see the enum at
+            // the top of this file). `tp_own` is built from the *original* ids, so
+            // the second op reads what v6 read; in the `ids` arm it does not exist
+            // at all and the router weights reach the slot sum unmasked.
+            const int tp_mask_mode = llama_tp_mask_mode();
+            llama_tp_mask_note(tp_mask_mode, il);
+            ggml_tensor * tp_own = nullptr;
+            if (tp_mask_mode != LLAMA_TP_MASK_IDS_ONLY) {
+                tp_own = ggml_map_custom1(ctx0, selected_experts,
+                                          tp_mask_mode == LLAMA_TP_MASK_MASKIDLE
+                                              ? llama_tp_shard_ones_cb
+                                              : llama_tp_shard_inrange_cb, 1, tp_m);
+                tp_own = ggml_cast(ctx0, tp_own, GGML_TYPE_F32);
+                tp_own = ggml_reshape_3d(ctx0, tp_own, 1, n_expert_used, n_tokens);
+            }
+            ggml_tensor * tp_ids = ggml_map_custom1(ctx0, selected_experts,
+                                                    llama_tp_shard_ids_cb, 1, tp_m);
+            selected_experts = tp_ids;
+            if (tp_own != nullptr) {
+                weights = ggml_mul(ctx0, weights, tp_own);
+                cb(weights, "ffn_moe_weights_sharded", il);
+                ggml_build_forward_expand(gf, weights);
+            }
+"""
+
+
+V16_PARSE_OLD = """        if (e != nullptr && e[0] == 'i' && e[1] == 'd' && e[2] == 'l') {
+            m = LLAMA_TP_MASK_MASKIDLE;
+        }
+"""
+V16_PARSE_NEW = """        // The first v16 build compared this value as if it were spelled "idle", so
+        // `maskidle` fell through to BOTH and the arm measured the control twice
+        // (gate: MASK_GATE=0 want=maskidle ran=both, ids identical to the reference).
+        if (e != nullptr && e[0] == 'm' && e[1] == 'a' && e[2] == 's') {
+            m = LLAMA_TP_MASK_MASKIDLE;
+        }
+        if (e != nullptr && e[0] == 'i' && e[1] == 'd' && e[2] == 'l') {
+            m = LLAMA_TP_MASK_MASKIDLE;
+        }
+"""
+
+
+def patch_v16_gc(text: str) -> str:
+    """llama-graph.cpp: the v6 mask block becomes selectable by TP_MASK_OPS.
+
+    Stepwise rather than marker-gated: v16.0 shipped with a value compare that spelled
+    `maskidle` as "idle", so a tree that already reports v16 still needs the parse
+    fixed. Gating the whole patch on the marker would have left that tree measuring
+    `both` under a `maskidle` label forever.
+    """
+    if "llama_tp_mask_mode" not in text:
+        if text.count(V16_MODE_ANCHOR) != 1:
+            raise SystemExit("llama-graph.cpp: v16 mask-mode anchor matched %d times"
+                             % text.count(V16_MODE_ANCHOR))
+        text = text.replace(V16_MODE_ANCHOR, V16_MODE_ANCHOR + V16_MODE_ADD, 1)
+    elif "'m' && e[1] == 'a'" not in text:
+        if text.count(V16_PARSE_OLD) != 1:
+            raise SystemExit("llama-graph.cpp: v16 old parse matched %d times"
+                             % text.count(V16_PARSE_OLD))
+        text = text.replace(V16_PARSE_OLD, V16_PARSE_NEW, 1)
+    if V16_BLOCK_NEW not in text:
+        if text.count(V16_BLOCK_OLD) != 1:
+            raise SystemExit("llama-graph.cpp: v16 mask block matched %d times"
+                             % text.count(V16_BLOCK_OLD))
+        text = text.replace(V16_BLOCK_OLD, V16_BLOCK_NEW, 1)
+    if MARK_V16 not in text:
+        text += "\n// " + MARK_V16 + ": TP_MASK_OPS = both | ids | maskidle.\n"
+    return text
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=os.path.expanduser("~/src/llama-k1"))
@@ -2471,6 +2650,12 @@ def main() -> int:
                  'e[0] == \'a\'' in c,
                  "g_tp_moe_load" in c and "llama_tp_moe_load_layers" in c,
                  "llama_tp_moe_load_layers" in h))
+        print("v16                      : mask_ops=%s enum=%s note=%s ones_cb=%s ids_arm=%s"
+              % (MARK_V16 in c,
+                 "LLAMA_TP_MASK_MASKIDLE" in c,
+                 "TP_MASK_MODE mode=" in c,
+                 "llama_tp_shard_ones_cb" in c,
+                 "tp_mask_mode != LLAMA_TP_MASK_IDS_ONLY" in c))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)
@@ -2520,6 +2705,9 @@ def main() -> int:
     # expert-FFN split mechanisms stop sharing one counter.
     c1 = patch_v14_gc(c1)
     h1 = patch_v14_h(h1)
+    # v16 (round 41): TP_MASK_OPS splits the v6 mask's price into two ops' worth of
+    # another. Graph-side only: nothing in the loader or the header moves.
+    c1 = patch_v16_gc(c1)
 
     pairs = (("include/llama.h", h0, h1),
              ("src/llama-graph.h", g0, g1),

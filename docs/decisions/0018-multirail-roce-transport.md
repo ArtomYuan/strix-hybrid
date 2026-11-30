@@ -2407,3 +2407,82 @@ down in round 39 when the tail was the graph being built for the first time.
 the same two candidates as before. The 87.5 µs/layer is still a difference of two arms.
 `moeshard` is one leg. Round 39's route-check gap - the 75 prompt rows that only obey the
 remap identity - is untouched. One model, one prompt, one machine pair.
+
+## 38. Addendum 38 - the mask's price is per crossing, not per byte (2026-11-30, round 41, local)
+
+**What was open.** Addendum 37 §6 and Addendum 36 §7 both leave the same sentence: the R4 v6
+mask costs ~88 µs per MoE layer, two independent 口径 agree on the size, and the mechanism
+("two CPU-hosted `ggml_map_custom1` ops per layer, hence two host round trips") is a
+hypothesis. Two questions hide inside it - is the price **per op** (plumbing) or **per byte /
+per compare** (8..128 ints), and are the two ops equally priced - and one arm answers neither.
+
+**1. v16: the pair becomes selectable (`tools/runner/tp-r3/apply_tp.py`, `llama-graph.cpp`
+only).** `TP_MASK_OPS` picks what the graph gets:
+
+| value | graph | answer | safe? |
+|:--|:--|:--|:--|
+| `both` (default) | id remap + weight mask | correct | - |
+| `ids` | remap only | foreign slots keep their router weight and read local expert 0: **wrong on purpose** | yes - the remap is what keeps every id in `[0, n_local)` |
+| `maskidle` | both ops, the mask body writes `1` | **wrong on purpose**, same wrongness as `ids` | yes |
+
+Each leg prints one `TP_MASK_MODE mode=… ops=… first_layer=…` line and `MASK_GATE` reads it
+back: a silently defaulted patch would otherwise turn three arms into one arm measured three
+times.
+
+**2. The gate caught the patch's own bug, and the first matrix is kept.** The first build
+compared the value as if `maskidle` were spelled `idle`, so the arm fell through to `both`:
+`MASK_GATE=0 want=maskidle got=both`, `IDS_VS_REF=same (expect_wrong=1)`, `ARM_GATE=0
+reason=no_change`. The fix is a stepwise upgrade of the parse inside `patch_v16_gc()` rather
+than a marker-gated one, so a tree that already reports v16 still gets it (in place, 376 B,
+`e3/state/r41-dryrun2.txt`); both ends rebuilt in 5 s with 0 warnings and the **whole matrix
+re-run**, so every number below is one binary: `runner 987b57d1` (unchanged - no runner source
+moved), `libllama 496ff35113578dc4` (6,079,768 B, identical on both ends), `libggml-hip`
+unchanged by the build on each end (A `85b76cd2` / 83,676,544 B, B `14f26248` / 83,676,296 B) -
+Addenda 28/31's verdict is not disturbed.
+
+**3. Three legs per arm, `--warm-decode 2`, same prompt, greedy `-n 16`:**
+
+| arm | p50 ms/token (median [min..max]) | p99 | tok/s | ids |
+|:--|:--|--:|--:|:--|
+| `ref` (1 box, ngl 99) | **4.976** [4.973..4.979] | 5.495 | 198.33 | `48ed5e045be53d2f` |
+| `moeshard` / `both` | **6.390** [6.384..6.414] | 7.319 | 155.01 | `48ed5e045be53d2f` ✓ |
+| `moeshard` / `ids` | **6.026** [5.904..6.043] | 6.552 | 166.34 | `01b9441f457b407a` |
+| `moeshard` / `maskidle` | **6.326** [6.209..6.333] | 7.226 | 156.87 | `01b9441f457b407a` |
+
+```
+both     - ref    +1.414 ms/token  = +88.37 µs/layer     p99 +1.824 ms
+ids      - both   -0.364 ms/token  = -22.75 µs/layer     (one op removed)
+maskidle - both   -0.064 ms/token  =  -4.00 µs/layer     (same two ops, mask body = 1)
+```
+
+**4. Read.** (i) The mask's arithmetic is free: trivialising the body moves the median by 4 µs
+in a 124 µs leg-to-leg spread, so ≥95% of the 88.37 survives without it. (ii) Removing one op
+buys 22.75 µs/layer while its data is 512 B each way at `-n 16` - no byte rate explains that, a
+per-crossing price does. (iii) The two ops are **not** equal: the remaining 65.6 µs/layer sits
+with the remap, whose output feeds the expert GEMM, while the weight mask only has to be ready
+by the slot multiply. (iv) So "per op" as a flat tax is wrong too: the price is per crossing
+and per position in the graph. (v) Cross-check: the two independent routes to "masking removed"
+- deleting the op and keeping it with a `1` body - give the **same ids**, so the knob does what
+it claims. (vi) The CPU control from Addendum 32 still bounds the mechanism: the same two ops
+in host memory cost nothing (`moeshard` 6.30 ms/token vs 7.96 for the single-machine CPU
+reference), so this is the crossing, not the code.
+
+**5. Gates.** 13/13 `LEDGER_GATE=1`; `MOE_GATE=1` and `MASK_GATE=1` on all 10 two-rank legs
+(`MASK_GATE=0` on the three single-machine legs by design: the v6 block is never reached);
+`RANKS_AGREE=1` / `RANK_LOGITS_BITWISE=1` on all 10; `REF_VS_CLI_BITWISE=0` on the `moeshard`
+legs (the v4/v8 re-association, unchanged since round 22); ledger `2,261,379,072 B` held with
+`1,950,351,360 B` sharded (53.692%), `weights_bytes_loaded=1,950,351,360`, 48 sharded tensors,
+device 2439.2 MiB, VmRSS 413.4-413.6 MB - all unchanged from rounds 39/40. The instrumented leg
+(`MOE_TRACE` + `TP_SHARD_DBG=all`) costs ~0.4-0.5 ms/token and is excluded from every median;
+on it the route check still reads `ROUTE_READ_OK=273/273`, `REMAP_OK=348/348`, `verdict=1`, with
+the same 75 prompt rows unjoined as in Addendum 36.
+
+**6. Not done (kept).** The fix itself: dropping the mask op outright is worth 22.75 µs/layer
+(0.36 ms/token, ~6% on this arm), and the two candidates are an all-zero sentinel expert
+(`ne[2] = n_local + 1`, foreign ids redirect there) or an in-graph mask (`cast`+`sub`+`clamp`).
+Neither was attempted: both change a mechanism that currently passes every gate. The 65.6
+µs/layer of the remap is localised but not explained - the next experiment is a no-op `ids` arm
+(identity remap, wrong answer) to separate that op's crossing from the GEMM waiting for it. The
+route-check gap needs the ubatch `pos` inside a graph-time callback, i.e. a `llama-context.cpp`
+hook plus a header field, not a one-liner. Only the GPU backend is covered. One model, one
+prompt, one machine pair.
