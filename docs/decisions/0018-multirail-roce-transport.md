@@ -1271,3 +1271,48 @@ still has this prerequisite. (b) The step is not faster and will not be until th
 4b, until a per-layer collective stops costing a serial round trip. (c) The warm-up is a measured fix with a
 small sample, not a proven abort-rate cure: 11 warm-up runs and 7 without it produced no abort, but the first-call
 cost is still there (10–46 ms in 6 of those 7 runs), it just no longer sits inside the dead-rail window.
+
+## Addendum 21 — call-by-call pairing shows the tail is one rank waiting for the other, and that it is a variable (2026-11-30, round 25)
+
+**1. What was added, and why the aggregate could not answer it.** Addendum 20 left one number unexplained:
+`COMM_STAT` p50 21–30 µs against p99 250–430 µs. A collective is symmetric, so when one call is slow at both
+ends there are two possible causes — a slow wire, or one rank arriving late at the rendezvous — and the per-end
+aggregate cannot tell them apart, because it throws away which *call* was slow. The runner now writes one line
+per collective (`--tp-wait-log FILE`: `step seq tag bytes us`), with `step` set before each graph and `seq`
+counting calls inside it; both ranks build the same graph, so `(step, seq)` names the same node on either side.
+`e3/scripts/r25_pair_waits.py` pairs the two files and reports, per pair, `min` (what the call costs when the
+peer is already there) and `|a-b|` (the part one rank waited for the other). `TP_BUDGET` prints the same
+arithmetic inside the run so it no longer has to be reconstructed by hand.
+
+**2. The verdict, on 256 paired calls per leg.** Fast leg (16 threads, 122.8 tok/s): floor median **21 µs**,
+skew median **3 µs** (p90 14). Slow leg (same binary, 106.5 tok/s): floor 31 µs, skew median **13 µs**
+(p90 54, max 254), and of the 114 pairs above 3x floor, **113 are rank 0 waiting for rank 1** and one the other
+way. Four threads: skew median 84 µs, 72 vs 17 the same direction. So the bimodality is peer *progress*, not a
+slow wire — and it is a **variable**, not a constant: the same code, same bytes, same graph moved the per-call
+cost 21 → 200 µs by changing how well the two ranks stay in step. What is left in the fast leg is one slow call
+per graph (`seq == 0`, 9 of 20 slow pairs), which is a separate, smaller effect.
+
+**3. Where the time is not.** `ROCE_LAT_HIST=1` in the same leg (Addendum 15's stages): `exch_pre`
+(host: post_recv + post_send) is 256/257 calls at 0–2 µs, max 2.5 µs — queuing on the host is not the cost.
+`exch_send` splits into a fast band (0–16 µs, 116 calls) and a 128–256 µs band (98 calls); `exch_all` shows the
+same split (122 calls 16–32 µs, 104 calls 128–256 µs). The `LATSEQ` per-call series also decays *within* one
+run — early steps 200–440 µs, later steps a steady ~20 µs — so "22 µs per round trip" is the warm end of a
+range, not a hardware constant. Anything that prices a collective at one fixed number is wrong by up to 10x.
+
+**4. What this does to R3's cost model.** Addendum 20's sentence becomes:
+
+    TP per token = sum over 16 layers [ RTT + |rank0 arrival - rank1 arrival| ]
+
+with RTT ~ 21 µs measured and the skew term measured at 3 / 13 / 84 µs depending on configuration. The `wo`
+slice saves 3.1% of compute (~0.24 ms/token); what cancels it is a 0.3–1.8 ms **variable**, and its sign is
+predictable from the pairing data: the rank that arrives early pays. That makes an *asymmetric* channel split
+the cheapest next experiment — rank 1 doing less `wo` work is bit-exact by construction (every output channel
+is still computed by exactly one rank from the full input; only `row_start`/`n_local` and the gather offsets
+move), and in the slow leg rank 0 was waiting for rank 1 in 113 of 114 slow pairs.
+
+**5. Still open.** (a) The mechanism of the ~200 µs per-graph first collective in the fast leg is not identified
+(it is symmetric on both ends); it is 0.2 ms/token and would be worth removing. (b) `libggml-hip` remains two
+binaries (`2bcee8809ad3b5c6` / `38fad2dda36a2d9e`) — unchanged prerequisite for accelerator-side TP. (c) All
+numbers above are the CPU backend (`--ngl 0`) with the fork untouched (`libllama d9aa537649f19ccc`), and every
+leg — including the 1- and 4-thread legs — reproduced the reference ids `48ed5e045be53d2f` and the reference
+logits byte for byte, so the instrumentation itself changed nothing.

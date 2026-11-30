@@ -103,6 +103,11 @@ struct Args {
     // restored afterwards, so it keeps its meaning as a bad-rail detector.
     int tp_warmup = 1;
     int tp_warmup_poll_ms = 500;
+    // Call-aligned wait log (round 25). p50/p99 already show the distribution is
+    // bimodal; they cannot say which rank was late. One line per collective, keyed
+    // by (step, seq), and the two ranks' logs pair up line for line because they
+    // run the same graph. Empty = off.
+    std::string tp_wait_log;
 };
 
 void usage(const char * argv0) {
@@ -142,6 +147,7 @@ void usage(const char * argv0) {
         "                      channels gather, input rows sum)\n"
         "  --tp-warmup N       0 disables the pre-graph warm-up collective (default 1)\n"
         "  --tp-warmup-poll-ms N  deadline for the warm-up only (default 500)\n"
+        "  --tp-wait-log FILE  one line per collective: step seq tag bytes us\n"
         "  -h, --help\n"
         "\n"
         "stdout: 'IDS: a,b,c' then 'TEXT_SHA256: <hex of the generation>'.\n",
@@ -217,6 +223,7 @@ Args parse(int argc, char ** argv) {
         else if (k == "--tp-warmup-poll-ms" && need_value(i, argc, argv[0])) {
             a.tp_warmup_poll_ms = std::stoi(next());
         }
+        else if (k == "--tp-wait-log" && need_value(i, argc, argv[0])) { a.tp_wait_log = next(); }
         else if (k == "-h" || k == "--help") { a.show_help = true; }
         else {
             std::fprintf(stderr, "%s: unknown option %s\n", argv[0], k.c_str());
@@ -381,6 +388,19 @@ int main(int argc, char ** argv) {
         std::printf("TP_SPLIT axis=%s no_slice=%d comm=%s gather=%d warmup=%d\n",
                     a.tp_split.c_str(), a.tp_no_slice ? 1 : 0, a.tp_comm.c_str(),
                     g_tp_gather ? 1 : 0, a.tp_warmup);
+        if (!a.tp_wait_log.empty()) {
+            // Unbuffered on purpose: a run that dies on a rail deadline still has to
+            // leave the calls it made, otherwise the interesting run is the one with
+            // no evidence.
+            g_comm.wait_log = std::fopen(a.tp_wait_log.c_str(), "w");
+            if (g_comm.wait_log == nullptr) {
+                std::fprintf(stderr, "runner: cannot open --tp-wait-log %s\n",
+                             a.tp_wait_log.c_str());
+            } else {
+                std::setvbuf(g_comm.wait_log, nullptr, _IOLBF, 0);
+                std::printf("TP_WAIT_LOG path=%s\n", a.tp_wait_log.c_str());
+            }
+        }
     }
 
     llama_backend_init();
@@ -505,6 +525,9 @@ int main(int argc, char ** argv) {
     }
 
     const int64_t t_prompt0 = now_ms_us();
+    // step 0 = the prompt graph, step i+1 = the i-th decode graph. Both ranks walk
+    // the same sequence, so (step, seq) names the same collective on either side.
+    ggml_comm_set_step(&g_comm, 0);
     if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
         std::fprintf(stderr, "runner: prompt decode failed\n");
         return 1;
@@ -573,6 +596,7 @@ int main(int argc, char ** argv) {
         llama_batch_ext_set_pos(batch, idx, &p);
         llama_batch_ext_set_output_logits(batch, idx, true);
         const int64_t t0 = now_ms_us();
+        ggml_comm_set_step(&g_comm, (int64_t) i + 1);
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
             std::fprintf(stderr, "runner: decode failed at step %d\n", i);
             return 1;
@@ -611,6 +635,29 @@ int main(int argc, char ** argv) {
     }
     if (tp_on) {
         ggml_comm_report(&g_comm);
+        // The budget in one line, computed here so that "is this split paying for
+        // itself" is answered by the run instead of by hand after the fact. Graphs =
+        // 1 prompt + one per decode step; every tag fires once per graph (one sync
+        // per layer), so sum-over-tags is one graph's worth.
+        const int64_t graphs = (int64_t) step_ms.size() + 1;
+        const int64_t coll_total_us = ggml_comm_total_us(&g_comm);
+        double tag_avg_sum = 0.0;
+        int64_t tag_p50_sum = 0;
+        ggml_comm_sum_us(&g_comm, &tag_avg_sum, &tag_p50_sum);
+        const double step_p50_us = pct(step_ms, 0.50) * 1000.0;
+        const double coll_per_graph = graphs > 0 ? (double) coll_total_us / (double) graphs : 0.0;
+        std::printf("TP_BUDGET graphs=%lld calls=%llu calls_per_graph=%.2f bytes=%llu "
+                    "coll_us_total=%lld coll_us_per_graph=%.1f tag_avg_sum_us=%.1f "
+                    "tag_p50_sum_us=%lld step_p50_us=%.1f coll_share_pct=%.2f\n",
+                    (long long) graphs, (unsigned long long) g_comm.calls,
+                    graphs > 0 ? (double) g_comm.calls / (double) graphs : 0.0,
+                    (unsigned long long) g_comm.bytes, (long long) coll_total_us,
+                    coll_per_graph, tag_avg_sum, (long long) tag_p50_sum, step_p50_us,
+                    step_p50_us > 0.0 ? 100.0 * coll_per_graph / step_p50_us : 0.0);
+        if (g_comm.wait_log != nullptr) {
+            std::fclose(g_comm.wait_log);
+            g_comm.wait_log = nullptr;
+        }
     }
     std::fflush(stdout);
 

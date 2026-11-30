@@ -29,6 +29,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <vector>
 
@@ -110,8 +111,39 @@ struct ggml_comm {
     std::vector<ggml_comm_stat> stats;              // by tag, in first-use order
     std::vector<std::unique_ptr<ggml_comm_arg>> args;  // op userdata, stable addresses
 
+    // Call-aligned wait log (round 25). One line per collective, keyed by
+    // (step, seq): `step` is set by the caller before each graph and `seq` counts
+    // calls inside that graph, so the same key names the same node on both ranks.
+    // Null = off, and then nothing about the existing output changes.
+    //
+    // Why a log and not a histogram: p50/p99 already say *that* the distribution is
+    // bimodal (round 24: p50 21-30 us, p99 250-430 us). They cannot say which side
+    // of the pair the delay was on. A collective is symmetric, so if layer L took
+    // 300 us on rank 0 and 25 us on rank 1, the extra 275 us is rank 1 being late
+    // to the rendezvous — peer skew, not a slow wire. That distinction decides
+    // whether the next change belongs in the transport or in the schedule, and it
+    // is not recoverable from either end's aggregate.
+    std::FILE * wait_log = nullptr;
+    int64_t step = 0;
+    int64_t seq = 0;
+
     int stat_index(const char * tag);  // intern a tag; -1 only for nullptr
 };
+
+// Start a new graph in the wait log: `step` becomes the line's first field and the
+// per-graph call counter restarts at 0. No-op when wait_log is null.
+void ggml_comm_set_step(struct ggml_comm * comm, int64_t step);
+
+// Sum of the per-tag times (all calls), in us: the collective budget of the whole
+// run, for the caller's per-token arithmetic. 0 when no call happened.
+int64_t ggml_comm_total_us(const struct ggml_comm * comm);
+
+// Sum over tags of each tag's avg and p50, in us. Both are "per graph" only after
+// the caller divides by the number of graphs: avg_sum is what the run actually
+// paid, p50_sum is what it would have paid with no tail. The gap between them is
+// round 24's "cost is round trips x long tail" as two numbers instead of a
+// paragraph. p50 needs the samples, so it is computed here rather than stored.
+void ggml_comm_sum_us(const struct ggml_comm * comm, double * avg_sum, int64_t * p50_sum);
 
 // AllReduce(SUM) over the tensor, in float32. Result has the same shape.
 struct ggml_tensor * ggml_comm_allreduce(struct ggml_context * ctx,

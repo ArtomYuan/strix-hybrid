@@ -7,6 +7,19 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- **Call-by-call pairing of the collective (`--tp-wait-log`)**: `tools/runner/comm_op.{h,cpp}` now write one line
+  per collective (`step seq tag bytes us`, with `step` set before each graph and `seq` counting calls inside it);
+  `runner` gains `--tp-wait-log FILE` and a closing **`TP_BUDGET`** line, and
+  `ggml_comm_set_step()` / `ggml_comm_total_us()` / `ggml_comm_sum_us()` let the run compute its own budget.
+  Both ranks build the same graph, so `(step, seq)` names the same node on either side — which a per-end p50/p99
+  cannot do. Measured, 256 pairs per leg: fast leg floor 21 µs, skew median **3 µs**, 20/256 slow pairs;
+  slow leg floor 31 µs, skew median **13 µs**, **114/256 slow pairs of which 113 are rank 0 waiting for rank 1**;
+  four threads, skew median 84 µs (72 vs 17, same direction). `ROCE_LAT_HIST=1` puts the 200 µs on the CQE wait
+  side (`exch_pre` is 256/257 calls at 0–2 µs, so posting is not the cost). Round 24's arithmetic is therefore
+  corrected to `per token = sum over 16 layers [RTT + |rank0 arrival - rank1 arrival|]`, RTT ~ 21 µs with a
+  3–84 µs **variable** skew term. All 8 legs (including the 1- and 4-thread ones) reproduce ids
+  `48ed5e045be53d2f` and the reference logits byte for byte, so the instrumentation changed no arithmetic.
+  See `e3/artifacts/r25-gates.md`.
 - **A real AllGather replaces the "masked AllReduce"**: `tools/runner/comm_op.{h,cpp}` gain
   `ggml_comm_allgather_tagged()` — this rank's own block (`nbytes/world`) goes on the wire, the peer's block comes
   back, and the result is the rank-ordered concatenation: the same tensor the masked sum produced, for half the

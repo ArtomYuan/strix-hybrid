@@ -94,7 +94,16 @@ void account(struct ggml_comm * comm, int idx, size_t bytes, int64_t us) {
     comm->calls++;
     comm->bytes += bytes;
     const int64_t thr = comm->slow_us > 0 ? comm->slow_us : 0;
-    if (idx >= 0 && static_cast<size_t>(idx) < comm->stats.size()) {
+    const bool have_row = idx >= 0 && static_cast<size_t>(idx) < comm->stats.size();
+    if (comm->wait_log != nullptr) {
+        // (step, seq) is the pairing key across ranks: both ends build the same
+        // graph, so call number k of step s is the same node on either side.
+        std::fprintf(comm->wait_log, "%lld %lld %s %zu %lld\n",
+                     (long long) comm->step, (long long) comm->seq++,
+                     have_row ? comm->stats[static_cast<size_t>(idx)].tag : "?", bytes,
+                     (long long) us);
+    }
+    if (have_row) {
         ggml_comm_stat & s = comm->stats[static_cast<size_t>(idx)];
         const bool first = s.calls == 0;
         s.calls++;
@@ -354,8 +363,42 @@ struct ggml_tensor * ggml_comm_alltoallv_i64(struct ggml_context * ctx, struct g
     return y;
 }
 
-int ggml_comm_report(const struct ggml_comm * comm) {
-    std::printf("COMM_OPS calls=%llu bytes=%llu\n", (unsigned long long) comm->calls,
+void ggml_comm_set_step(struct ggml_comm * comm, int64_t step) {
+    if (comm == nullptr) {
+        return;
+    }
+    comm->step = step;
+    comm->seq = 0;
+}
+
+int64_t ggml_comm_total_us(const struct ggml_comm * comm) {
+    int64_t total = 0;
+    for (const auto & s : comm->stats) {
+        total += s.total_us;
+    }
+    return total;
+}
+
+void ggml_comm_sum_us(const struct ggml_comm * comm, double * avg_sum, int64_t * p50_sum) {
+    // avg_sum over tags, because a tag IS a layer's sync point: summing across tags
+    // sums one call per layer, which is exactly one token's worth when the tag
+    // count equals the layer count. p50_sum uses the same weights.
+    double avg = 0.0;
+    int64_t p50 = 0;
+    for (const auto & s : comm->stats) {
+        if (s.calls == 0) {
+            continue;
+        }
+        avg += static_cast<double>(s.total_us) / static_cast<double>(s.calls);
+        // percentile() sorts its argument, so hand it a copy; the sample vector can
+        // hit 128 Ki entries per tag and this runs once per process.
+        p50 += percentile(s.samples, 0.50);
+    }
+    if (avg_sum != nullptr) *avg_sum = avg;
+    if (p50_sum != nullptr) *p50_sum = p50;
+}
+
+int ggml_comm_report(const struct ggml_comm * comm) {    std::printf("COMM_OPS calls=%llu bytes=%llu\n", (unsigned long long) comm->calls,
                 (unsigned long long) comm->bytes);
     std::vector<uint32_t> pooled;
     const char * worst_tag = nullptr;

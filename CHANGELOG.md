@@ -7,6 +7,15 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **集合算子的逐次调用配对（`--tp-wait-log`）**：`tools/runner/comm_op.{h,cpp}` 让每个集合算子写一行
+  `step seq tag bytes us`（`step` 在每张图前设，`seq` 图内从 0 记），`runner` 新增 `--tp-wait-log FILE`
+  与收尾的 **`TP_BUDGET`** 行；`ggml_comm_set_step()` / `ggml_comm_total_us()` / `ggml_comm_sum_us()` 让预算由程序自己算。
+  两个 rank 跑同一张图，所以 `(step, seq)` 在两端指同一个节点——这是单端 p50/p99 给不出的东西。
+  实测（256 对/腿）：快腿 floor 21 µs、skew 中位 **3 µs**、慢对 20/256；慢腿 floor 31 µs、skew 中位 **13 µs**、
+  慢对 **114/256 其中 113 个是 rank 0 在等 rank 1**；4 线程 skew 中位 84 µs（72 vs 17 同向）。
+  `ROCE_LAT_HIST=1` 把 200 µs 定位在 CQE 等待侧（`exch_pre` 256/257 在 0–2 µs，主机侧发起不贵）。
+  结论改写 round 24 的算式：`每 token = Σ16 [RTT + |rank0 到点 − rank1 到点|]`，RTT≈21 µs，进度差是 3–84 µs 的**变量**。
+  8 个腿（含 1/4 线程）ids `48ed5e045be53d2f`、logits 与单机参考**逐字节相同**，说明加日志没动数值。`e3/artifacts/r25-gates.md`
 - **真 AllGather 取代「掩码 AllReduce」**：`tools/runner/comm_op.{h,cpp}` 新增 `ggml_comm_allgather_tagged()`——
   线上只走本 rank 的那块（`nbytes/world`），对方的块回来，结果是按 rank 顺序的拼接，与掩码求和**同一个张量、一半的字节**。
   `--tp-comm auto|allreduce|allgather`（`auto` 跟切分轴，所以 `--tp-split output` 现在就是"输出通道 + gather"）；
