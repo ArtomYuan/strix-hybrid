@@ -606,6 +606,11 @@ int main(int argc, char ** argv) {
         last_idx = idx;
     }
 
+    // Close the last graph. Every other decode step was closed by the next
+    // set_step; without this line the per-graph table would silently drop the final
+    // step (one sample of fifteen here) and the tail figure would be a sample short.
+    ggml_comm_set_step(&g_comm, -1);
+
     std::printf("PROMPT_TOKENS: %d\n", n_p);
     std::printf("GEN_TOKENS: %zu\n", out_ids.size());
     std::printf("IDS:");
@@ -654,6 +659,16 @@ int main(int argc, char ** argv) {
                     (unsigned long long) g_comm.bytes, (long long) coll_total_us,
                     coll_per_graph, tag_avg_sum, (long long) tag_p50_sum, step_p50_us,
                     step_p50_us > 0.0 ? 100.0 * coll_per_graph / step_p50_us : 0.0);
+        // Per-graph instead of per-run: the line above divides by every graph, which
+        // puts the prompt graph (16 layers over ~50 tokens) into the same average as
+        // a decode step (16 layers over 1 token) and reads high. One sample per
+        // graph, prompt kept apart.
+        int64_t nb_decode = 0, nb_min = 0, nb_p50 = 0, nb_max = 0, nb_prompt = -1;
+        ggml_comm_step_budget(&g_comm, &nb_decode, &nb_min, &nb_p50, &nb_max, &nb_prompt);
+        std::printf("TP_STEPBUDGET decode_graphs=%lld coll_us_min=%lld coll_us_p50=%lld "
+                    "coll_us_max=%lld prompt_graph_us=%lld\n",
+                    (long long) nb_decode, (long long) nb_min, (long long) nb_p50,
+                    (long long) nb_max, (long long) nb_prompt);
         if (g_comm.wait_log != nullptr) {
             std::fclose(g_comm.wait_log);
             g_comm.wait_log = nullptr;

@@ -7,6 +7,21 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **集合算子的到达侧口径（`entry_us` + `TP_STEPBUDGET`）**：`--tp-wait-log` 的行从 5 列变 6 列
+  （`step seq tag bytes us entry_us`），`entry_us` 是从**本 rank 自己的 step origin**到该集合算子入口的微秒数
+  （origin 在 `ggml_comm_set_step()` 打戳，即图构建之前）。有了它，`u_a−u_b = (S_b−S_a)+(e_b−e_a)` 里的
+  未知起点差在相邻节点的**差**中消掉：`Δ(u_a−u_b) = cadence_b − cadence_a`，即两个集合算子之间两端各算了多久，
+  **不需要对齐两端时钟**。新增 `ggml_comm_step_budget()` 与收尾的 **`TP_STEPBUDGET`** 行（每张图一个样本、
+  prompt 图单列），修掉 round 25 的 `coll_us_per_graph` 把 prompt 图平均进去的口径差；补 `set_step(-1)` 让最后一张
+  图也被关闭（否则每步表少一个样本）。实测（16 线程、`-n 16`、两腿 240 对）：`CADENCE_DIFF` 中位 **0 / 1 µs**、
+  p10/p90 ∓7–12 µs ⇒ **两端层间算力相同**；signed skew 方向腿间翻转（rank 0 在等的占比 16% / 59% / 77%，
+  慢对 `a_late:b_late` 14:13 → 12:92 → 84:7）⇒ **不存在稳定的 rank 偏置**；按节点索引，**每图第一个集合算子**
+  是 150 / 84 µs，其余 15 个是 20–21 µs，且两端 `ENTRY0` 差 ≤6 µs（对称）。
+  **据此撤回** round 25 提的「`wo` 45/55 非对称切分」：没有偏置可补，且杠杆上限 ≈1.7 µs/层（`wo` 占每层 MAC 6.2%，
+  1 个 head = 它的 6.25%），对不上 4–8 µs 的 skew 中位。成本模型闭合：参考 131.5 tok/s（p50 7.582）vs TP
+  118.6（8.020）= **+438 µs/token**，而中位 decode 图的集合合计 479/583 µs、`150 + 15×21 = 465 µs` 同量级。
+  四条腿 ids `48ed5e045be53d2f`、`RANKS_AGREE=1`、`RANK_LOGITS_BITWISE=1`、`REF_VS_CLI_BITWISE=1`；
+  `--tp-no-comm` 仍 A 全 `616`/B `d0b79eb0…`、`RANKS_AGREE=0`。fork 未动（`libllama d9aa537649f19ccc`）
 - **集合算子的逐次调用配对（`--tp-wait-log`）**：`tools/runner/comm_op.{h,cpp}` 让每个集合算子写一行
   `step seq tag bytes us`（`step` 在每张图前设，`seq` 图内从 0 记），`runner` 新增 `--tp-wait-log FILE`
   与收尾的 **`TP_BUDGET`** 行；`ggml_comm_set_step()` / `ggml_comm_total_us()` / `ggml_comm_sum_us()` 让预算由程序自己算。

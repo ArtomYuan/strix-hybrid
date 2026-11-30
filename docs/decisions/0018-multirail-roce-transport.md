@@ -1316,3 +1316,55 @@ binaries (`2bcee8809ad3b5c6` / `38fad2dda36a2d9e`) — unchanged prerequisite fo
 numbers above are the CPU backend (`--ngl 0`) with the fork untouched (`libllama d9aa537649f19ccc`), and every
 leg — including the 1- and 4-thread legs — reproduced the reference ids `48ed5e045be53d2f` and the reference
 logits byte for byte, so the instrumentation itself changed nothing.
+
+## Addendum 22 — the arrival side: the skew is neither compute drift nor a stable rank bias (2026-11-30, round 26)
+
+**1. The column that was missing.** Addendum 21 measured how long each rank's call took and paired the two, which
+says who waited. It cannot say *what kind* of wait it was, and the two kinds want opposite fixes: a constant
+offset (the ranks enter a graph at different times) is a schedule problem, a per-layer drift (one rank's compute
+between two collectives is slower) is a split problem. With `e` = the entry offset from the rank's own step
+origin and `u` = in-callback time, `u_a - u_b = (S_b - S_a) + (e_b - e_a)`; the unknown start difference
+`S_b - S_a` cancels in the *step-to-step change*, `(u_a-u_b)_k - (u_a-u_b)_{k-1} = cadence_b - cadence_a`,
+which is the difference of the two ranks' inter-collective compute and needs no clock alignment between the
+machines. So the wait log's line becomes `step seq tag bytes us entry_us`, the origin being stamped in
+`ggml_comm_set_step()` (before the graph is built), and `e3/scripts/r26_pair_arrivals.py` reports it per node.
+`ggml_comm_step_budget()` + `TP_STEPBUDGET` give the same arithmetic per graph (one sample per graph, prompt
+kept apart), which closes the measurement-basis gap left by Addendum 21: the run-level average had the prompt
+graph inside it.
+
+**2. Two legs, 240 cadence pairs each, say the ranks compute the same.** `CADENCE_DIFF` median **0 µs** (leg 1)
+and **1 µs** (leg 2), p10/p90 −8/+10 and −7/+9, per-layer values 415–468 and 418–561 µs. Identical code on
+identical hardware should look like this; what matters is that it rules out "one rank is slower per layer" as
+the source of the 3–84 µs skew from Addendum 21. The skew also does not grow with the node index
+(`SKEW_SLOPE` median 0.17 / −0.01 µs per node), which is the other half of the same statement.
+
+**3. The direction is not stable, so there is no bias to compensate.** Share of pairs in which rank 0 waited:
+**16%** (leg 1), **59%** (leg 2), **77%** (the spin leg) — and the slow pairs' split `a_late:b_late` goes
+14:13 → 12:92 → 84:7. Same binary, same command line, minutes apart. Addendum 21's "113 of 114 slow pairs are
+rank 0 waiting for rank 1" therefore does not generalize: it was one leg's sample, not a property of the
+deployment. **Addendum 21 §4's next step — an asymmetric 45/55 channel split — is withdrawn**: it would
+compensate a systematic per-rank difference that the cadence column shows is ≤1 µs/layer, and its maximum
+leverage is anyway ~1.7 µs/layer (one of 16 heads of a `wo` that is 6.2% of a layer's multiplies), against
+skew medians of 4–8 µs and p90 of 19–71 µs.
+
+**4. The first collective of every graph costs 4–7× the steady floor, symmetrically.** By node index (paired
+`min(u_a,u_b)` / `max`): seq 0 = **150/216 µs** and **84/117 µs** in the two default legs, seq 1–15 = 20–21/22–30 µs.
+Both ends' `ENTRY0` (graph origin → layer 0's collective) are within 6 µs of each other (174/168, 174/171), so
+this is not one rank waiting: it is the cost of re-entering the transport path after a graph was rebuilt, once
+per token (0.08–0.15 ms/token). `ROCE_SPIN_US=20000` dropped seq 0 to 80 µs but the leg got slower overall
+(100.3 vs 118.6 and 110.7 tok/s) *and* 84 µs was already observed without it, so the honest reading is
+"spin does not separate from the leg-to-leg spread" — round 19's negative result for `ROCE_SPIN_US` stands.
+
+**5. R3's cost is now fully accounted for.** Leg 1: reference p50 7.582 ms (131.5 tok/s) against TP p50 8.020 ms
+(118.6 tok/s) = **+438 µs/token**; the median decode graph's collective total is **479 µs** (rank 0) / 583 µs
+(rank 1), and `1 x seq0 + 15 x floor` from the same leg is 150 + 15x21 = **465 µs**. There is no residual
+mystery line item. What remains is 16 round trips per token, one of which pays a re-entry penalty — so the only
+two levers left are *fewer round trips per token* (R4/EP, or a coarser split) and *a lower floor* (transport),
+not the bytes (Addendum 20) and not the ratio (this addendum).
+
+**6. Correctness unchanged.** Four legs of the new binary (`runner 0e041047eb50ad17`, byte-identical on both
+hosts) reproduce ids `48ed5e045be53d2f`, `RANKS_AGREE=1`, `RANK_LOGITS_BITWISE=1`, `REF_VS_CLI_BITWISE=1`, and
+`--tp-no-comm` still returns all-`616` on rank 0 (`0488b09024c2de03`) against `d0b79eb00cfab0b2` on rank 1 with
+`RANKS_AGREE=0`. The negative control also shows `TP_STEPBUDGET decode_graphs=0` when no collective runs, i.e.
+the per-graph table is driven by calls, not by the step counter. Fork untouched (`libllama d9aa537649f19ccc`);
+`libggml-hip` is still two binaries (`2bcee8809ad3b5c6` 83,676,560 B vs `38fad2dda36a2d9e` 83,676,304 B).

@@ -7,6 +7,26 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- **The arrival side of the collective (`entry_us` + `TP_STEPBUDGET`)**: the `--tp-wait-log` line goes from 5
+  columns to 6 (`step seq tag bytes us entry_us`), where `entry_us` is microseconds from **this rank's own step
+  origin** to the call's entry (the origin is stamped in `ggml_comm_set_step()`, i.e. before the graph is built).
+  With it, the unknown start difference in `u_a - u_b = (S_b - S_a) + (e_b - e_a)` cancels in the difference
+  between consecutive nodes: `delta(u_a-u_b) = cadence_b - cadence_a`, the two ranks' inter-collective compute,
+  **with no clock alignment needed**. Adds `ggml_comm_step_budget()` and a closing **`TP_STEPBUDGET`** line (one
+  sample per graph, prompt graph kept apart), which closes round 25's measurement-basis gap where
+  `coll_us_per_graph` had the prompt graph inside it, plus a `set_step(-1)` so the last graph is closed too
+  (otherwise the per-graph table is one sample short). Measured, 16 threads, `-n 16`, 240 pairs per leg:
+  `CADENCE_DIFF` median **0 / 1 µs** with p10/p90 of -7..-12 / +9..+11 µs, so **the two ranks' per-layer compute
+  is the same**; the signed skew's direction flips between legs (share of pairs with rank 0 waiting 16% / 59% /
+  77%, slow pairs `a_late:b_late` 14:13 -> 12:92 -> 84:7), so **there is no stable rank bias**; by node index the
+  **first collective of every graph** costs 150 / 84 µs against 20–21 µs for the other 15, with both ends'
+  `ENTRY0` within 6 µs of each other (symmetric). **Withdrawn accordingly**: round 25's proposed asymmetric 45/55
+  `wo` split — there is no bias to compensate, and its ceiling is ~1.7 µs/layer (`wo` is 6.2% of a layer's
+  multiplies and one head is 6.25% of that) against skew medians of 4–8 µs. The cost model closes: reference
+  131.5 tok/s (p50 7.582 ms) against TP 118.6 (8.020 ms) = **+438 µs/token**, while the median decode graph's
+  collective total is 479/583 µs and `150 + 15x21 = 465 µs`. Four legs reproduce ids `48ed5e045be53d2f`,
+  `RANKS_AGREE=1`, `RANK_LOGITS_BITWISE=1`, `REF_VS_CLI_BITWISE=1`; `--tp-no-comm` still gives all-`616` on
+  rank 0 against `d0b79eb0…` on rank 1 with `RANKS_AGREE=0`. Fork untouched (`libllama d9aa537649f19ccc`).
 - **Call-by-call pairing of the collective (`--tp-wait-log`)**: `tools/runner/comm_op.{h,cpp}` now write one line
   per collective (`step seq tag bytes us`, with `step` set before each graph and `seq` counting calls inside it);
   `runner` gains `--tp-wait-log FILE` and a closing **`TP_BUDGET`** line, and

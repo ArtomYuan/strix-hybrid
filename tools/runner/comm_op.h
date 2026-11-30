@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "ggml.h"
@@ -114,7 +115,10 @@ struct ggml_comm {
     // Call-aligned wait log (round 25). One line per collective, keyed by
     // (step, seq): `step` is set by the caller before each graph and `seq` counts
     // calls inside that graph, so the same key names the same node on both ranks.
-    // Null = off, and then nothing about the existing output changes.
+    // Null = off, and then nothing about the existing output changes. The line is
+    //     step seq tag bytes us entry_us
+    // where us is the in-callback time (round 25) and entry_us is the offset from
+    // this rank's own step origin to the call's entry (round 26).
     //
     // Why a log and not a histogram: p50/p99 already say *that* the distribution is
     // bimodal (round 24: p50 21-30 us, p99 250-430 us). They cannot say which side
@@ -127,12 +131,50 @@ struct ggml_comm {
     int64_t step = 0;
     int64_t seq = 0;
 
+    // Round 26: the arrival side of the same pair. Round 25 measured *how long*
+    // each rank's call took and paired the two, which says who waited; it cannot
+    // say whether the wait is a constant offset (the ranks start a graph at
+    // different times) or a per-layer drift (one rank's compute between two
+    // collectives is slower). Those two want opposite fixes, and neither end's
+    // aggregate separates them.
+    //
+    // `step_origin_us` is set when the caller opens a step, i.e. immediately before
+    // the graph is built, so the wait log's sixth field — microseconds from the
+    // step's origin to this call's entry — covers graph construction plus the
+    // execution of every node ahead of the collective. Comparing *differences of
+    // consecutive entries inside a rank* needs no clock alignment between the
+    // machines, which is why that is the number the analysis reads: entry delta is
+    // "what this rank computed between two collectives", and the two ranks' deltas
+    // are directly comparable.
+    int64_t step_origin_us = 0;
+    // Sum of the current step's in-callback times, and one row per closed step.
+    // Round 25's TP_BUDGET divided the run total by all graphs, which averaged the
+    // prompt graph (16 layers over ~50 tokens) into a per-decode-step figure — 615
+    // against the 565 us that summing per step gives. Per-step totals make "what
+    // one decode step costs on the wire" a measured number instead of a division
+    // with a caveat.
+    int64_t step_us = 0;
+    std::vector<std::pair<int64_t, int64_t>> step_totals;  // (step, us), closed steps
+
     int stat_index(const char * tag);  // intern a tag; -1 only for nullptr
 };
 
-// Start a new graph in the wait log: `step` becomes the line's first field and the
-// per-graph call counter restarts at 0. No-op when wait_log is null.
+// Start a new graph in the wait log: `step` becomes the line's first field, the
+// per-graph call counter restarts at 0, and the step origin is stamped here (so the
+// entry column counts from just before the graph is built). The step that just
+// finished is closed into step_totals. No-op when comm is null.
 void ggml_comm_set_step(struct ggml_comm * comm, int64_t step);
+
+// Per-graph collective budget from the closed steps: one sample per graph, the
+// prompt graph (step 0) kept apart because it is a different shape. Decode samples
+// are steps >= 1. Any output pointer may be null. Returns the number of decode
+// samples.
+int ggml_comm_step_budget(const struct ggml_comm * comm,
+                          int64_t * n_decode,
+                          int64_t * min_us,
+                          int64_t * p50_us,
+                          int64_t * max_us,
+                          int64_t * prompt_us);
 
 // Sum of the per-tag times (all calls), in us: the collective budget of the whole
 // run, for the caller's per-token arithmetic. 0 when no call happened.

@@ -90,18 +90,23 @@ int ggml_comm::stat_index(const char * tag) {
 
 namespace {
 
-void account(struct ggml_comm * comm, int idx, size_t bytes, int64_t us) {
+void account(struct ggml_comm * comm, int idx, size_t bytes, int64_t t_entry, int64_t us) {
     comm->calls++;
     comm->bytes += bytes;
     const int64_t thr = comm->slow_us > 0 ? comm->slow_us : 0;
     const bool have_row = idx >= 0 && static_cast<size_t>(idx) < comm->stats.size();
+    // Per-graph budget sample, kept whether or not the wait log is open.
+    comm->step_us += us;
     if (comm->wait_log != nullptr) {
         // (step, seq) is the pairing key across ranks: both ends build the same
-        // graph, so call number k of step s is the same node on either side.
-        std::fprintf(comm->wait_log, "%lld %lld %s %zu %lld\n",
+        // graph, so call number k of step s is the same node on either side. The
+        // sixth field is the entry offset from this rank's own step origin; the
+        // *differences* between consecutive entries within one rank are what the
+        // analysis compares, so the two machines' clocks never have to agree.
+        std::fprintf(comm->wait_log, "%lld %lld %s %zu %lld %lld\n",
                      (long long) comm->step, (long long) comm->seq++,
                      have_row ? comm->stats[static_cast<size_t>(idx)].tag : "?", bytes,
-                     (long long) us);
+                     (long long) us, (long long) (t_entry - comm->step_origin_us));
     }
     if (have_row) {
         ggml_comm_stat & s = comm->stats[static_cast<size_t>(idx)];
@@ -187,7 +192,7 @@ void allreduce_cb(struct ggml_tensor * dst, const struct ggml_tensor * a, int it
             throw;
         }
     }
-    account(comm, arg->idx, bytes, ggml_time_us() - t0);
+    account(comm, arg->idx, bytes, t0, ggml_time_us() - t0);
 }
 
 // AllGather: this rank sends its own block and receives the peer's, so the wire
@@ -233,7 +238,7 @@ void allgather_cb(struct ggml_tensor * dst, const struct ggml_tensor * a, int it
             warned = true;
         }
         std::memcpy(dst->data, a->data, total);
-        account(comm, arg->idx, total, 0);
+        account(comm, arg->idx, total, ggml_time_us(), 0);
         return;
     }
     const int64_t rows = (int64_t) (ggml_nelements(a) / row_width);
@@ -247,7 +252,7 @@ void allgather_cb(struct ggml_tensor * dst, const struct ggml_tensor * a, int it
         // no_comm negative control: the padded tensor (own block + zeros) is the
         // answer and must be wrong. Same as the AllReduce path.
         std::memcpy(dst->data, a->data, total);
-        account(comm, arg->idx, half_bytes, ggml_time_us() - t0);
+        account(comm, arg->idx, half_bytes, t0, ggml_time_us() - t0);
         return;
     }
 
@@ -284,7 +289,7 @@ void allgather_cb(struct ggml_tensor * dst, const struct ggml_tensor * a, int it
         std::memcpy(d + (size_t) r * row_bytes + half_row,
                     packed_out.data() + half_bytes + (size_t) r * half_row, half_row);
     }
-    account(comm, arg->idx, half_bytes, ggml_time_us() - t0);
+    account(comm, arg->idx, half_bytes, t0, ggml_time_us() - t0);
 }
 
 void alltoallv_cb(struct ggml_tensor * dst, const struct ggml_tensor * a,
@@ -316,7 +321,7 @@ void alltoallv_cb(struct ggml_tensor * dst, const struct ggml_tensor * a,
     // Inactive comm still accounts (the memset + copy), same as allreduce: the
     // reference run then shows up in the table with calls>0 and no transport.
     if (cfg->comm) {
-        account(cfg->comm, cfg->comm->stat_index(cfg->tag), bytes, ggml_time_us() - t0);
+        account(cfg->comm, cfg->comm->stat_index(cfg->tag), bytes, t0, ggml_time_us() - t0);
     }
 }
 
@@ -367,8 +372,51 @@ void ggml_comm_set_step(struct ggml_comm * comm, int64_t step) {
     if (comm == nullptr) {
         return;
     }
+    // Close the step that just ran. A step with no collective (a graph that took the
+    // unsliced path, or a reference run) must not enter the table as a zero: that
+    // would drag the per-graph p50 down with graphs that never used the wire.
+    if (comm->seq > 0) {
+        comm->step_totals.emplace_back(comm->step, comm->step_us);
+    }
     comm->step = step;
     comm->seq = 0;
+    comm->step_us = 0;
+    // Stamped here, before the graph is built: the wait log's entry column then
+    // covers graph construction plus every node ahead of the collective.
+    comm->step_origin_us = ggml_time_us();
+}
+
+int ggml_comm_step_budget(const struct ggml_comm * comm,
+                          int64_t * n_decode,
+                          int64_t * min_us,
+                          int64_t * p50_us,
+                          int64_t * max_us,
+                          int64_t * prompt_us) {
+    std::vector<int64_t> decode;
+    int64_t prompt = -1;
+    for (const auto & row : comm->step_totals) {
+        if (row.first <= 0) {
+            prompt = row.second;  // step 0 = the prompt graph
+        } else {
+            decode.push_back(row.second);
+        }
+    }
+    if (n_decode != nullptr) *n_decode = (int64_t) decode.size();
+    if (min_us != nullptr) *min_us = decode.empty() ? 0 : *std::min_element(decode.begin(), decode.end());
+    if (max_us != nullptr) *max_us = decode.empty() ? 0 : *std::max_element(decode.begin(), decode.end());
+    if (p50_us != nullptr) {
+        // Integer percentile, same convention as COMM_STAT: one graph per sample,
+        // so with 15 decode steps this is the 8th smallest, not a smooth quantile.
+        int64_t p50 = 0;
+        if (!decode.empty()) {
+            std::sort(decode.begin(), decode.end());
+            size_t i = static_cast<size_t>(0.50 * (double) (decode.size() - 1) + 0.5);
+            p50 = decode[std::min(i, decode.size() - 1)];
+        }
+        *p50_us = p50;
+    }
+    if (prompt_us != nullptr) *prompt_us = prompt;
+    return static_cast<int>(decode.size());
 }
 
 int64_t ggml_comm_total_us(const struct ggml_comm * comm) {
