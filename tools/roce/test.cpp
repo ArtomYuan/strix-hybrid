@@ -225,13 +225,16 @@ int main(int argc, char** argv) {
         if (a.gib > 0.0) {
             const size_t total = static_cast<size_t>(a.gib * 1024.0 * 1024.0 * 1024.0);
             const size_t k = rs.buf_len / 2;
-            size_t chunks = (total + k - 1) / k;
+            // Chunk by what a single exchange can carry: with a receive ring armed
+            // that is the ring slot, not the staging half (round 31).
+            const size_t cap = rs.msg_cap();
+            size_t chunks = (total + cap - 1) / cap;
             size_t done = 0;
             uint64_t acc = 0;
             uint32_t chunk = 0;
             const uint64_t t0 = now_ns();
             while (done < total) {
-                const size_t n = (total - done) < k ? (total - done) : k;
+                const size_t n = (total - done) < cap ? (total - done) : cap;
                 Rail& r = rs.staging();
                 fill_stream(r.buf.addr, n, static_cast<uint32_t>(rs.rank) + 101, chunk);
                 rs.exchange(0, k, n);
@@ -246,7 +249,7 @@ int main(int argc, char** argv) {
             chunk = 0;
             Buffer scratch = alloc_buffer(rs.rails[0]->dev.pd, a.staging_mib << 20);
             while (done < total) {
-                const size_t n = (total - done) < k ? (total - done) : k;
+                const size_t n = (total - done) < cap ? (total - done) : cap;
                 fill_stream(scratch.addr, n, static_cast<uint32_t>(1 - rs.rank) + 101, chunk);
                 expect += word_sum(scratch.addr, n);
                 done += n;
@@ -265,7 +268,7 @@ int main(int argc, char** argv) {
             const uint64_t t2 = now_ns();
             done = 0;
             while (done < total) {
-                const size_t n = (total - done) < k ? (total - done) : k;
+                const size_t n = (total - done) < cap ? (total - done) : cap;
                 rs.exchange(0, k, n);
                 done += n;
             }

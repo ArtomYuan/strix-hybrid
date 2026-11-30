@@ -7,6 +7,31 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **预投递接收环成了默认，因为槽位现在按载荷定尺寸（`ROCE_RX_DEPTH` 默认 1 → 2）**：
+  `tools/roce` 的 `RailSet::open(netdevs, blen, max_msg = 0)` 用 `max_msg` 定槽
+  （`align4096(max_msg)`）、并把缓冲区**长大**到 `2 * max(blen/2, depth * slot)`——此前槽是从缓冲区
+  **反推**的（`(buf_len/2)/depth`），于是 1 MiB staging + depth 2 = 256 KiB 槽，任何更大的交换都在
+  `exchange2()` 里抛错；R4 唯一为正的结果（round 29：8.374 → 6.772 ms/token）因此一直挂在非默认旋钮上。
+  `max_msg = 0` 保留旧规则（TP 图的载荷是 `tokens × hidden × elem`，prompt 图的 token 数在 `open()`
+  时不固定）。同步修掉三处集合算子按 `buf_len/2` 分块的写法（`allreduce`/`allgather`/`alltoallv` 与
+  `test.cpp` 的 bulk stream）：改按新的 `RailSet::msg_cap()`（staging 半区与已挂槽位的较小者）分块，
+  否则「512 KiB allreduce + 1 MiB staging」会在修好之后继续抛错。`comm_pair` 把自身最大载荷作为
+  `max_msg` 传下去。实测（`comm_pair --mode bench --bench-kib 512 --staging-mib 1`，524,288 B/方向、
+  50 次 allreduce）：默认深度 2 下缓冲区 1 MiB → 2 MiB、`slot_bytes=524288`、`OP_AVG_MS 0.215`、
+  p99 1,918/319 µs、rc=0；`ROCE_RX_DEPTH=1` 对照仍是 1 MiB 缓冲区、0.259 ms；`=4` 用 4 MiB 缓冲区
+  同样通过。R2 闸门在新默认下重跑一次：四形 staged digest `c851900768bcad79` /
+  `77fb377c9e8705e2` / `ff600f28960f4e6a` / `c47bda5e783771ba`、`graph 1fcce799edeede7a`、
+  `MAX_REL_ERR 1.09441352e-07…2.35320418e-07`、alltoallv PASS——与 round 16–24 逐字节相同，即
+  **改默认没有换掉任何一个字节**。端到端（无任何环境变量、olMoE q4_k_m、`--ngl 0`、`-n 16`、16 线程）：
+  ids `48ed5e045be53d2f`、`RANKS_AGREE=1`、`RANK_LOGITS_BITWISE=1`、`rel=2.440e-02`、
+  `TP_MOESTAT moe_sliced=32 moe_skipped=0`；负向对照仍两端互不相同（`7628d622…`/`cab95a05…`、
+  `rel=8.51e-01`、`calls=0`）。同场同二进制 3 腿/臂（中位 p50 ms/token）：参考 **7.673** /
+  默认环 **7.283**（p99 7.737、137.21 tok/s）/ `ROCE_RX_DEPTH=1` **9.722**（p99 12.008、111.66 tok/s）
+  ⇒ 默认配置下 −0.390 ms/token（−5.1%）、+5.6% tok/s；**不替代** round 29 的 8 腿/臂 1.07 ms（3 腿/臂、
+  参考腿自身跨 0.86 ms、一条 sanity 腿带 15.8 ms p99 离群）。两端 `runner c463db63d819d526`、
+  `comm_pair 67279111745431ed`、`roce-test 993263c9f005edd2`、`roce-bench f7675725f2179fa2` 与
+  `libllama 2ec7cbc302d9a8e0` 逐字节相同；**`libggml-hip` 仍是两份**（`2bcee880…` 83,676,560 B /
+  `38fad2dd…` 83,676,304 B），全部数字在 CPU 后端（`--ngl 0`）。专家**分片**未动（每端仍持全部权重）
 - **专家切片的层内误差第一次被量出来：1e-8 … 2.2e-7，端到端 2.44e-02 是路由放大的**：`apply_tp.py`
   **v5** 给 `build_moe_ffn()` 加了与注意力轴同一个层内探针（`TP_DEBUG=1` 时用**完整**专家矩阵把同一层
   再算一遍——把 `tp_moe` 翻成 `false` 让已有的 `build_experts` lambda 读全量权重，不抄第二份 GEMM 代码——

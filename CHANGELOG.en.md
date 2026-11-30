@@ -7,6 +7,39 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- **The preposted receive ring is now the default, because the slot is sized by the payload
+  (`ROCE_RX_DEPTH` default 1 -> 2)**: `tools/roce`'s `RailSet::open(netdevs, blen, max_msg = 0)`
+  derives the slot from `max_msg` (`align4096(max_msg)`) and **grows** the staging buffer to
+  `2 * max(blen/2, depth * slot)`. Until now the slot was computed backwards from the buffer
+  (`(buf_len/2)/depth`), so 1 MiB of staging at depth 2 meant 256 KiB slots and any bigger exchange
+  threw in `exchange2()`; that is why R4's only positive result (round 29: 8.374 -> 6.772 ms/token)
+  sat behind a non-default knob. `max_msg = 0` keeps the old rule for callers whose biggest message
+  is not a constant (a TP node moves `tokens x hidden x elem`, and the prompt graph's token count is
+  unknown at `open()` time). The same fact had to reach the collectives: `allreduce`/`allgather`/
+  `alltoallv` and `test.cpp`'s bulk stream chunked by `buf_len/2`, which after the growth rule can
+  exceed a slot, so a 512 KiB allreduce on a 1 MiB buffer would have thrown *after* the fix; they
+  now chunk by the new `RailSet::msg_cap()` (the smaller of the staging half and an armed slot).
+  `comm_pair` hands its largest configured payload down as `max_msg`. Measured
+  (`comm_pair --mode bench --bench-kib 512 --staging-mib 1`, 524,288 B per direction, 50
+  allreduces): at the default depth 2 the buffer grows 1 MiB -> 2 MiB with `slot_bytes=524288`,
+  `OP_AVG_MS 0.215`, p99 1,918/319 us, rc=0; the `ROCE_RX_DEPTH=1` control keeps the 1 MiB buffer
+  and measures 0.259 ms, and `=4` passes with a 4 MiB buffer. R2's gates re-run once under the new
+  default: the four staged digests `c851900768bcad79` / `77fb377c9e8705e2` / `ff600f28960f4e6a` /
+  `c47bda5e783771ba`, `graph 1fcce799edeede7a`, `MAX_REL_ERR 1.09441352e-07…2.35320418e-07` and
+  alltoallv PASS are byte-identical to rounds 16-24, i.e. **the default flip changed no delivered
+  byte**. End to end with no environment variable at all (olMoE `q4_k_m`, `--ngl 0`, `-n 16`, 16
+  threads): ids `48ed5e045be53d2f`, `RANKS_AGREE=1`, `RANK_LOGITS_BITWISE=1`, `rel=2.440e-02`,
+  `TP_MOESTAT moe_sliced=32 moe_skipped=0`; the negative control still disagrees between the ranks
+  (`7628d622…` vs `cab95a05…`, `rel=8.51e-01`, `calls=0`). Same session, same binary, 3 legs per arm
+  (median p50 ms/token): reference **7.673**, default ring **7.283** (p99 7.737, 137.21 tok/s),
+  `ROCE_RX_DEPTH=1` **9.722** (p99 12.008, 111.66 tok/s), i.e. -0.390 ms/token (-5.1%) and +5.6%
+  tok/s for the default configuration; this **does not replace** round 29's 8-legs-per-arm 1.07 ms
+  (three legs per arm, a reference spanning 0.86 ms, and one sanity leg carrying a 15.8 ms p99
+  outlier). `runner c463db63d819d526`, `comm_pair 67279111745431ed`, `roce-test 993263c9f005edd2`,
+  `roce-bench f7675725f2179fa2` and `libllama 2ec7cbc302d9a8e0` are byte-identical on both ends;
+  **`libggml-hip` is still two binaries** (`2bcee880…` 83,676,560 B / `38fad2dd…` 83,676,304 B) and
+  every number is a CPU-backend measurement (`--ngl 0`). Expert **sharding** untouched (each rank
+  still holds all weights).
 - **The expert split's in-layer error measured for the first time: 1e-8 … 2.2e-7, and the end-to-end
   2.44e-02 is router amplification**: `apply_tp.py` **v5** gives `build_moe_ffn()` the same in-layer probe the
   attention axis has had since v2 (`TP_DEBUG=1` recomputes the same layer with the **full** expert matrices —

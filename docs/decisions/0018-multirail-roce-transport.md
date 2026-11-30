@@ -1664,3 +1664,70 @@ untouched again: every rank still holds all weights, so resident memory did not 
 because the new code lives in the fork. `libggml-hip` is **still two binaries**
 (`2bcee8809ad3b5c6` 83,676,560 B vs `38fad2dda36a2d9e` 83,676,304 B) and every number in this
 addendum is a CPU-backend measurement (`--ngl 0`).
+
+## Addendum 27 — the preposted receive ring becomes the default, because the slot is now sized by the payload (2026-11-30, round 31)
+
+**1. The blocker addendum 25 named was one line of arithmetic, and it was the wrong line.**
+Round 27 added `ROCE_RX_DEPTH` (prepost rings N RECVs per rail, refill one per consume) and
+round 29 measured that the R4 expert split is 8.374 ms/token at depth 1 and 6.772 at depth 2 —
+i.e. the only positive result this line has ever produced was gated behind a non-default knob.
+The default stayed 1 because the slot was *derived from the buffer*:
+`rx_slot = (buf_len/2)/depth`, so on the runner's 1 MiB staging buffer depth 2 meant 256 KiB
+slots and any exchange bigger than that threw. The payload is what the caller knows; the buffer
+is what we choose. `RailSet::open(netdevs, blen, max_msg = 0)` now sizes the slot from
+`max_msg` (`align4096(max_msg)`) and grows the buffer to `2 * max(blen/2, depth * slot)`, so
+`depth` no longer bounds the message. `max_msg = 0` keeps the old rule for callers whose largest
+message is not a constant (the TP graph moves `tokens × hidden × elem`, and the prompt graph's
+token count is not known at `open()` time).
+
+**2. The collectives had to learn the same fact.** `allreduce`/`allgather`/`alltoallv` chunked
+by `buf_len/2`. After the growth rule that can exceed a slot, so a 512 KiB allreduce on a 1 MiB
+buffer would have thrown *after* the fix — a regression hiding behind the bug it fixed. They now
+chunk by `RailSet::msg_cap()` (min of the staging half and the armed slot), and `test.cpp`'s bulk
+stream does the same. The guard in `exchange2()` is unchanged: a payload bigger than a slot is
+refused, never overrun.
+
+**3. Measured: the exact case that used to throw.** `comm_pair --mode bench --bench-kib 512`
+with `--staging-mib 1` (524,288 B per direction, 50 allreduces): at the default depth 2 the
+buffer grows 1 MiB → 2 MiB, `slot_bytes=524288`, `OP_AVG_MS 0.215`, p99 1,918/319 µs, rc=0. The
+control at `ROCE_RX_DEPTH=1` keeps the 1 MiB buffer and the classic path (`0.259 ms`, p99
+2,480/2,476); `ROCE_RX_DEPTH=4` works with a 4 MiB buffer. The cost of the fix is MR footprint:
+4 MiB instead of 2 MiB per rank on that leg — still inside 395-A's 8 MiB non-root cumulative
+`RLIMIT_MEMLOCK` (addendum 9).
+
+**4. Making it the default changed no delivered byte on the R2 gate.** Four staged shapes,
+`graph`, and `alltoallv` re-run once with no environment variable: digests
+`c851900768bcad79` / `77fb377c9e8705e2` / `ff600f28960f4e6a` / `c47bda5e783771ba`,
+`graph 1fcce799edeede7a`, `MAX_REL_ERR 1.09441352e-07 … 2.35320418e-07`, cross-rank digests
+equal, `A2AV_VERIFY PASS` — all identical to rounds 16–24, and `buf_bytes` stayed 8,388,608
+(no growth, because `comm_pair`'s largest payload — 1 MiB — fits a slot there).
+
+**5. End to end with no environment variable.** `moe` legs on the rebuilt `runner
+c463db63d819d526`: ids `48ed5e045be53d2f` (the single-machine vector), `RANKS_AGREE=1`,
+`RANK_LOGITS_BITWISE=1`, `rel=2.440e-02` (same value as addenda 25/26),
+`TP_MOESTAT moe_sliced=32 moe_skipped=0`. Negative control unchanged: ranks disagree
+(`7628d6229d89f73f` vs `cab95a059f730597`, `rel=8.514e-01`, `calls=0`).
+
+**6. Timing, same session, 3 legs per arm (median p50 ms/token).** Reference 7.673
+(7.648–8.508, p99 7.956, 129.93 tok/s), default ring **7.283** (7.280–7.327, p99 7.737,
+137.21 tok/s), `ROCE_RX_DEPTH=1` 9.722 (9.003–9.842, p99 12.008, 111.66 tok/s), plus one
+explicit depth-2 leg at 6.770 with a 15.8 ms p99 outlier. The default therefore reproduces the
+depth-2 arm without being told to, and beats the single machine by 0.390 ms/token (−5.1%) /
++5.6% tok/s. **That is not a replacement for addendum 25's 8-legs-per-arm 1.07 ms**: three legs
+per arm, a reference spanning 0.86 ms, and an outlier in the sanity leg are exactly the sampling
+addendum 26 refused to build a claim on. What this round earns is the default flip and its
+byte-neutrality, not a speed record.
+
+**7. Still open.** Expert **sharding** (every rank still holds all weights; resident memory did
+not move), the `-n 64` hardening of the ids criterion, and an ≥8-legs-per-arm re-estimate. `bench`
+still passes `max_msg = 0`: a `--chunk-mib` beyond half the staging buffer is refused with the
+message pointing at `ROCE_RX_DEPTH=1` rather than silently allocating a bigger MR.
+
+**8. Build.** `make -C tools/roce roce-test roce-bench` + `make -C tools/runner runner comm_pair`
+against `~/src/tp-clean`; no warning or error on either end. The fork patch is untouched this
+round, so `libllama 2ec7cbc302d9a8e0`, `libggml 10188c27bc6b9095`, `libggml-base
+9cfc68451dc347b1`, `libggml-cpu 4e3c2ed73fdb2859`, `libggml-rpc 125eb046f7645848` and all four
+new binaries (`runner`, `comm_pair`, `roce-test`, `roce-bench`) are byte-identical on both ends.
+`libggml-hip` is **still two binaries** (`2bcee8809ad3b5c6` 83,676,560 B vs `38fad2dda36a2d9e`
+83,676,304 B, the same 256 B delta as rounds 22–30), and every number above is a CPU-backend
+measurement (`--ngl 0`).

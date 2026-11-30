@@ -103,7 +103,15 @@ class RailSet {
     // deadlocks. See e3/artifacts/runner-r2c.md.
     uint64_t poll_slice_ns = 0;
 
-    void open(const std::vector<std::string>& netdevs, size_t buf_len);
+    // `max_msg` is the largest single message the caller will hand to exchange()
+    // (0 = "no idea, keep the historical slot rule"). The preposted receive ring
+    // needs a slot per outstanding RECV, and until round 31 the slot was carved
+    // out of the staging buffer -- (buf_len/2)/depth -- so raising the depth
+    // silently shrank the largest payload that could ride the ring and refused
+    // the rest. With max_msg the payload decides the slot and the buffer grows to
+    // fit `depth` of them, which is what makes a ring depth > 1 a default instead
+    // of a footgun.
+    void open(const std::vector<std::string>& netdevs, size_t buf_len, size_t max_msg = 0);
     void close();
 
     // Control plane. `ctrl_rail` is the index whose netdev carries TCP.
@@ -116,6 +124,11 @@ class RailSet {
     // Arm the preposted ring on every live rail (called from handshake/recover).
     void arm_rx_rings();
     int rx_depth() const { return rails.empty() ? 1 : rails[0]->rx_depth; }
+    // Largest single message exchange() will accept right now. It is the staging
+    // half, or the ring slot when a ring is armed -- a payload bigger than a slot
+    // is refused rather than split, so collectives must chunk by this and not by
+    // buf_len/2 (round 31).
+    size_t msg_cap() const;
 
     int pick() const;
     // The staging buffer of the rail that exchange()/write() will use. Collectives

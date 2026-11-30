@@ -1280,8 +1280,16 @@ int main(int argc, char ** argv) {
     roce::RailSet rs;
     if (a.mode != "d2h") {
         rs.ctrl_port = (uint16_t) a.port;
+        // Largest single message this run can put on the wire: bench/survive send
+        // the whole --bench-kib/--bench-mib payload as one exchange, everything
+        // else moves one tensor per node (well under a MiB). Handing it to the
+        // transport lets the receive-ring slots be sized from the payload, so
+        // --staging-mib 1 --bench-kib 512 works with a ring depth of 2 instead of
+        // throwing "exceeds the preposted ring slot".
+        const size_t max_msg = a.bench_kib > 0 ? (size_t) a.bench_kib * 1024u
+                                              : (size_t) a.bench_mib * 1024u * 1024u;
         try {
-            rs.open(a.devs, a.staging_mib << 20);
+            rs.open(a.devs, a.staging_mib << 20, max_msg);
             // Runner default (see Args::poll_ms). --poll-ms overrides it, and
             // --poll-ms 2000 reproduces the pre-round-12 behaviour exactly.
             rs.poll_slice_ns = a.poll_ms > 0 ? (uint64_t) a.poll_ms * 1000000ull

@@ -226,7 +226,7 @@ void wait_one(Rail& r, ibv_wc* wc, uint64_t timeout_ns) {
 
 // ------------------------------------------------------------ RailSet --------
 
-void RailSet::open(const std::vector<std::string>& netdevs, size_t blen) {
+void RailSet::open(const std::vector<std::string>& netdevs, size_t blen, size_t max_msg) {
     buf_len = (blen + 4095) & ~static_cast<size_t>(4095);
     if (const char * e = std::getenv("ROCE_POLL_SLICE_US")) {
         const long long us = std::atoll(e);
@@ -240,12 +240,15 @@ void RailSet::open(const std::vector<std::string>& netdevs, size_t blen) {
     }
     if (poll_slice_ns == 0) poll_slice_ns = kPollSlice;
     // Preposted receive ring depth. 1 = historical behaviour (post the RECV
-    // inside exchange, i.e. only after this rank got here). See Rail::rx_depth.
-    // Preposted receive ring depth. 1 = historical behaviour (post the RECV
-    // inside exchange, i.e. only once this rank got here). Opt-in: a depth > 1
-    // changes what the receiver has outstanding on the wire, so the default
-    // stays 1 until the R3 gate has run with it.
-    int depth = 1;
+    // inside exchange, i.e. only once this rank got here). Round 29 measured what
+    // the default costs: the R4 expert split is 8.374 ms/token at depth 1 and
+    // 6.772 at depth 2, so the whole 1.07 ms win of the MoE slice rides on this
+    // number. It stayed opt-in because the slot was carved out of the staging
+    // buffer, so depth 2 refused anything bigger than 256 KiB on a 1 MiB buffer.
+    // Round 31 sizes the slot from the payload instead (below), which removes
+    // that reason: depth 2 is the default now, and ROCE_RX_DEPTH=1 still
+    // reproduces the old behaviour for an A/B leg.
+    int depth = 2;
     bool depth_env = false;
     if (const char * e = std::getenv("ROCE_RX_DEPTH")) {
         const long long d = std::atoll(e);
@@ -266,22 +269,50 @@ void RailSet::open(const std::vector<std::string>& netdevs, size_t blen) {
                          kSpinMaxUs);
         }
     }
+    // Ring slot sizing (round 31). Reported honestly by the INFO line below so a
+    // leg can be audited without guessing: slot_bytes comes from max_msg when the
+    // caller knows its biggest message, and buf_bytes shows whether that made the
+    // staging buffer grow.
+    const size_t slot_len =
+        max_msg > 0 ? ((max_msg + 4095) & ~static_cast<size_t>(4095)) : 0;
+    if (depth > 1 && slot_len > 0) {
+        // The receive half (k..buf_len) is where the ring lives, so it has to hold
+        // `depth` slots *and* still be roomy enough for the caller's own payload
+        // region. Growing is the only safe direction: shrinking the slot is what
+        // made depth 2 refuse a 512 KiB message on a 1 MiB staging buffer.
+        const size_t half = buf_len / 2;
+        const size_t want = half > slot_len * static_cast<size_t>(depth)
+                                ? half
+                                : slot_len * static_cast<size_t>(depth);
+        buf_len = (2 * want + 4095) & ~static_cast<size_t>(4095);
+    }
     rails.clear();
     for (size_t i = 0; i < netdevs.size(); ++i) {
         auto rail = std::make_unique<Rail>();
         rail->open(static_cast<int>(i), netdevs[i], buf_len);
         rail->rx_depth = depth;
-        // Slot size: the receive half carved into `depth` pieces. A payload that
-        // fits the historical path still fits a slot when depth <= 2; anything
-        // larger is refused rather than silently mixing the two receive schemes
-        // (see the guard in exchange2).
-        rail->rx_slot = depth > 1 ? (buf_len / 2) / static_cast<size_t>(depth) : 0;
+        // Slot size: max_msg when given (the buffer above was grown to fit
+        // `depth` of them), otherwise the historical "carve the receive half"
+        // rule, which is correct only while the caller's messages stay small.
+        rail->rx_slot = depth > 1 ? (slot_len > 0 ? slot_len : (buf_len / 2) / static_cast<size_t>(depth))
+                                  : 0;
         rails.push_back(std::move(rail));
     }
     bytes_.assign(rails.size(), 0);
     size = static_cast<int>(rails.size());
-    std::fprintf(stderr, "INFO rx_depth=%d slot_bytes=%zu source=%s\n", depth,
-                 rails.empty() ? 0 : rails[0]->rx_slot, depth_env ? "env" : "default");
+    std::fprintf(stderr, "INFO rx_depth=%d slot_bytes=%zu buf_bytes=%zu max_msg=%zu source=%s\n",
+                 depth, rails.empty() ? 0 : rails[0]->rx_slot, buf_len, max_msg,
+                 depth_env ? "env" : "default");
+}
+
+size_t RailSet::msg_cap() const {
+    const size_t half = buf_len / 2;
+    if (rails.empty()) return half;
+    const Rail& r = *rails[0];
+    if (r.rx_armed && r.rx_depth > 1 && r.rx_slot > 0) {
+        return r.rx_slot < half ? r.rx_slot : half;
+    }
+    return half;
 }
 
 void RailSet::close() {

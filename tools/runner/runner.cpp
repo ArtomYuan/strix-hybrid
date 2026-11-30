@@ -482,6 +482,13 @@ int main(int argc, char ** argv) {
     const bool tp_on = a.tp_world > 1;
     if (tp_on) {
         rs.ctrl_port = (uint16_t) a.tp_port;
+        // No max_msg here on purpose: a TP node's payload is tokens x hidden x
+        // elem, and the number of tokens in the *prompt* graph is not a constant
+        // the runner knows at open() time. So this path keeps the historical
+        // slot rule (receive half / depth = 256 KiB at --tp-staging-mib 1 and
+        // depth 2), which is what every measured depth-2 leg used. A prompt long
+        // enough to push one layer past 256 KiB needs a bigger --tp-staging-mib,
+        // and exchange2 still refuses instead of overrunning a slot.
         try {
             rs.open(a.tp_devs, a.tp_staging_mib << 20);
             rs.poll_slice_ns = a.tp_poll_ms > 0 ? (uint64_t) a.tp_poll_ms * 1000000ull

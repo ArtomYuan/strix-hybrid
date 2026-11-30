@@ -42,6 +42,11 @@ void allreduce(RailSet& rs, void* data, size_t bytes, DType dt) {
     if (rs.rank < 0) fail("allreduce before handshake");
     if (rs.size != 2) fail("allreduce: M1 supports exactly 2 ranks");
     const size_t k = half(rs);
+    // Chunk by what one exchange can actually carry: with a receive ring armed
+    // that is the ring slot, not the staging half (a payload bigger than a slot
+    // is refused by exchange2, so chunking by k would throw on a 512 KiB op with
+    // a 1 MiB staging buffer -- round 31).
+    const size_t cap = rs.msg_cap();
     const size_t elem = (dt == DType::I64) ? sizeof(int64_t) : sizeof(float);
     auto* d = static_cast<uint8_t*>(data);
     size_t done = 0;
@@ -50,7 +55,7 @@ void allreduce(RailSet& rs, void* data, size_t bytes, DType dt) {
     // if ar_pre carries the 2 ms peak the transport never saw the delay.
     const bool L = lat_on();
     while (done < bytes) {
-        size_t n = bytes - done < k ? bytes - done : k;
+        size_t n = bytes - done < cap ? bytes - done : cap;
         n -= n % elem;
         if (n == 0) break;
         const uint64_t t0 = L ? now_ns() : 0;
@@ -85,7 +90,9 @@ void allgather(RailSet& rs, const void* in, size_t in_bytes, void* out, ExchPhas
     if (rs.rank < 0) fail("allgather before handshake");
     if (rs.size != 2) fail("allgather: M1 supports exactly 2 ranks");
     const size_t k = half(rs);
-    if (in_bytes > k) fail("allgather: input larger than staging half");
+    const size_t cap = rs.msg_cap();
+    if (in_bytes > cap) fail("allgather: input larger than one exchange (" +
+                            std::to_string(cap) + " bytes)");
     auto* o = static_cast<uint8_t*>(out);
     const size_t self_off = static_cast<size_t>(rs.rank) * in_bytes;
     const size_t peer_off = static_cast<size_t>(1 - rs.rank) * in_bytes;
@@ -123,7 +130,8 @@ void alltoallv_i64(RailSet& rs, const int64_t* snd, const size_t* sendcounts, in
 
     const size_t my_send_bytes = sendcounts[peer] * sizeof(int64_t);
     const size_t my_recv_bytes = peer_send[me] * sizeof(int64_t);
-    if (my_send_bytes > k || my_recv_bytes > k) fail("alltoallv: block larger than staging half");
+    if (my_send_bytes > rs.msg_cap() || my_recv_bytes > rs.msg_cap())
+        fail("alltoallv: block larger than one exchange");
 
     const int64_t* my_block = snd + (peer == 0 ? 0 : sendcounts[0]);
     int64_t* my_out = rcv + (peer == 0 ? 0 : recvcounts[0]);
