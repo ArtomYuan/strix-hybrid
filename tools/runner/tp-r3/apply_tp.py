@@ -3676,6 +3676,119 @@ def patch_v20_gc(text: str) -> str:
     return text + "\n// " + MARK_V20 + ": TP_MASK_OPS = xop | xop3 | order (price, not wait).\n"
 
 
+MARK_V21 = "E3 R46"
+
+# Round 46 closes the one corner rounds 42 and 45 both left open: every previous arm either
+# paid the crossing (both/sentinel/xop/xop3/order) or removed it by *also* changing something
+# else (ingraph replaced the mask op with nine nodes and added a weights multiply; xop priced
+# an op nobody reads). `sgraph` is the sentinel's decision computed on the ids themselves:
+#
+#   * in range  -> id - base
+#   * foreign   -> the zero expert the loader allocated (n_local)
+#
+# which is exactly `llama_tp_shard_map`'s sentinel branch, expressed with five ggml ops the
+# accelerator claims. The point is not the arithmetic, it is the *placement*: a custom op can
+# only run on the CPU backend (GGML_OP_MAP_CUSTOM1 is in ggml-cpu.c alone), so the sentinel arm
+# makes every MoE layer a graph split — the ids go to the host and come back before the expert
+# GEMM can be dispatched. This arm has no custom op on that path at all.
+#
+# The constants are the trap. `ggml_new_f32()` aborts in a no_alloc graph (round 42's first
+# in-graph leg), `ggml_arange` builds a *tensor* (a second backend's node if that tensor is
+# wanted where it was made), while `ggml_scale` / `ggml_scale_bias` / `ggml_clamp` take their
+# values as op parameters. So the chain uses only those, and integer ids keep the indicator
+# exact: p = clamp(x,0,nl), neg = -clamp(x,-1,0) is 1 exactly when x <= -1, and
+# p + (nl-p)*neg is nl below, x inside, nl above.
+V21_ENUM_OLD = """    LLAMA_TP_MASK_ORDER    = 8,  // v20: both ops, the ids op is dispatched first
+};"""
+V21_ENUM_NEW = """    LLAMA_TP_MASK_ORDER    = 8,  // v20: both ops, the ids op is dispatched first
+    LLAMA_TP_MASK_SGRAPH   = 9,  // v21: the sentinel remap as graph arithmetic, no op
+};"""
+
+V21_PARSE_OLD = """            } else if (v == "order") {
+                m = LLAMA_TP_MASK_ORDER;
+            }"""
+V21_PARSE_NEW = """            } else if (v == "order") {
+                m = LLAMA_TP_MASK_ORDER;
+            } else if (v == "sgraph") {
+                m = LLAMA_TP_MASK_SGRAPH;
+            }"""
+
+# The loader's question decides whether the expert tensors are one expert wider. `sgraph`
+# rides on the same zero expert as `sentinel`/`xop` — ask the loader's own function, never a
+# second copy of the enum (round 45's first build did that and faulted both GPUs).
+V21_SENT_OLD = """    return (m == LLAMA_TP_MASK_SENTINEL || m == LLAMA_TP_MASK_XOP1 ||
+            m == LLAMA_TP_MASK_XOP3) ? 1 : 0;"""
+V21_SENT_NEW = """    return (m == LLAMA_TP_MASK_SENTINEL || m == LLAMA_TP_MASK_XOP1 ||
+            m == LLAMA_TP_MASK_XOP3 || m == LLAMA_TP_MASK_SGRAPH) ? 1 : 0;"""
+
+V21_NOTE_OLD = """        mode == LLAMA_TP_MASK_ORDER    ? "order" : "both";
+    // E3 R45: `order` has two ops like `both`; the extra-op arms have one op the GEMM
+    // reads plus `xops` it does not, and `xops` is what the gate reads back.
+    const int tp_ops  = (mode == LLAMA_TP_MASK_BOTH || mode == LLAMA_TP_MASK_MASKIDLE ||
+                         mode == LLAMA_TP_MASK_ORDER) ? 2 : 1;
+    const int tp_gops = mode == LLAMA_TP_MASK_INGRAPH ? 9 : 0;"""
+V21_NOTE_NEW = """        mode == LLAMA_TP_MASK_ORDER    ? "order" :
+        mode == LLAMA_TP_MASK_SGRAPH   ? "sgraph" : "both";
+    // E3 R45: `order` has two ops like `both`; the extra-op arms have one op the GEMM
+    // reads plus `xops` it does not, and `xops` is what the gate reads back.
+    // E3 R46: `sgraph` has *zero* custom ops — the gate reads `ops=0` back, so an arm that
+    // fell back to the callback cannot pass as the one that removed it.
+    const int tp_ops  = mode == LLAMA_TP_MASK_SGRAPH ? 0 :
+                        ((mode == LLAMA_TP_MASK_BOTH || mode == LLAMA_TP_MASK_MASKIDLE ||
+                          mode == LLAMA_TP_MASK_ORDER) ? 2 : 1);
+    const int tp_gops = (mode == LLAMA_TP_MASK_INGRAPH ||
+                         mode == LLAMA_TP_MASK_SGRAPH) ? 9 : 0;"""
+
+V21_FLAG_OLD = """            if (tp_mask_mode == LLAMA_TP_MASK_SENTINEL || tp_xops > 0) {
+                tp_m->sentinel = (int32_t) tp_m->n_local;"""
+V21_FLAG_NEW = """            if (tp_mask_mode == LLAMA_TP_MASK_SENTINEL ||
+                tp_mask_mode == LLAMA_TP_MASK_SGRAPH || tp_xops > 0) {
+                tp_m->sentinel = (int32_t) tp_m->n_local;"""
+
+V21_BLOCK_OLD = """            ggml_tensor * tp_own = nullptr;
+            if (tp_mask_mode == LLAMA_TP_MASK_INGRAPH) {"""
+V21_BLOCK_NEW = """            // E3 R46: `sgraph` — the sentinel's remap as ggml arithmetic on the ids. Same
+            // decision as the callback (in range -> id-base, foreign -> the zero expert),
+            // same answer, but no custom op, so no graph split: GGML_OP_MAP_CUSTOM1 is
+            // claimed by ggml-cpu alone, which is what puts the sentinel arm's ids on the
+            // host once per layer. See the note at the top of this file for the arithmetic.
+            if (tp_mask_mode == LLAMA_TP_MASK_SGRAPH) {
+                const float tp_nl = (float) tp_m->n_local;
+                ggml_tensor * tp_idsf = ggml_cast(ctx0, tp_ids_src, GGML_TYPE_F32);
+                ggml_tensor * tp_x    = ggml_scale_bias(ctx0, tp_idsf, 1.0f,
+                                                        -(float) tp_m->base);
+                ggml_tensor * tp_p    = ggml_clamp(ctx0, tp_x, 0.0f, tp_nl);
+                ggml_tensor * tp_neg  = ggml_scale(ctx0, ggml_clamp(ctx0, tp_x, -1.0f, 0.0f),
+                                                   -1.0f);
+                ggml_tensor * tp_q    = ggml_scale_bias(ctx0, tp_p, -1.0f, tp_nl);
+                tp_ids = ggml_cast(ctx0, ggml_add(ctx0, tp_p,
+                                                  ggml_mul(ctx0, tp_q, tp_neg)),
+                                   GGML_TYPE_I32);
+                cb(tp_ids, "ffn_moe_ids_sgraph", il);
+            }
+            ggml_tensor * tp_own = nullptr;
+            if (tp_mask_mode == LLAMA_TP_MASK_INGRAPH) {"""
+
+
+def patch_v21_gc(text: str) -> str:
+    """llama-graph.cpp: the sentinel's remap with no custom op anywhere on the ids path."""
+    if MARK_V21 in text:
+        return text
+    for old, new, what in (
+        (V21_ENUM_OLD, V21_ENUM_NEW, "mask enum"),
+        (V21_PARSE_OLD, V21_PARSE_NEW, "mask mode parse"),
+        (V21_SENT_OLD, V21_SENT_NEW, "loader's sentinel question"),
+        (V21_NOTE_OLD, V21_NOTE_NEW, "mask mode line"),
+        (V21_FLAG_OLD, V21_FLAG_NEW, "sentinel flag"),
+        (V21_BLOCK_OLD, V21_BLOCK_NEW, "sgraph block"),
+    ):
+        n = text.count(old)
+        if n != 1:
+            raise SystemExit("llama-graph.cpp: v21 %s anchor matched %d times" % (what, n))
+        text = text.replace(old, new, 1)
+    return text + "\n// " + MARK_V21 + ": TP_MASK_OPS = sgraph (the remap, in the graph).\n"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=os.path.expanduser("~/src/llama-k1"))
@@ -3794,6 +3907,15 @@ def main() -> int:
                  "TP_MASK_ORDER layer=%d ids_node=%d own_node=%d xops=%d" in c,
                  "m == LLAMA_TP_MASK_XOP1" in c,
                  all(x in c for x in ('"xop"', '"xop3"', '"order"'))))
+        print("v21                      : mark=%s sgraph=%s chain=%s zero_ops=%s loader_q=%s "
+              "gops=%s"
+              % (MARK_V21 in c,
+                 "LLAMA_TP_MASK_SGRAPH" in c,
+                 c.count("ffn_moe_ids_sgraph"),
+                 "LLAMA_TP_MASK_SGRAPH ? 0 :" in c,
+                 "LLAMA_TP_MASK_XOP3 || m == LLAMA_TP_MASK_SGRAPH" in c,
+                 "mode == LLAMA_TP_MASK_INGRAPH ||" in c and
+                 "mode == LLAMA_TP_MASK_SGRAPH) ? 9 : 0" in c))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)
@@ -3832,8 +3954,11 @@ def main() -> int:
         # one ran is printed — round 43 added this because a build log that says nothing
         # can be read as the other chain.
         print("chain: tree is already %s -> applying %s"
-              % ("v19" if MARK_V19 in c0 else ("v18" if MARK_V18 in c0 else "v17"),
-                 "v20 only" if MARK_V19 in c0 else "v18..v20"))
+              % ("v20" if MARK_V20 in c0 else
+                 ("v19" if MARK_V19 in c0 else ("v18" if MARK_V18 in c0 else "v17")),
+                 "v21 only" if MARK_V20 in c0 else
+                 ("v20..v21" if MARK_V19 in c0 else
+                  ("v19..v21" if MARK_V18 in c0 else "v18..v21"))))
         h1, g1, c1 = h0, g0, patch_v18_gc(c0)
         lh1, lc1 = patch_v18_loader_h(lh0), patch_v18_loader_cpp(lc0)
         cx1, md1, ih1 = cx0, md0, ih0
@@ -3895,6 +4020,10 @@ def main() -> int:
     # computes — the op expanded twice/three times and read by nothing, and the same two
     # ops in the opposite dispatch order. Graph-side only, one file.
     c1 = patch_v20_gc(c1)
+    # v21 (round 46): `sgraph` — the sentinel's remap written as graph arithmetic, which is
+    # the first arm in this line with no custom op on the ids path at all. Graph-side only:
+    # the loader already answers the widening question through llama_tp_shard_sentinel().
+    c1 = patch_v21_gc(c1)
 
     pairs = (("include/llama.h", h0, h1),
              ("src/llama-graph.h", g0, g1),

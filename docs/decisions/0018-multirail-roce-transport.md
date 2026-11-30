@@ -2925,3 +2925,112 @@ proof that the mode-3 loader reads the right experts; the mixed `ngl` ladder and
 capacity-arm long generation; and coverage beyond one GPU backend, one model, one prompt and
 one machine pair.
 
+## 43. Addendum 43 - the last crossing is worth nothing, and the residual is the accelerator (2026-12-01, round 46, local)
+
+Addendum 42 closed the "how much is a crossing" question for an op *nobody reads* (≤3.06
+µs/layer) and left the consumed path open: it read the ≈15 µs/layer remainder of the mask op's
+price as "the op's own round trip on a path whose result is read". That reading needed one arm
+that had never been built - the crossing removed while everything else stays fixed. Addenda 39
+and 42 each moved two things at once (`ingraph` replaced the mask op with nine nodes *and* added
+a multiply on the weights tensor; `xop`/`xop3` priced an unconsumed op).
+
+**1. The arm.** `ggml_map_custom1` is claimed by `ggml-cpu.c` alone, so with `--ngl 99` every
+`sentinel` layer routes the router ids down to the host and back before the expert GEMM can be
+dispatched. `sgraph` (v21) makes exactly the sentinel's decision with nine ggml nodes the
+accelerator does claim:
+
+```
+x    = scale_bias(cast(ids, f32), 1, -base)   ids are integers, so x is integer-valued
+p    = clamp(x, 0, nl)                        in range: x   below: 0   above: nl
+neg  = -clamp(x, -1, 0)                       1 exactly when x <= -1
+ids' = cast(p + (nl - p) * neg, i32)          below: nl     in range: x above: nl
+```
+
+The constants are the trap and are avoided: `ggml_new_f32()` aborts in a `no_alloc` graph
+(Addendum 39's first in-graph leg) and `ggml_arange` builds a *tensor* that has to be
+materialised somewhere, while `ggml_scale_bias` and `ggml_clamp` take their values as op
+parameters. Backend claims were read before the arm was written (`GGML_OP_CPY` - which is what
+`ggml_cast` builds, there is no `GGML_OP_CAST` - plus `SCALE`, `CLAMP`, `SUB`, `MUL`, `ADD` are
+all in `ggml-cuda.cu`; `MAP_CUSTOM1` is not).
+
+**2. The number: +0.84 µs/layer, p=0.42.** 44 legs, 8 arms, one binary pair, two backends
+(`--ngl 99` and `--ngl 0`), `-n 16` greedy; client `PIPE p50_ms` per token, median `[min..max]`,
+`µs/layer` = ms/token × 1000 / 16:
+
+| arm | n | p50 ms/token | ids |
+|:--|--:|--:|:--|
+| `ref` single machine, HIP | 3 | **4.970** [4.969..4.973] | `48ed5e045be53d2f` |
+| `both` (two custom ops) | 6 | **6.374** [6.204..6.530] | ✓ |
+| `sentinel` (one custom op) | 6 | **5.951** [5.928..5.985] | ✓ |
+| `sgraph` (zero custom ops) | 6 | **5.965** [5.920..6.062] | ✓ |
+| `ids` (weights unmasked) | 3 | 5.915 [5.888..6.037] | `01b9441f457b407a` (wrong by design) |
+| `refcpu` single machine, CPU | 6 | **7.662** [7.509..7.688] | ✓ |
+| `sentinel@cpu` | 6 | **7.163** [7.113..7.426] | ✓ |
+| `sgraph@cpu` | 6 | **7.354** [7.208..7.592] | ✓ |
+
+`sgraph − sentinel` = **+0.013 ms/token = +0.84 µs/layer, p=0.4177 (n=6/6): not separable from
+zero.** The arm answers with the same ids on both ranks, holds *exactly* the sentinel's bytes
+(2,322,327,552 B / 55.140% / 2497.2 MiB), and its instrumented leg prints `mode=sgraph ops=0
+gops=9` with **no** router dump while `sentinel`'s prints `ops=1` with two - the node that made
+the ids was built by the graph, not by a vertex callback.
+
+So Addendum 42's ≈15 does not survive as "the op's round trip": a crossing removed outright buys
+zero. The three readings now agree - an unread op ≤3.06 (Addendum 42), a read op on the ids path
++0.84 (this one), and removing the mask op *plus* its multiply on the weights −26.44 (this one,
+p=0.0022; records −23.28/-22.75/-19.81). What the mask op costs is not that it crosses, it is
+what `both` does besides crossing: the `ggml_mul(weights, own)` node that rewrites the tensor the
+expert GEMM consumes. That mechanism is named here and **not** measured.
+
+**3. The residual is the accelerator, not the shard.** Same binary, same model, same prompt, same
+shard, same wire, `--ngl 0`:
+
+```
+sentinel@cpu - refcpu      -31.19 µs/layer   p=0.0022  (-6.51%)   the shard is FASTER on CPU
+sgraph@cpu   - refcpu      -19.25           p=0.0065  (-4.02%)
+sgraph@cpu   - sentinel@cpu +11.94          p=0.0584  (+2.67%)   the nine nodes are not free
+sentinel     - ref         +61.31  µs/layer  (GPU, same night)   spread across backends: 92.50
+```
+
+The wire, the collective count, the routing and the arithmetic are identical in both blocks, so
+the +61 µs/layer cannot be the shard's wire or its arithmetic: it is what the accelerator path
+pays for the shard's *shape* - 33-wide expert tensors of which eight are used, halved GEMMs, and
+the extra nodes a foreign id needs. A CPU profits from halving the work; a 395's GPU is not
+compute-bound, so the shape change is pure loss. This is why five rounds of removing ops could
+not approach parity, and it makes the stop structural rather than incremental: parity would need
+a different expert-GEMM shape (`nff`, Addendum 40's axis), not another arm.
+
+**4. Identity.** `runner 7bcee8fc43cfe7dc` (172,888 B) **unchanged from Addendum 42** - rebuilt
+from unchanged source and came out byte-identical, which is the check that this round edited no
+runner source. `libllama 52f15743db5bfba9` (6,092,696 B) byte-identical on both ends,
+`llama-graph.cpp f6879a60` (+2035 B), `llama-model-loader.cpp 0561fab9` and `include/llama.h
+b94f5023` **unchanged** (the loader already answered this question), `libggml-hip`/`libggml-cpu`
+unchanged by the build on each end (`85b76cd2`/`14f26248`, `bcabc6d9`). `BUILD_RC=0`, errors 0,
+warnings 0. Local dry-run against the deployed v20 bytes: 6/6 anchors once each, idempotent,
+`+2039` B, no v19 dump line, no position global, no shape check, no v20 extra-op node touched.
+
+**5. Gates.** 44/44 `LEDGER_GATE`, 44/44 `MASK_GATE`, 35/35 `MOE_GATE`, 26/26 `SENTINEL_GATE`
+(`forced_by` = the arm's own env value), **13/13 `SGRAPH_GATE`** (`custom_ops=0`, `gops=9`,
+`xop_ran=0`, and `ids_cb_lines=0` on the instrumented leg), 35/35 `RANKS_AGREE` and
+`RANK_LOGITS_BITWISE`, ids `48ed5e045be53d2f` on all 35 correct legs and `01b9441f457b407a` on
+the 3 wrong ones, 0 nonzero rc, 0 error lines. `POS_GATE` reads `-` on `sgraph` by construction:
+the dump lives in the callback, so its absence is that gate's evidence, not a position failure.
+
+**6. Verdict: the speed line stays stopped, fifth measurement of the same line.** Best correct
+arm `sentinel` 5.951 vs `ref` 4.970 = **+19.74%** (`sgraph` +20.01% - tied within 0.84 µs/layer,
+so the arm that removes the crossing does not buy it back); `both` +28.25%. Parity needs another
+**−45.78 µs/layer**, and §3 says that money is in the GEMM shape, not in the plumbing. Line, five
+binaries: +21.64 (39), +20.98 (40), +22.13 (41), +20.07 (42), **+19.74** (this one).
+`V14_VERDICT=STOP_SPEED_LINE`.
+
+The pair's value remains **capacity**, and the CPU backend is where VmRSS can see it: two ranks
+hold 2,636,900 kB of RSS against one machine's 4,477,068 kB (−41.1%, −1.84 GB), 55.140% of the
+file each, 1594.9 MiB of UMA device against 3396.8 MiB. Same sentence as Addendum 42, now with a
+column that has resolution: **the dual machine is not faster; it is bigger.**
+
+**7. Not done (kept).** The weights-path mechanism above (named, not measured); a per-graph
+scheduler split table (`GGML_SCHED_DEBUG=2` produced nothing readable, so "no host node" rests on
+`ops=0`, the absent dump and the backend-claim table); the four-rank composition (Addendum 40); a
+byte-level proof that the mode-3 loader reads the right experts; the mixed `ngl` ladder and any
+capacity-arm long generation; and coverage beyond one model, one prompt and one machine pair.
+
+
