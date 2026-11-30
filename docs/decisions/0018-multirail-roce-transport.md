@@ -761,3 +761,60 @@ that. Nothing here says TP=2 is or is not faster.
   flags are opt-in. The four-shape staged gate on the final binary reproduces Addendum 12's digests
   byte for byte (`c851900768bcad79`, `77fb377c9e8705e2`, `ff600f28960f4e6a`, `c47bda5e783771ba`) and the
   1 KiB / 16 KiB p50s exactly (58 / 264 µs).
+
+## Addendum 14 — the slow peak is an RNR retry, and `min_rnr_timer` is its quantum (2026-11-30, round 18)
+
+Addendum 13's closing item was the paired timestamps. They are in (`tools/roce/lat.{h,cpp}`, env-gated
+`ROCE_LAT_HIST`, off by default), they split one `exchange2()` into pre-post / send-completion /
+recv-completion, and they name the mechanism: the sender's packet reaches a receiver whose RECV WQE the NIC
+has not picked up yet, the receiver answers RNR NAK, and the retry is quantised by the receiver's
+`min_rnr_timer`. That timer is the ~2 ms.
+
+**1. The post is not late.** `exch_pre` — entry into `exchange2()` to both WRs posted — is p50 **0.1 µs**,
+max 3.4 µs, on both ranks, in every leg. Whatever costs milliseconds happens after the doorbell. This closes
+the last "host side" candidate Addendum 13 left open.
+
+**2. The cost sits on the other rank's message.** The two completions of one exchange are attributed by
+`wc.opcode`, not by wait order (they share a CQ, so the first `wait_one()` can reap either; the first version
+of this instrumentation mislabelled them, and `LATORDER first=…` now prints the order per call). In a typical
+slow call, rank A reports `exch_send 2208.8 µs` while rank B reports `exch_recv 2208.8 µs`: the *same*
+hardware event, seen from both ends, and it is the arrival of A's message at B that took 2.2 ms.
+The fast intervals are 28–42 µs on both ends, i.e. an exchange that does not hit this path is two one-way
+latencies.
+
+**3. Only one knob is needed to move it.** Same binary, same command, same minute, both ends given
+`ROCE_MIN_RNR=N` (new, default 12 = the literal that was there since round 5):
+
+| timer | ms per RNR wait (IBTA table) | rank A `exch_all` p50 / p99 / mean | rank B p50 / p99 / mean | `COMM_STAT` avg A / B |
+|:--|--:|:--|:--|:--|
+| 12 | 0.64 | 1657 / 2222 / 1111 | 1703 / 10730 / 1465 | 1116 / 1471 |
+| 9 | 0.24 | 541 / 768 / 418 | 546 / 782 / 422 | 431 / 434 |
+| 1 | 0.01 | 46 / 446 / 119 | 46 / 18747 / 728 | 125 / 734 |
+
+The slow peak moves with the timer (1.4–2.4 ms → 0.45–0.78 ms → gone, leaving ≤0.45 ms), the digests and
+the fp16 check are unchanged, and each rung was run twice (the 0.01 ms rung: means 119/728 and 290/124).
+The 4.7–32 ms single points that appear in every leg are a different, timer-independent event and are not
+part of the slow peak.
+
+**4. What is inferred and what is measured.** Measured: the four intervals above, the timer's effect, the
+zero error counters, the unchanged outputs. Inferred: the retry count (2–4 at 0.64 ms) and *why* the WQE is
+not visible — either the peer's NIC has not fetched it yet or the two ranks enter the collective ~milliseconds
+apart. Separating those two needs synchronised clocks across the two boxes, which this round did not build.
+The port counters cannot help: a full leg moves only `port_rcv_data`/`port_xmit_data` (42 counters read
+before and after), every error counter stays at zero, and mlx4 does not expose RNr retries to sysfs.
+
+**5. `rnr_retry = 7` is why the small timer is safe here.** IBTA defines 7 as "retry indefinitely", so
+shrinking the wait from 0.64 ms to 0.01 ms does not risk exhausting a retry budget — 31 calls per leg, zero
+errors, both rungs. This is a *configuration* fact of this transport, not a property of RoCE in general: a
+deployment with a finite `rnr_retry` would need to re-check it.
+
+**6. Consequences now binding for R3.**
+- A per-layer collective budget must state which `min_rnr_timer` it was measured with. At the shipped default
+  (12) the cost is "entry skew rounded up to 0.64 ms multiples", measured 1.4–2.4 ms; at 1 it is 45–450 µs.
+  Quoting one number without the other is a false statement about TP=2.
+- The five-part report from Addendum 13 still stands ({fast peak, slow peak, slow fraction, mean, p99}), now
+  with an explicit outlier rule: the 4.7–32 ms single points are not the slow peak.
+- Correctness still means the single-machine CPU reference. The four-shape staged gate on this round's binary
+  reproduces Addenda 12/13's digests byte for byte, which is also the proof that the timestamp module changes
+  nothing when it is off.
+- Defaults are unchanged: `ROCE_LAT_HIST` off, `ROCE_MIN_RNR` 12, `ROCE_RNR_RETRY` 7.

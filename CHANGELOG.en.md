@@ -7,6 +7,21 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- `tools/roce/lat.{h,cpp}`: **paired timestamps** for the collective (`ROCE_LAT_HIST=1`, off by default;
+  every call records `exch_pre` / `exch_send` / `exch_recv` / `exch_all` and prints a histogram, the
+  call-order sequence and the opcode order of the two completions), `ROCE_MIN_RNR` (default 12 = the previous
+  constant) and `ROCE_RNR_RETRY` (default 7) in `verbs.cpp`, `e3/scripts/r18_build.sh` / `r18_counters.py`,
+  and `e3/artifacts/r18-gates.md`. Result: round 17's ~2 ms slow peak is an **RNR retry** — `exch_pre`
+  (entry into the collective until SEND is on the QP) is p50 **0.1 us**, max 3.4 us, and all of the delay
+  sits in waiting for the peer's message (both ends report the same event at ~2.2 ms). On one binary, in one
+  minute, changing only the receiver-side `min_rnr_timer` moves the peak proportionally: **1.4-2.4 ms
+  (12 = 0.64 ms) -> 0.45-0.78 ms (9 = 0.24 ms) -> gone, leaving <=0.45 ms (1 = 0.01 ms)**, with the
+  `COMM_STAT` mean falling from 876-1471 us to 119-734 us while `Z_FNV64`, `ZREF_FNV64` and the fp16 check
+  are unchanged (each rung run twice). Also recorded as a negative result: across one leg only the traffic
+  counters of the 42 mlx4 port counters move and every error counter stays at zero, so RNR retries are not
+  observable in sysfs; "the peer's NIC has not fetched the RECV WQE yet" and "the two ranks enter the
+  collective offset by milliseconds" cannot be separated by this round's instrumentation (that needs
+  synchronised clocks across the boxes, which was not built).
 - Four diagnostic switches in `tools/runner/comm_pair.cpp` (`--cpu-threads` / `--pre-d2h-us` /
   `--first-probe` / `--double-comm`), `ROCE_SPIN_US` in `tools/roce/rail.cpp` (default 200 us = the previous
   constant, clamped to [0, 2 s]), three drivers (`e3/scripts/r17_matrix.py` / `r17_spin.py` / `r17_double.py`)

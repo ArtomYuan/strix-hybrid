@@ -1,6 +1,8 @@
 // tools/roce/rail.cpp
 #include "rail.h"
 
+#include "lat.h"
+
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -475,17 +477,38 @@ int RailSet::exchange2(size_t off_send, size_t send_len, size_t off_recv, size_t
     const int idx = pick();
     Rail& r = *rails[static_cast<size_t>(idx)];
     ibv_wc wc_s{}, wc_r{};
+    // Paired stamps (round 18): splits the call into "did the host post" vs
+    // "did the NIC complete". Off unless ROCE_LAT_HIST is set.
+    const bool L = lat_on();
+    const uint64_t t0 = L ? now_ns() : 0;
     post_recv(r, r.buf.mr, off_recv, recv_len);
     post_send(r, IBV_WR_SEND, r.buf.mr, off_send, send_len, 0, 0, 0, true);
+    const uint64_t t1 = L ? now_ns() : 0;
     wait_one(r, &wc_s, poll_slice_ns);
+    const uint64_t t2 = L ? now_ns() : 0;
     wait_one(r, &wc_r, poll_slice_ns);
+    const uint64_t t3 = L ? now_ns() : 0;
+    if (L) {
+        // Both WRs share the CQ, so wait_one() returns whichever completion came
+        // first. Attribute the two intervals by opcode, not by call order.
+        const bool first_is_send = wc_s.opcode == IBV_WC_SEND;
+        lat_order(0, first_is_send ? 'S' : 'R');
+        lat_order(1, first_is_send ? 'R' : 'S');
+        lat_set(kLatExchPre, t1 - t0);
+        lat_set(first_is_send ? kLatExchSend : kLatExchRecv, t2 - t1);
+        lat_set(first_is_send ? kLatExchRecv : kLatExchSend, t3 - t2);
+        lat_set(kLatExchAll, t3 - t0);
+    }
     bytes_[static_cast<size_t>(idx)] += send_len + recv_len;
     return idx;
 }
 
 void RailSet::ctrl_bytes(void* p, size_t n) {
+    const bool L = lat_on();
+    const uint64_t t0 = L ? now_ns() : 0;
     send(p, n, "ctrl");
     recv(p, n, "ctrl");
+    if (L) lat_set(kLatCtrl, now_ns() - t0);
 }
 
 int RailSet::write(size_t off, size_t len) {
@@ -498,8 +521,15 @@ int RailSet::write_to(size_t off, size_t len, uint64_t raddr, uint32_t rkey) {
     const int idx = pick();
     Rail& r = *rails[static_cast<size_t>(idx)];
     ibv_wc wc{};
+    const bool L = lat_on();
+    const uint64_t t0 = L ? now_ns() : 0;
     post_send(r, IBV_WR_RDMA_WRITE, r.buf.mr, off, len, raddr, rkey, 0, true);
+    const uint64_t t1 = L ? now_ns() : 0;
     wait_one(r, &wc, poll_slice_ns);
+    if (L) {
+        lat_set(kLatWritePre, t1 - t0);
+        lat_set(kLatWriteCqe, now_ns() - t1);
+    }
     bytes_[static_cast<size_t>(idx)] += len;
     return idx;
 }

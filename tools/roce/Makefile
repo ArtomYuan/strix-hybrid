@@ -10,8 +10,8 @@ CXXFLAGS ?= -std=c++17 -O3 -march=native -Wall -Wextra
 CPPFLAGS ?=
 LDLIBS ?= -libverbs
 
-LIB_SRC := verbs.cpp mem.cpp rail.cpp ops.cpp
-HEADERS := verbs.h mem.h rail.h ops.h
+LIB_SRC := verbs.cpp mem.cpp rail.cpp ops.cpp lat.cpp
+HEADERS := verbs.h mem.h rail.h ops.h lat.h
 
 all: roce-test roce-bench
 

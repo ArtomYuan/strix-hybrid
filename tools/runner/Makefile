@@ -20,8 +20,8 @@ LDLIBS_LLAMA ?= -L$(LLAMA_LIBDIR) -lllama -lggml-hip -lggml-cpu -lggml -lggml-ba
 	-Wl,-rpath,$(LLAMA_LIBDIR) -Wl,-rpath,$(ROCM_LIB)
 LDLIBS_ROCE ?= -libverbs
 
-ROCE_SRC := ../roce/verbs.cpp ../roce/mem.cpp ../roce/rail.cpp ../roce/ops.cpp
-ROCE_HDR := ../roce/verbs.h ../roce/mem.h ../roce/rail.h ../roce/ops.h
+ROCE_SRC := ../roce/verbs.cpp ../roce/mem.cpp ../roce/rail.cpp ../roce/ops.cpp ../roce/lat.cpp
+ROCE_HDR := ../roce/verbs.h ../roce/mem.h ../roce/rail.h ../roce/ops.h ../roce/lat.h
 COMMON_HDR := comm_op.h
 
 all: runner

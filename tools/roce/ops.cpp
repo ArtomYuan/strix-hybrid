@@ -4,6 +4,8 @@
 #include <cstring>
 #include <string>
 
+#include "lat.h"
+
 namespace roce {
 namespace {
 
@@ -43,13 +45,20 @@ void allreduce(RailSet& rs, void* data, size_t bytes, DType dt) {
     const size_t elem = (dt == DType::I64) ? sizeof(int64_t) : sizeof(float);
     auto* d = static_cast<uint8_t*>(data);
     size_t done = 0;
+    // Round 18: the caller-visible op is "copy into staging, exchange, add".
+    // ar_pre isolates the host side up to the point the WR is about to be posted;
+    // if ar_pre carries the 2 ms peak the transport never saw the delay.
+    const bool L = lat_on();
     while (done < bytes) {
         size_t n = bytes - done < k ? bytes - done : k;
         n -= n % elem;
         if (n == 0) break;
+        const uint64_t t0 = L ? now_ns() : 0;
+        uint64_t t_mem = 0;
         with_failover(rs, [&] {
             Rail& r = rs.staging();
             std::memcpy(r.buf.addr, d + done, n);
+            if (L) t_mem = now_ns();
             rs.exchange(/*off_send=*/0, /*off_recv=*/k, n);
             const void* peer = static_cast<uint8_t*>(r.buf.addr) + k;
             if (dt == DType::I64) {
@@ -64,6 +73,10 @@ void allreduce(RailSet& rs, void* data, size_t bytes, DType dt) {
                 for (size_t i = 0; i < c; ++i) a[i] += b[i];
             }
         });
+        if (L) {
+            lat_set(kLatArPre, t_mem - t0);
+            lat_set(kLatArAll, now_ns() - t0);
+        }
         done += n;
     }
 }

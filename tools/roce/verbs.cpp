@@ -10,6 +10,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -237,6 +238,31 @@ bool Device::wait_port_active(int ms) {
 }
 
 void Device::connect_qp(ibv_qp* qp, uint32_t local_psn, const QpInfo& peer) {
+    // Round 18 knob. The paired timestamps show both ranks post SEND+RECV within
+    // 0.2 us of entering the collective and then the *same* transfer completes
+    // ~2.0-2.5 ms late on both ends, with zero port error counters moving. If
+    // that is an RNR retry (the receiver's RQ WQE not visible yet when the
+    // sender's packet lands), the retry interval is this receiver-side timer;
+    // lowering it shrinks the peak in proportion. Default 12 (=0.64 ms) is the
+    // historical value and stays unless ROCE_MIN_RNR says otherwise.
+    int min_rnr = 12;
+    if (const char* e = std::getenv("ROCE_MIN_RNR")) {
+        const int v = std::atoi(e);
+        if (v >= 0 && v <= 18) {
+            min_rnr = v;
+            std::fprintf(stderr, "INFO min_rnr_timer=%d source=env\n", v);
+        } else {
+            std::fprintf(stderr, "INFO min_rnr_timer=%d ignored (out of [0,18])\n", v);
+        }
+    }
+    int rnr_retry = 7;
+    if (const char* e = std::getenv("ROCE_RNR_RETRY")) {
+        const int v = std::atoi(e);
+        if (v >= 0 && v <= 7) {
+            rnr_retry = v;
+            std::fprintf(stderr, "INFO rnr_retry=%d source=env\n", v);
+        }
+    }
     ibv_qp_attr ia{};
     ia.qp_state = IBV_QPS_INIT;
     ia.pkey_index = 0;
@@ -253,7 +279,7 @@ void Device::connect_qp(ibv_qp* qp, uint32_t local_psn, const QpInfo& peer) {
     ra.dest_qp_num = peer.qpn;
     ra.rq_psn = peer.psn;
     ra.max_dest_rd_atomic = 1;
-    ra.min_rnr_timer = 12;
+    ra.min_rnr_timer = static_cast<uint8_t>(min_rnr);
     ra.ah_attr.is_global = 1;
     ra.ah_attr.port_num = port.port_num;
     std::memcpy(ra.ah_attr.grh.dgid.raw, peer.gid, 16);
@@ -271,7 +297,7 @@ void Device::connect_qp(ibv_qp* qp, uint32_t local_psn, const QpInfo& peer) {
     ta.sq_psn = local_psn;
     ta.timeout = 14;
     ta.retry_cnt = 7;
-    ta.rnr_retry = 7;
+    ta.rnr_retry = static_cast<uint8_t>(rnr_retry);
     ta.max_rd_atomic = 1;
     check(ibv_modify_qp(qp, &ta,
                         IBV_QP_STATE | IBV_QP_SQ_PSN | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |

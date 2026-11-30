@@ -7,6 +7,17 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- `tools/roce/lat.{h,cpp}`：集合算子的**配对时间戳**（`ROCE_LAT_HIST=1` 打开，默认关；每次调用记
+  `exch_pre` / `exch_send` / `exch_recv` / `exch_all`，并打印直方图、逐次序列与两次完成的 opcode 顺序），
+  `verbs.cpp` 的 `ROCE_MIN_RNR`（默认 12 = 原常量）与 `ROCE_RNR_RETRY`（默认 7 = 原常量），
+  `e3/scripts/r18_build.sh` / `r18_counters.py`，以及 `e3/artifacts/r18-gates.md`。
+  结论：round 17 那条 ~2 ms 慢峰**定位到 RNR 重试路径**——`exch_pre`（进入集合算子 → SEND 已下到 QP）
+  p50 **0.1 µs**、max 3.4 µs，延迟全部落在"等对端那条报文"上（同一笔事件两端都报 ~2.2 ms）；同一二进制、
+  同一分钟只改接收侧 `min_rnr_timer`，慢峰按比例移动 **1.4–2.4 ms（12 = 0.64 ms）→ 0.45–0.78 ms
+  （9 = 0.24 ms）→ 消失、剩 ≤0.45 ms（1 = 0.01 ms）**，`COMM_STAT` 均值从 876–1471 µs 降到 119–734 µs，
+  而 `Z_FNV64`、`ZREF_FNV64` 与 fp16 判据都不变（每档各跑两次）。负结果一并记下：一腿前后 42 个 mlx4
+  端口计数器只有流量计数在动、错误计数全 0，RNR 重试在 sysfs 里看不到；"对端 NIC 还没取到 RECV WQE"
+  与"两端进入偏移"这两者本轮的仪器分不开（要分需要跨机时钟同步，没做）。
 - `tools/runner/comm_pair.cpp` 的四个诊断开关（`--cpu-threads` / `--pre-d2h-us` / `--first-probe` /
   `--double-comm`）、`tools/roce/rail.cpp` 的 `ROCE_SPIN_US`（默认 200 µs = 原常量，钳位 [0, 2 s]），
   `e3/scripts/r17_matrix.py` / `r17_spin.py` / `r17_double.py` 三条驱动，以及 `r2_gate.py` 的
