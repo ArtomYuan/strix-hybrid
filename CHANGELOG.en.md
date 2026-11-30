@@ -7,6 +7,36 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- **The ledger gets its planned half: `shard_file` / `shard_resident` / `held_pct_of_file` (round 38, new code in `apply_tp.py` v13)**:
+  v12's denominator answered "how much did this process load" but not R4's sentence — how much is a half, how much
+  is duplicated on both ends. v13 calls `llama_tp_weights_note_plan(file, resident)` **once per sharded tensor** where
+  the plan is registered in `create_tensor()` (whole tensor vs the reduced `ne[]`), exported by
+  `llama_tp_weights_shard_file()` / `_shard_resident()`; v12's `bytes_all` stays the **observed** side and both are
+  printed, so "the plan and the read loop agree" is a run-time fact. Measured over 30 legs: `ref` **4,211,730,432**
+  (held 100%); `nff`/`moeshard`/`combo` **2,261,379,072 = 311,027,712 (unsharded) + 1,950,351,360 (half of
+  3,900,702,720)**, `held_pct_of_file=53.692`, `saved=1,950,351,360`, 48 sharded tensors; the 1,781,344 B gap to the
+  GGUF file is metadata and alignment. **The two cuts have byte-identical ledgers and different logits**
+  (`ab41e8bfe6a00d00` vs `38243a139cefdbb5`) ⇒ bytes cannot describe a cut and a hash cannot describe memory. New
+  `LEDGER_GATE` (plan vs observed, `all == unsharded + half`, `saved == file - half`, `EXPECT_ALL` stable across legs),
+  30/30 legs. ADR-0018 addendum 35 §1.
+- **The v9/v10 milestones go behind `E3_STAGE`, and their cost measures zero (round 38, new code + negative result)**:
+  `llama-impl.h` gains `E3_STAGE(...)` (silent unless `E3_CTXSTAGE` is set); the 13 sites (`llama-context.cpp` 8,
+  `llama-model.cpp` 4, `llama-graph.cpp` 1) move from `LLAMA_LOG_WARN` to it, off by default. Same binary, same arm,
+  A/B: 209 lines/leg → 0, p50 **4.973** vs **4.979** (−0.006 ms, −0.12%), p99 9.623 vs 9.803 — inside the leg spread
+  and in the "faster with logging" direction ⇒ this instrumentation has **no measurable time cost**; the gate stays
+  for log noise (round 37's "288+418 lines per leg" was never a cost estimate). ADR-0018 addendum 35 §2.
+- **Eight legs per arm: the 0.3 ms holds and the tok/s advantage separates for the first time; `--tp-moe 1 --tp-shard-nff 1` is redundant (round 38)**:
+  one binary `runner 02f0131c1ff07b02` (172,704 B), `libllama 722c6c110d729918` (6,075,384 B), byte-identical on both
+  ends, `libggml-hip` still A `85b76cd2…` / B `14f26248…` (unchanged before/after the rebuild). p50 ms/token median
+  [min..max]: single machine **4.979 [4.976..4.983]** (p99 9.803, 184.293 tok/s, 409,564 kB, 4299.2 MiB), **`nff`
+  4.646 [4.639..4.657]** (p99 10.553, **187.873 [185.039..191.322]**, 417,374 kB, **2439.2 MiB**) ⇒ **−0.332 ms
+  (−6.67%) and +1.94% tok/s both with disjoint ranges**; p99 overlaps, so it is "median wins, tail does not".
+  `combo`'s two legs have logits **byte-identical to `nff`**, the same ledger and p50 4.643 ≈ 4.646 ⇒ the combination is
+  redundant and the CLI should reject it next round. Mixed ladder (1 leg per cell): host saving −1.444 GiB at `--ngl 4`
+  (−41.6%), −1.006 GiB at 8, −0.568 GiB at 12, **+7,810 kB (+1.9%) at 99**; device gap −1920.5/−1920.0/−1696.9/−1860.0
+  MiB ⇒ the host saving disappears at full offload (weights are VRAM), the mixed tier is where both memories move.
+  6/6 logits hashes identical to round 37 ⇒ v13 is numerically transparent. ADR-0018 addendum 35 §3–§6.
+
 - **The loader now has a denominator: `weights_bytes_all` (round 37, new code in `apply_tp.py` v12)**:
   `weights_bytes_loaded` is bumped where a *sharded* tensor is read, so it answers "what did the shard save" and
   nothing else — `moeshard` (32 of 64 experts) and `nff` (half of every expert's intermediate dimension) both

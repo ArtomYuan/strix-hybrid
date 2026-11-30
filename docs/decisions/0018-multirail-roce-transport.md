@@ -2169,3 +2169,88 @@ not smaller than the reference's and tok/s covers all 15 steps. Pooled with roun
 byte-identical logits) the p50 gap is 0.24-0.30 ms over 6 legs each and stable; the gap against `moe`
 (-0.239 ms, -4.8%) and against `moeshard` (-1.670 ms, -26.2%) is outside the leg spread. Eight legs per
 arm before either is quoted as a characteristic.
+
+## 35. Addendum 35 - the ledger's planned half, a gate on the milestones, and eight legs per arm (2026-11-30, round 38)
+
+Round 37 closed with two items that were code rather than measurement: the weight ledger
+could only be read as the difference of two differently-defined counters, and the v9/v10
+milestones were compiled in, i.e. paid for on every timed arm. v13 does both, and the
+round then used the clean binary to settle the one number round 37 had to leave open.
+
+**1. The plan's side of the ledger.** `llama_tp_weights_note_plan(file, resident)` is called
+once per sharded tensor where the plan is registered (`create_tensor`), with the whole
+tensor's bytes and the reduced `ne[]` the loader is about to allocate;
+`llama_tp_weights_shard_file()` and `_shard_resident()` export the sums. v12's `bytes_all`
+remains the observed side, so the run carries both and the gate checks them against each
+other. Measured (`e3/state/r38-ledger.txt`):
+
+| arm | `bytes_all` | `unsharded` | `shard_resident` | `shard_file` | `saved` | held % of file |
+|:--|--:|--:|--:|--:|--:|--:|
+| `ref` | 4,211,730,432 | 4,211,730,432 | 0 | 0 | 0 | 100.000 |
+| `nff` / `moeshard` / `combo` | 2,261,379,072 | 311,027,712 | 1,950,351,360 | 3,900,702,720 | 1,950,351,360 | **53.692** |
+
+So one rank holds 53.692% of the tensor bytes: all 311,027,712 B of non-expert weights
+plus exactly half of the 3,900,702,720 B the 48 expert tensors cost whole. The 1,781,344 B
+to the GGUF file is metadata/alignment, identical on every arm. The two shard cuts
+(`nff`: n_ff axis; `moeshard`: expert axis) have **identical ledgers and different logits**
+(`ab41e8bfe6a00d00` vs `38243a139cefdbb5`), which is why both a byte counter and a logits
+hash are printed: neither alone can describe a cut.
+
+**2. The milestones were not costing time.** `E3_STAGE` in `llama-impl.h` routes the 13
+v9/v10 sites through one `E3_CTXSTAGE` read per site, off by default. On the single-machine
+arm: 209 milestone lines per leg when on, 0 when off; p50 4.973 vs 4.979 ms (-0.006 ms,
+-0.12%), p99 9.623 vs 9.803 - both inside the leg spread, and in the "faster with logging"
+direction, which is what a null result looks like. Gating it was hygiene (log noise), not
+an optimisation; Addendum 34's "288+418 lines per leg" was never a cost estimate.
+
+**3. Eight legs per arm: the 0.3 ms is real and the tok/s advantage now survives
+separation.** One binary (`runner 02f0131c1ff07b02`, `libllama 722c6c110d729918`,
+byte-identical on both ends; `libggml-hip` unchanged at A `85b76cd2...` / B `14f26248...`),
+milestones off, same prompt, greedy -n 16 (`e3/state/r38-timing.txt`):
+
+| arm | p50 ms/tok median [min..max] | p99 | tok/s median [min..max] | VmRSS | device |
+|:--|:--|:--|:--|--:|--:|
+| `ref` single machine (n=8) | 4.979 [4.976..4.983] | 9.803 [9.678..10.582] | 184.293 [181.911..184.613] | 409,564 kB | 4299.2 MiB |
+| `nff` TP=2 (n=8) | **4.646 [4.639..4.657]** | 10.553 [9.672..11.242] | **187.873 [185.039..191.322]** | 417,374 kB | **2439.2 MiB** |
+
+p50 -0.332 ms (-6.67%) with **disjoint** ranges; tok/s +3.580 (+1.94%) with **disjoint**
+ranges. p99 is not better (10.553 vs 9.803, overlapping): `nff` wins the median, not the
+tail. This is the first round where the tok/s claim is not "overlapping intervals".
+
+**4. `--tp-moe 1 --tp-shard-nff 1` is redundant and should be removed, not documented.**
+Two legs: logits byte-identical to plain `nff` (`ab41e8bfe6a00d00`), identical `WEIGHTS`,
+identical `TP_MOESTAT` except `moe=1`/`moe_sliced=32`, p50 4.643 [4.638..4.647] vs
+4.646 [4.639..4.657]. The graph counts blocks it was told to slice after the loader already
+halved them; the two flags are one arm. Recorded so the next round can make the CLI reject
+the combination instead of warning about it.
+
+**5. The mixed-tier ladder says where the saving can and cannot show.** One leg per cell:
+
+| `--ngl` | ref VmRSS | nff VmRSS | dHost | dHost % | ref dev | nff dev | dDev | dP50 |
+|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 4 | 3,639,500 kB | 2,125,012 kB | -1.444 GiB | -41.6% | 3446.4 | 1525.9 | -1920.5 | -11.6% |
+| 8 | 2,664,520 kB | 1,609,320 kB | -1.006 GiB | -39.6% | 3462.2 | 1542.2 | -1920.0 | -21.0% |
+| 12 | 1,689,260 kB | 1,093,596 kB | -0.568 GiB | -35.3% | 3478.1 | 1781.2 | -1696.9 | -11.8% |
+| 99 | 409,564 kB | 417,374 kB | +7,810 kB | +1.9% | 4299.2 | 2439.2 | -1860.0 | -6.7% |
+
+The host saving shrinks with `ngl` and is gone at full offload, where the weights are
+device memory and the shard's 1.95 GB was never going to appear in VmRSS (both arms sit at
+~0.41 GB, `nff` 8 MB higher from the load-mode-none assembly buffers). The device gap is
+roughly constant (-1.86 to -1.92 GiB, -1696.9 MiB at `ngl 12`), i.e. it is the shard's own
+footprint, not a function of how many layers are offloaded. No knee point is claimed: one
+leg per cell shows direction, not a curve.
+
+**6. v13 is numerically transparent.** Six logits files are byte-identical to round 37's
+on the previous binary: GPU reference `c957eca747f7c90d`, CPU reference
+`d808a816dde28f5f`, `nff` `ab41e8bfe6a00d00`, `moeshard` `38243a139cefdbb5`,
+`nff --ngl 8` `24c34bb01d40b3a6`, `ref --ngl 8` `f1eab4a0e56ac4be`. Two builds, same bits.
+Correctness: 29 non-negative legs ids `48ed5e045be53d2f` (equal to both single-machine
+references; the CPU-vs-GPU logits rel is 3.087e-02 with ids equal), every TP leg
+`RANKS_AGREE=1` and `RANK_LOGITS_BITWISE=1`, negative control `800dd82cc4188b83` with
+`calls=0`, 30/30 `LEDGER_GATE=1`.
+
+**7. Not established.** No knee point (one leg per cell); `nff`'s tail is not smaller;
+`moeshard` is still slower than `nff` (6.376 vs 4.646) on the same ledger, so the memory
+axis and the speed axis still point at different cuts; and all of it is one model, one
+prompt, 16-token generations on the 124 GB machines. Nothing was attempted on 395-B's
+247 GB model (frozen) and G12's sixth shard was not touched.

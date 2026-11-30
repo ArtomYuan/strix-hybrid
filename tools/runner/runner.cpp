@@ -1136,9 +1136,19 @@ int main(int argc, char ** argv) {
         // --ngl 99 the weights are device memory and the host sits at ~410 MB. Both
         // numbers and their ratio are printed on one line so neither gets quoted alone.
         const uint64_t st_wall = llama_tp_weights_all();
+        // Round 38: the plan's side of the same ledger. `_file` is what the tensors
+        // the plan cut would cost whole, `_resident` what they cost after the cut.
+        // v12's st_wload is the observed counterpart of `_resident` — both printed,
+        // so "the plan and the read loop agree" is a run-time fact, not an argument.
+        const uint64_t st_wfile = llama_tp_weights_shard_file();
+        const uint64_t st_wres = llama_tp_weights_shard_resident();
+        const uint64_t st_wun = st_wall > st_wres ? st_wall - st_wres : 0;
+        const uint64_t st_wsaved = st_wfile > st_wres ? st_wfile - st_wres : 0;
         std::printf("TP_MOESTAT moe_sliced=%llu moe_skipped=%llu moe_layers=%llu moe=%d "
                     "calls=%llu calls_per_graph=%.2f sharded_tensors=%llu "
                     "weights_bytes_loaded=%llu weights_bytes_all=%llu shard_pct=%.3f "
+                    "weights_shard_file=%llu weights_shard_resident=%llu "
+                    "weights_unsharded=%llu weights_saved=%llu "
                     "experts_total=%llu experts_local=%llu "
                     "shard_axis=%d nff_shard=%d ffn_local=%llu ffn_total=%llu\n",
                     (unsigned long long) st_moe_sliced, (unsigned long long) st_moe_skipped,
@@ -1149,6 +1159,8 @@ int main(int argc, char ** argv) {
                     (unsigned long long) st_shard_t, (unsigned long long) st_wload,
                     (unsigned long long) st_wall,
                     st_wall > 0 ? 100.0 * (double) st_wload / (double) st_wall : 0.0,
+                    (unsigned long long) st_wfile, (unsigned long long) st_wres,
+                    (unsigned long long) st_wun, (unsigned long long) st_wsaved,
                     (unsigned long long) st_nexp, (unsigned long long) st_nlocal,
                     st_axis, a.tp_shard_nff,
                     (unsigned long long) st_ffn_local, (unsigned long long) st_ffn_total);
@@ -1166,16 +1178,33 @@ int main(int argc, char ** argv) {
     // run that cannot be checked against its own reference. `bytes_sharded` is the
     // shard-only counter: 0 on the single machine and on `moe`, which is the correct
     // reading and not a failure.
+    //
+    // Round 38 adds the two numbers that make the sentence one line instead of a
+    // subtraction of differently-defined counters: `shard_file` (what the tensors the
+    // plan cut would cost whole) and `shard_resident` (what they cost after the cut).
+    // held = unsharded + shard_resident; file = held + saved; held/size(file) is the
+    // fraction of the model one rank pays for. Both sides are printed even when one
+    // of them must be zero, so "the plan stopped sharding" reads as saved=0 rather
+    // than as a smaller file.
     {
         uint64_t w_all = llama_tp_weights_all();
         uint64_t w_shard = 0, w_t = 0, w_e = 0, w_l = 0, w_fl = 0, w_ft = 0;
         int w_axis = 0;
         llama_tp_memstat(&w_shard, &w_t, &w_e, &w_l, &w_fl, &w_ft, &w_axis);
+        const uint64_t w_file = llama_tp_weights_shard_file();
+        const uint64_t w_res = llama_tp_weights_shard_resident();
+        const uint64_t w_un = w_all > w_res ? w_all - w_res : 0;
+        const uint64_t w_saved = w_file > w_res ? w_file - w_res : 0;
         std::printf("WEIGHTS bytes_all=%llu bytes_sharded=%llu shard_pct=%.3f "
-                    "tensors_sharded=%llu\n",
+                    "tensors_sharded=%llu shard_file=%llu shard_resident=%llu "
+                    "unsharded=%llu saved=%llu held_pct_of_file=%.3f\n",
                     (unsigned long long) w_all, (unsigned long long) w_shard,
                     w_all > 0 ? 100.0 * (double) w_shard / (double) w_all : 0.0,
-                    (unsigned long long) w_t);
+                    (unsigned long long) w_t, (unsigned long long) w_file,
+                    (unsigned long long) w_res, (unsigned long long) w_un,
+                    (unsigned long long) w_saved,
+                    (w_all + w_saved) > 0
+                        ? 100.0 * (double) w_all / (double) (w_all + w_saved) : 0.0);
     }
 
     std::string ids_blob;

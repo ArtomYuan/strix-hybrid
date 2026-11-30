@@ -7,6 +7,35 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **账本补上「计划侧」：`shard_file` / `shard_resident` / `held_pct_of_file`（round 38，新代码 `apply_tp.py` v13）**：
+  v12 的分母只回答了「这个进程装了多少」，回答不了 R4 的那句话——多少是半份、多少是两端各一份。v13 在
+  `create_tensor()` 登记分片计划处**每张量调用一次** `llama_tp_weights_note_plan(file, resident)`（整张量字节 vs
+  缩小后的 `ne[]`），由 `llama_tp_weights_shard_file()` / `_shard_resident()` 导出；v12 的 `bytes_all` 保留为
+  **观测侧**，两个都打印，所以「计划与读循环一致」是运行时事实而不是论证。实测（30 腿）：
+  `ref` **4,211,730,432**（held 100%）；`nff`/`moeshard`/`combo` **2,261,379,072 = 311,027,712（未分片）
+  + 1,950,351,360（3,900,702,720 的一半）**，`held_pct_of_file=53.692`、`saved=1,950,351,360`、48 张分片张量；
+  与 GGUF 文件差的 1,781,344 B 是元数据与对齐。**两种切法账本逐字节相同而 logits 不同**
+  （`ab41e8bfe6a00d00` vs `38243a139cefdbb5`）⇒ 字节数描述不了切法、哈希描述不了内存。gate 新增
+  `LEDGER_GATE`（计划 vs 观测、`all == unsharded + half`、`saved == file - half`、`EXPECT_ALL` 跨腿一致），
+  30/30 通过。ADR-0018 附录 35 §1。
+- **v9/v10 里程碑进 `E3_STAGE` 门，实测它的代价是零（round 38，新代码 + 负结果）**：`llama-impl.h` 新增
+  `E3_STAGE(...)`（`E3_CTXSTAGE` 未置位时不打印），13 个站点（`llama-context.cpp` 8、`llama-model.cpp` 4、
+  `llama-graph.cpp` 1）从 `LLAMA_LOG_WARN` 改走它，默认关闭。同一二进制、同一臂 A/B：209 行/腿 → 0 行，
+  p50 **4.973** 对 **4.979**（−0.006 ms，−0.12%）、p99 9.623 对 9.803，都在腿间散布内、方向还是「开着更快」
+  ⇒ 这类插桩**没有可测时间代价**，留门的理由是日志噪音（round 37 的「288+418 行/腿」不是代价估计）。
+  ADR-0018 附录 35 §2。
+- **每臂 8 腿：0.3 ms 稳，tok/s 优势第一次区间不相交；`--tp-moe 1 --tp-shard-nff 1` 被证明冗余（round 38）**：
+  同一 `runner 02f0131c1ff07b02`（172,704 B）、`libllama 722c6c110d729918`（6,075,384 B）两端逐字节相同，
+  `libggml-hip` 仍是 A `85b76cd2…` / B `14f26248…`（重编前后哈希不变）。p50 ms/token 中位 [min..max]：
+  单机 **4.979 [4.976..4.983]**（p99 9.803、184.293 tok/s、409,564 kB、4299.2 MiB）、
+  **`nff` 4.646 [4.639..4.657]**（p99 10.553、**187.873 [185.039..191.322]**、417,374 kB、**2439.2 MiB**）
+  ⇒ **−0.332 ms（−6.67%）与 +1.94% tok/s 的区间都不相交**；p99 重叠，所以是「中位数赢、尾巴不赢」。
+  `combo` 2 腿的 logits 与 `nff` **逐字节相同**、账本相同、p50 4.643 ≈ 4.646 ⇒ 该组合冗余，下一步让 CLI 拒绝。
+  混合梯（1 腿/格）：宿主节省 ngl4 −1.444 GiB（−41.6%）、ngl8 −1.006 GiB、ngl12 −0.568 GiB、
+  ngl99 **+7,810 kB（+1.9%）**；设备差 −1920.5/−1920.0/−1696.9/−1860.0 MiB ⇒ 全卸载后宿主节省消失（权重在
+  显存），混合档才是两个内存同时动的档位。6/6 logits 哈希与 round 37 逐字节相同 ⇒ v13 数值透明。
+  ADR-0018 附录 35 §3–§6。
+
 - **装载账本有了分母：`weights_bytes_all`（round 37，新代码 `apply_tp.py` v12）**：`weights_bytes_loaded`
   是在"分片张量被读"那一行累加的，所以它答的是分片省了多少——`moeshard`（32/64 专家）与 `nff`（每专家一半
   中维）都报 1,950,351,360 B，`moe`/单机报 0。v12 新增 `llama_tp_weights_count()`，在

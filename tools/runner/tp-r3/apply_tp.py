@@ -2023,6 +2023,150 @@ def patch_v12_loader_cpp(text: str) -> str:
     return text.replace(V12_LOADER_OLD, V12_LOADER_NEW, 1)
 
 
+# ── v13 (round 38): the plan's half of the ledger, and a gate on the milestones ─
+# Two things the round-37 binary could not answer.
+#
+# (a) The ledger only had the observed side: bytes_all (v12, every tensor the loader
+#     materialised) and bytes_sharded (v6, bumped inside the shard read). "This rank
+#     holds 2.26 of 4.21 GB" was derived by subtracting two counters with different
+#     definitions, and the sentence R4 needs — how much of the 4.21 GB is a half and
+#     how much is duplicated — had no number at all. The plan knows both: at
+#     create_tensor it has the whole tensor's bytes and the reduced ne[] it is about
+#     to allocate. One call per sharded tensor, at plan time, on the loader's side.
+#
+# (b) v9/v10's milestones print ~700 lines per leg and were compiled in
+#     unconditionally, i.e. paid for on every timed arm. They exist to name a crash
+#     frame. Behind E3_CTXSTAGE now: same call sites, one environment read each.
+MARK_V13 = "E3 R38"
+
+V13_IMPL_OLD = "#define LLAMA_LOG_CONT(...)  llama_log_internal(GGML_LOG_LEVEL_CONT , __VA_ARGS__)\n"
+V13_IMPL_NEW = V13_IMPL_OLD + """
+// E3 R38: one switch for the v9/v10 milestones. They are crash-frame probes, not
+// measurements, and they print hundreds of lines per leg; off unless asked.
+#define E3_STAGE(...) do { if (std::getenv("E3_CTXSTAGE") != nullptr) { LLAMA_LOG_WARN(__VA_ARGS__); } } while (0)
+"""
+
+V13_IMPL_INC_OLD = "#include <string>\n#include <type_traits>\n#include <vector>\n"
+V13_IMPL_INC_NEW = "#include <cstdlib>  // E3 R38: E3_STAGE reads the environment\n" + V13_IMPL_INC_OLD
+
+V13_STATE_OLD = "    uint64_t bytes_all = 0;  // E3 R4 v12: every file-backed tensor\n"
+V13_STATE_NEW = (V13_STATE_OLD +
+                 "    uint64_t shard_file = 0;      // E3 R38: file bytes the plan cut\n"
+                 "    uint64_t shard_resident = 0;  // E3 R38: what those tensors cost after the cut\n")
+
+V13_API_ANCHOR = """uint64_t llama_tp_weights_all(void) {
+    return g_tp_shard.bytes_all;
+}
+"""
+V13_API_ADD = """
+// E3 R38: the plan's side of the ledger. One call per sharded tensor, where the plan
+// is registered, with the whole tensor's file bytes and the bytes this rank keeps.
+// v12's bytes_all is what the loader observed; these two are what the plan intended,
+// and their gap is the saving. The run prints the observed and the planned number
+// side by side so a plan that quietly stops sharding reads as saved=0, not as a
+// smaller file.
+void llama_tp_weights_note_plan(uint64_t nbytes_file, uint64_t nbytes_resident) {
+    g_tp_shard.shard_file += nbytes_file;
+    g_tp_shard.shard_resident += nbytes_resident;
+}
+
+uint64_t llama_tp_weights_shard_file(void) {
+    return g_tp_shard.shard_file;
+}
+
+uint64_t llama_tp_weights_shard_resident(void) {
+    return g_tp_shard.shard_resident;
+}
+"""
+
+V13_H_OLD = """    LLAMA_API void     llama_tp_weights_count(uint64_t nbytes);
+    LLAMA_API uint64_t llama_tp_weights_all(void);
+"""
+V13_H_NEW = (V13_H_OLD + """    // E3 R38: the shard plan's own arithmetic. `_file` is the whole tensor,
+    // `_resident` is what this rank keeps after the cut; their gap is the saving.
+    LLAMA_API void     llama_tp_weights_note_plan(uint64_t nbytes_file, uint64_t nbytes_resident);
+    LLAMA_API uint64_t llama_tp_weights_shard_file(void);
+    LLAMA_API uint64_t llama_tp_weights_shard_resident(void);
+""")
+
+V13_LOADER_AXIS0_OLD = """                tp_shards.emplace(tn.str(), tp_sh);
+                LLAMA_LOG_INFO("%s: TP shard %s: experts"""
+V13_LOADER_AXIS0_NEW = """                // E3 R38: this tensor's ledger entry, at plan time (whole vs kept).
+                llama_tp_weights_note_plan((uint64_t) tp_nbytes,
+                                           (uint64_t) (tp_nbytes / (size_t) tp_w));
+                tp_shards.emplace(tn.str(), tp_sh);
+                LLAMA_LOG_INFO("%s: TP shard %s: experts"""
+
+V13_LOADER_AXISN_OLD = """                        tp_shards.emplace(tn.str(), tp_sh);
+                        llama_tp_shard_note_ffn"""
+V13_LOADER_AXISN_NEW = """                        // E3 R38: whole tensor's bytes vs the half this rank keeps.
+                        llama_tp_weights_note_plan((uint64_t) ggml_nbytes(tp_full),
+                                                   (uint64_t) tp_sh.dst_expert_bytes
+                                                       * (uint64_t) tp_nexp);
+                        tp_shards.emplace(tn.str(), tp_sh);
+                        llama_tp_shard_note_ffn"""
+
+
+def patch_v13_stage_impl(text: str) -> str:
+    """llama-impl.h: the E3_STAGE gate and the <cstdlib> it needs."""
+    if "E3_STAGE(" in text:
+        return text
+    if text.count(V13_IMPL_OLD) != 1:
+        raise SystemExit("llama-impl.h: v13 log-macro anchor matched %d times"
+                         % text.count(V13_IMPL_OLD))
+    if text.count(V13_IMPL_INC_OLD) != 1:
+        raise SystemExit("llama-impl.h: v13 include anchor matched %d times"
+                         % text.count(V13_IMPL_INC_OLD))
+    text = text.replace(V13_IMPL_INC_OLD, V13_IMPL_INC_NEW, 1)
+    return text.replace(V13_IMPL_OLD, V13_IMPL_NEW, 1)
+
+
+def patch_v13_stage_sites(text: str, name: str, expected: int) -> str:
+    """llama-context.cpp / llama-model.cpp / llama-graph.cpp: route the milestones."""
+    if "E3_STAGE(" in text:
+        return text
+    if text.count('LLAMA_LOG_WARN("CTXSTAGE') != expected:
+        raise SystemExit("%s: v13 milestone sites matched %d, expected %d"
+                         % (name, text.count('LLAMA_LOG_WARN("CTXSTAGE'), expected))
+    return text.replace('LLAMA_LOG_WARN("CTXSTAGE', 'E3_STAGE("CTXSTAGE')
+
+
+def patch_v13_gc(text: str) -> str:
+    """llama-graph.cpp: the plan-side counters and their three entry points."""
+    if "llama_tp_weights_note_plan" in text:
+        return text
+    if text.count(V13_STATE_OLD) != 1:
+        raise SystemExit("llama-graph.cpp: v13 shard-state anchor matched %d times"
+                         % text.count(V13_STATE_OLD))
+    text = text.replace(V13_STATE_OLD, V13_STATE_NEW, 1)
+    if text.count(V13_API_ANCHOR) != 1:
+        raise SystemExit("llama-graph.cpp: v13 api anchor matched %d times"
+                         % text.count(V13_API_ANCHOR))
+    return text.replace(V13_API_ANCHOR, V13_API_ANCHOR + V13_API_ADD, 1)
+
+
+def patch_v13_h(text: str) -> str:
+    if "llama_tp_weights_shard_file" in text:
+        return text
+    if text.count(V13_H_OLD) != 1:
+        raise SystemExit("llama.h: v13 declaration anchor matched %d times"
+                         % text.count(V13_H_OLD))
+    return text.replace(V13_H_OLD, V13_H_NEW, 1)
+
+
+def patch_v13_loader_cpp(text: str) -> str:
+    """llama-model-loader.cpp: one ledger entry at each of the two plan sites."""
+    if "llama_tp_weights_note_plan" in text:
+        return text
+    for old, new, what in ((V13_LOADER_AXIS0_OLD, V13_LOADER_AXIS0_NEW, "axis-0 plan"),
+                           (V13_LOADER_AXISN_OLD, V13_LOADER_AXISN_NEW, "n_ff plan")):
+        if text.count(old) != 1:
+            raise SystemExit("llama-model-loader.cpp: v13 %s anchor matched %d times"
+                             % (what, text.count(old)))
+        text = text.replace(old, new, 1)
+    return text
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=os.path.expanduser("~/src/llama-k1"))
@@ -2040,9 +2184,10 @@ def main() -> int:
     md = os.path.join(root, "src", "llama-model.cpp")
     # v6 touches the loader too: that is where "only this rank's half is read" is
     # decided, and no graph-side patch can make a byte unresident.
+    ih = os.path.join(root, "src", "llama-impl.h")  # v13: E3_STAGE lives here
     files = (("llama.h", hp), ("llama-graph.h", gh), ("llama-graph.cpp", gc),
              ("llama-model-loader.h", lh), ("llama-model-loader.cpp", lc),
-             ("llama-context.cpp", cx), ("llama-model.cpp", md))
+             ("llama-context.cpp", cx), ("llama-model.cpp", md), ("llama-impl.h", ih))
     for _, p in files:
         if not os.path.isfile(p):
             raise SystemExit("missing %s" % p)
@@ -2052,6 +2197,7 @@ def main() -> int:
         lht, lct = read(lh), read(lc)
         cxt = read(cx)
         mdt = read(md)
+        iht = read(ih)
         print("include/llama.h     : hook=%s stride_arg=%s moe_arg=%s stats4=%s shard=%s"
               % (MARK_HDR in h, MARK_STRIDE in h, MARK_MOE_ARG in h,
                  "uint64_t * moe_sliced" in h, "llama_tp_shard_configure" in h))
@@ -2079,6 +2225,12 @@ def main() -> int:
         print("v11/v12                  : v11=%s v12=%s bytes_counter=%s weights_all=%s"
               % (MARK_V11 in c, MARK_V12 in c,
                  lct.count("llama_tp_weights_count"), "llama_tp_weights_all" in h))
+        print("v13                      : stage_gate=%s sites=%d/%d/%d plan_ledger=%s "
+              "plan_calls=%d h=%s"
+              % ("E3_STAGE(" in iht, cxt.count('E3_STAGE("CTXSTAGE'),
+                 mdt.count('E3_STAGE("CTXSTAGE'), c.count('E3_STAGE("CTXSTAGE'),
+                 "llama_tp_weights_note_plan" in lct, lct.count("llama_tp_weights_note_plan"),
+                 "llama_tp_weights_shard_file" in h))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)
@@ -2089,8 +2241,8 @@ def main() -> int:
             if not os.path.isfile(bak):
                 if dst.startswith("llama-model-loader"):
                     continue  # a tree patched by v5 only has no loader backup
-                if dst in ("llama-context.cpp", "llama-model.cpp"):
-                    continue  # pre-v9/v10 tree: no stage patch to undo
+                if dst in ("llama-context.cpp", "llama-model.cpp", "llama-impl.h"):
+                    continue  # pre-v9/v10 tree: no stage patch to undo, no E3_STAGE
                 raise SystemExit("no backup %s" % bak)
         for dst, p in files:
             bak = os.path.join(a.backup, dst + ".e3bak")
@@ -2101,7 +2253,7 @@ def main() -> int:
 
     h0, g0, c0 = read(hp), read(gh), read(gc)
     lh0, lc0 = read(lh), read(lc)
-    cx0, md0 = read(cx), read(md)
+    cx0, md0, ih0 = read(cx), read(md), read(ih)
     h1, g1, c1 = patch_h(h0), patch_gh(g0), patch_gc(c0)
     c1 = patch_v6_gc(c1)
     c1 = patch_v7_gc(c1)
@@ -2116,6 +2268,14 @@ def main() -> int:
     c1 = patch_v12_gc(c1)
     h1 = patch_v12_h(h1)
     lc1 = patch_v12_loader_cpp(lc1)
+    # v13 (round 38): the plan-side ledger, then the milestone gate.
+    ih1 = patch_v13_stage_impl(ih0)
+    cx1 = patch_v13_stage_sites(cx1, "llama-context.cpp", 8)
+    md1 = patch_v13_stage_sites(md1, "llama-model.cpp", 4)
+    c1 = patch_v13_stage_sites(c1, "llama-graph.cpp", 1)
+    c1 = patch_v13_gc(c1)
+    h1 = patch_v13_h(h1)
+    lc1 = patch_v13_loader_cpp(lc1)
 
     pairs = (("include/llama.h", h0, h1),
              ("src/llama-graph.h", g0, g1),
@@ -2123,7 +2283,8 @@ def main() -> int:
              ("src/llama-model-loader.h", lh0, lh1),
              ("src/llama-model-loader.cpp", lc0, lc1),
              ("src/llama-context.cpp", cx0, cx1),
-             ("src/llama-model.cpp", md0, md1))
+             ("src/llama-model.cpp", md0, md1),
+             ("src/llama-impl.h", ih0, ih1))
 
     if a.mode in ("diff", "apply"):
         for name, x, y in pairs:
