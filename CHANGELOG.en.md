@@ -7,6 +7,47 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- **A real AllGather replaces the "masked AllReduce"**: `tools/runner/comm_op.{h,cpp}` gain
+  `ggml_comm_allgather_tagged()` — this rank's own block (`nbytes/world`) goes on the wire, the peer's block comes
+  back, and the result is the rank-ordered concatenation: the same tensor the masked sum produced, for half the
+  bytes. `--tp-comm auto|allreduce|allgather` selects it (`auto` follows the split axis, so `--tp-split output`
+  now means "output channels + gather"); `--tp-warmup N` (default 1) and `--tp-warmup-poll-ms N` (default 500) are
+  new. **The fork did not change**: both ends still link `libllama d9aa537649f19ccc`, so every difference below is
+  runner-side. Same binary, same graph, measured: `COMM_OPS` goes from 256 calls / **2,621,440 B** to 256 calls /
+  **1,310,720 B**, collective p50 21–25 µs, ids `48ed5e045be53d2f`, the 3,219,456 B logit dump **byte-identical**
+  to the single-machine reference, and all 256 `TP_DEBUG` rows still `ndiff=0`.
+- **A warm-up collective before the graph**: round 23's 3-of-15 aborts (first collective 17–93 ms against a 100 ms
+  dead-rail deadline) are now paid *outside* the graph — one real 4 KiB collective, with the deadline widened to
+  500 ms for that call only and restored to 100 ms immediately (the bad-rail criterion is unchanged). Eleven two-rank
+  runs with it: in-graph `COMM_ALL max_us` all below 100 ms (412/454/470/503/4,535 …), the warm-up itself 36–675 µs on
+  rank 0 and 7,434–54,355 µs on rank 1. Seven runs without it: the first in-graph call was 10,767–46,342 µs in six of
+  them (719 / 1,024 in the seventh). Neither set aborted, but at a 20% baseline seven runs is expected to miss about
+  half the time — what the seven show is that the first-call cost still exists and is merely out of the dead-rail
+  window, not that the abort rate is zero.
+- **The criterion is pinned**: R3's acceptance moves from "ids within fp16 tolerance (9/16 counting as 10/16)" to
+  three hard terms — the `--logits-out` dump byte-identical to the single-machine reference, every `TP_DEBUG` row
+  `ndiff=0`, and both negative controls behaving (`--tp-no-comm` differing from the reference *and* from the other
+  rank, `--tp-no-slice` reproducing the reference byte for byte). ADR-0018 addendum 20.
+- **The cost is "round trips x tail", not bytes**: per call `COMM_STAT` p50 is 21–30 µs but **p99 250–430 µs**. Priced
+  at p50, the 16 collectives of a token cost 0.34–0.40 ms; summing `avg_us x calls` over the 16 layer tags (divided by
+  15 decode steps) gives **1.3–2.2 ms/token** (`e3/state/r24-comm-budget.txt`), the same order as the 1.1–2.5 ms/token
+  the step actually lost. That is also why halving the bytes bought no wall clock: six allgather runs at 104.3–119.4
+  tok/s against three masked-AllReduce runs at 101.2–114.9, overlapping. So the next lever is not "slice more" but
+  "stop paying one serial round trip per layer".
+- **Why the step is still not faster (arithmetic + distribution)**: `e3/scripts/r24_gguf_meta.py` reads olMoE's own
+  metadata (`block_count=16`, `embedding_length=2048`, `head_count=16`, `head_count_kv=16`, `expert_count=64`,
+  `expert_used_count=8`, `feed_forward_length=1024`) and the per-token-per-layer MAC budget follows: QKV 12.58M
+  (18.7%), `wo` 4.19M (**6.2%**), attention scores 0.09M, router 0.13M, 8 of 64 experts 50.33M (**74.8%**) — the
+  attention block is **24.9%** and MoE **75.0%**. Slicing `wo` caps out at 3.1% (0.24 ms/token), against 1.3–2.2 ms
+  of collective cost. Nine two-rank runs land at 101.2–119.4 tok/s (p50 7.99–10.80 ms) against four single-machine
+  runs at 126.0–129.8 (p50 7.620–7.677): **the best TP run is below the worst reference run**, i.e. 5–21% slower, and
+  "at best level with the single machine" is retired. Three quarters of the speed question lives in the MoE and
+  belongs to R4.
+- **A negative result of our own**: the first AllGather treated a rank's block as "one contiguous half of the
+  buffer" when it is in fact **a column range of every row**. Result: ids `513bf76d4d283260`, a logit dump
+  differing from the reference at byte 1, and `RANKS_AGREE=1` / `RANK_LOGITS_BITWISE=1` — two ranks agreeing bit
+  for bit on a wrong answer, appendix 8's trap reproduced in new code. Only the comparison against the
+  single-machine reference catches it. `e3/artifacts/r24-gates.md`
 - **The slice axis decides whether the ids survive**: `llama_tp_configure()` gained `mode`, because `wo` has two
   head-shaped axes and they are **not numerically interchangeable**. Mode 1 (`--tp-split output`) splits the
   output *channels* (heads of the hidden dimension): every channel is computed by one rank from all n inputs with

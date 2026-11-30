@@ -33,7 +33,7 @@
 #include <vector>
 
 #include "ggml.h"
-#include "ops.h"  // tools/roce: allreduce / alltoallv_i64
+#include "ops.h"  // tools/roce: allreduce / allgather / alltoallv_i64
 
 // One row of per-tag accounting.
 //
@@ -121,6 +121,31 @@ struct ggml_tensor * ggml_comm_allreduce(struct ggml_context * ctx,
 // Same, with a tag for the accounting table (e.g. "blk.3.attn"). `tag` must be
 // a string literal or otherwise outlive the graph.
 struct ggml_tensor * ggml_comm_allreduce_tagged(struct ggml_context * ctx,
+                                                struct ggml_tensor * a,
+                                                struct ggml_comm * comm,
+                                                const char * tag);
+
+// AllGather, with the wire carrying one rank's block only.
+//
+// `a` is a 2-D tensor whose first dimension is `world` blocks wide (rank r's block
+// is the column range [r * ne0/world, (r+1) * ne0/world) of every row), and exactly
+// one block is meaningful: this rank's own. The result is the rank-ordered
+// concatenation, i.e. `dst` receives the whole tensor in natural order at both
+// ranks. Note the layout: a block is a column range of every row, not a contiguous
+// half of the buffer — the callback packs and interleaves around the transport,
+// because what it moves has to be contiguous.
+//
+// Why this exists next to the tagged AllReduce: round 23 made the output-channel
+// slice whole by summing a masked vector (own block in place, zeros elsewhere),
+// which sends the *full* tensor — 8,192 B per layer for a payload of two 4,096 B
+// halves. A sum of one real block and one zero block is a gather, so this op is
+// the same arithmetic with half the bytes; the graph keeps the masked shape, and
+// only the transport traffic changes.
+//
+// `bytes` in the accounting table is the send direction (nbytes/world), so
+// COMM_OPS bytes per layer halves against the AllReduce formulation. Comparing
+// that number across the two ops compares wire traffic, not work done.
+struct ggml_tensor * ggml_comm_allgather_tagged(struct ggml_context * ctx,
                                                 struct ggml_tensor * a,
                                                 struct ggml_comm * comm,
                                                 const char * tag);

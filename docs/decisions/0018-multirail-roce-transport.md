@@ -1165,3 +1165,109 @@ and should stay in the record: it is what a textbook row-parallel split costs, a
 equality on this model. (d) `--tp-poll-ms` default remains 100 ms; the first-collective warm-up is the item that
 would make it safe.
 
+
+## Addendum 20 — the gather is real, the warm-up moves out of the graph, and the slice's share is why TP is not faster (2026-11-30, round 24)
+
+Addendum 19 ended with three loose ends of its own making: the gather was a masked sum that put the *full* tensor
+on the wire, the first collective of a run occasionally crossed the dead-rail deadline, and "is TP=2 actually
+faster" still had no arithmetic behind it. This round closes the first two and answers the third with a number
+that says the question belongs to R4.
+
+**1. Real AllGather, and what it buys.** `tools/runner/comm_op.{h,cpp}` gain
+`ggml_comm_allgather_tagged()`: this rank puts its own block on the wire (`nbytes/world`), the peer's block comes
+back, and the result is the rank-ordered concatenation — the same tensor the masked sum produced, for half the
+bytes. `--tp-comm auto|allreduce|allgather` picks it (`auto` follows the split axis, so `--tp-split output` now
+means "output channels + gather"); the hook that libllama calls was renamed `tp_collective`, and *nothing in the
+fork changed*: both ends still link `libllama d9aa537649f19ccc`, so every difference below is runner-side.
+Measured on one binary, same graph, same model, `-n 16`, greedy:
+
+| quantity | `--tp-comm allreduce` (addendum 19) | `--tp-comm allgather` (this round) |
+|:--|:--|:--|
+| `COMM_OPS` | 256 calls / **2,621,440 B** | 256 calls / **1,310,720 B** |
+| collection latency p50 | 24–25 µs | 21–25 µs |
+| ids FNV64 | `48ed5e045be53d2f` | `48ed5e045be53d2f` |
+| logits vs reference | byte-identical | byte-identical |
+| `TP_DEBUG` rows with a gap | 0 / 256 | 0 / 256 |
+
+The byte column is the whole point: the same 256 collectives, exactly half the traffic, and the bit-exactness of
+addendum 19 survives because a gather moves bytes and re-associates nothing. The dispatch follows the axis, and
+that is a measured claim rather than a reading of the code: `--tp-split input` under the same `--tp-comm auto`
+prints `hooks=input-slice+allreduce` / `gather=0`, sends 2,621,440 B and reproduces addendum 19's mode-0 answer
+(`81adc6af9ac83e56`, 9 of 16 tokens) — the old path still behaves like the old path.
+
+**2. The layout trap this cost, kept in the record.** The first attempt sent `a->data + rank * nbytes/world`,
+reasoning that `padded` was concatenated in rank order. It is — along `ne[0]`, which makes rank 1's block the
+second half of *every row*, not the second half of the buffer. The bytes sent were therefore the wrong ones, and
+the result was ids `513bf76d4d283260` (`512,273,253,6181,310` repeating) with `RANKS_AGREE=1`,
+`RANK_LOGITS_BITWISE=1` and a logit dump that differs from the reference at byte 1. Two ranks agreeing bit for
+bit on an answer that is wrong is precisely the trap of appendix 8, reproduced in new code and caught only because
+the gate compares against the single-machine reference instead of against the other rank. The fix packs each
+row's own half into a contiguous buffer, gathers that, and interleaves back: two `total/2` local copies per layer,
+4 KiB in size, against a ~22 µs collective.
+
+**3. The first collective moves out of the graph.** Addendum 19 measured the run's first collective at 17–93 ms
+against a 100 ms `poll_slice_ns` deadline and lost 3 of 15 runs to it. `--tp-warmup` (default 1) now performs one
+real 4 KiB collective *before the first graph*, with `poll_slice_ns` temporarily at `--tp-warmup-poll-ms`
+(default 500) and restored immediately after, so the 100 ms figure keeps its meaning as a dead-rail detector
+rather than becoming a warm-up cushion.
+
+| leg | in-graph `COMM_ALL max_us` | the warm-up's own cost |
+|:--|--:|--:|
+| warm-up on (11 two-rank runs) | 412 / 454 / 470 / 503 / 4,535 …, all below 100 ms | rank 0 36–675 µs, rank 1 7,434–54,355 µs |
+| warm-up off (7 two-rank runs) | 38,765 / 27,823 / 46,342 / 32,094 / 13,346 / 10,767 / 719–1,024 on the waiting rank | — |
+
+The warm-up's own 7–54 ms and the in-graph 10–46 ms are the same cost — the two boxes' skew after model loading —
+moved to a deadline that can absorb it. Eleven runs with it and seven without produced no abort against addendum
+19's 3 of 15, which is directional and not a rate: at a 20% baseline, seven runs is expected to miss roughly half
+the time. What the seven do show is that the first-call cost has not gone away — six of them still paid 10–46 ms
+on the first collective — it merely no longer sits inside the dead-rail window. `COMM_FAIL tag=… bytes=…
+polls_us=…` stays in place for the next occurrence. Warm-up default-on is a behaviour change; `--tp-warmup 0`
+reproduces the old path.
+
+**4. Why the step is still not faster: the slice's share (arithmetic, from the GGUF metadata).**
+`e3/scripts/r24_gguf_meta.py` reads the model's own hparams (`block_count=16`, `embedding_length=2048`,
+`head_count=16`, `head_count_kv=16`, `expert_count=64`, `expert_used_count=8`, `feed_forward_length=1024`,
+`n_vocab=50304`) and the per-token-per-layer MAC budget follows:
+
+| term | MAC | share |
+|:--|--:|--:|
+| QKV projection (2048x6144) | 12,582,912 | 18.7% |
+| attention output projection `wo` (2048x2048) | 4,194,304 | **6.2%** |
+| attention scores + weighted sum (2x16xctx x128, ctx=21) | 86,016 | 0.1% |
+| router gate (2048x64) | 131,072 | 0.2% |
+| 8 of 64 experts (3x2048x1024x8) | 50,331,648 | **74.8%** |
+| total | 67,326,000 | 100% |
+
+Attention as a block is **24.9%**; MoE is **75.0%**. Slicing `wo` can save at most 3.1% of a token, and with nine
+two-rank runs the distribution no longer overlaps the reference: 101.2–119.4 tok/s (p50 step 7.99–10.80 ms) against
+four single-machine runs at 126.0–129.8 (p50 7.620–7.677 ms) and a 126.2 `--tp-no-slice` control. The best TP run
+is below the worst reference run, so "at best level with the single machine" is no longer the honest reading —
+it is 5–21% slower. Slicing the whole attention block (column-parallel QKV, per-head attention, output-channel
+`wo`) tops out at 12.5% and needs two gathers per layer instead of one. Three quarters of the work is MoE, and a
+top-k weighted sum of experts is not something output-channel parallelism can keep bit-exact — that is R4's
+problem, not R3's.
+
+**4b. The cost is the tail, not the bytes — and that reorders the next step.** The gather halved the traffic and
+changed nothing measurable in wall clock: allgather runs landed at 104.3–119.4 tok/s, the masked-AllReduce runs
+(2x the bytes) at 101.2–114.9, an overlapping range on the same binary. The reason is in the per-call
+distribution: `COMM_STAT` p50 is 21–30 µs but p99 is 250–430 µs, and that tail is paid **16 times per token**.
+Summing `avg_us x calls` over the 16 layer tags (`e3/state/r24-comm-budget.txt`) puts the in-callback total at
+1.3–2.2 ms/token — against 0.34–0.40 ms/token if one prices every call at p50 — which is the same order as the
+1.1–2.5 ms/token the step actually lost. So the next lever is not "slice more" but "stop paying one serial round
+trip per layer": overlap the collective with compute, or shrink the tail. Slicing further before that would just
+add more 16x tails to the critical path. (The avg-based total also contains the first call, which carries five
+prompt tokens, so it is an upper bound on the per-token tail, not a budget line.)
+
+**5. The gate criteria are pinned.** R3's criterion was written as "ids within fp16 tolerance", which allowed a
+count ("9/16 tokens") to stand in for a verdict and made a near-tie flip indistinguishable from a broken slice.
+It is now: **(i)** the `--logits-out` dump byte-identical to the single-machine reference, **(ii)** every
+`TP_DEBUG` row reporting `ndiff=0`, **(iii)** both negative controls behaving — `--tp-no-comm` producing answers
+that differ from the reference *and from each other*, and `--tp-no-slice` reproducing the reference byte for byte.
+Token-by-token counts are retired as a criterion.
+
+**6. Still open.** (a) `libggml-hip` remains two binaries (`2bcee8809ad3b5c6` 83,676,560 B on A,
+`38fad2dda36a2d9e` 83,676,304 B on B, the same 256 B machine-bound delta), so moving TP onto the accelerator
+still has this prerequisite. (b) The step is not faster and will not be until the MoE side is sharded — and, per
+4b, until a per-layer collective stops costing a serial round trip. (c) The warm-up is a measured fix with a
+small sample, not a proven abort-rate cure: 11 warm-up runs and 7 without it produced no abort, but the first-call
+cost is still there (10–46 ms in 6 of those 7 runs), it just no longer sits inside the dead-rail window.

@@ -181,6 +181,103 @@ void allreduce_cb(struct ggml_tensor * dst, const struct ggml_tensor * a, int it
     account(comm, arg->idx, bytes, ggml_time_us() - t0);
 }
 
+// AllGather: this rank sends its own block and receives the peer's, so the wire
+// carries nbytes/world instead of nbytes. `a` holds `world` blocks of which only
+// this rank's own is read; the others are whatever the graph put there (zeros, for
+// the masked formulation) and are never sent.
+//
+// Layout, which cost a run to get wrong: `world` blocks are the *columns* of a
+// 2-D tensor (`ggml_concat(..., 0)` of an [n_local, n_tokens] slice), so a block
+// is one column range of every row, not one contiguous half of the buffer. The
+// transport moves contiguous bytes, so the own halves are packed row by row into
+// a scratch buffer, gathered, then interleaved back: dst row r = [rank 0's half of
+// row r | rank 1's half of row r], which is exactly what the masked sum produced.
+// The two local copies are nbytes/(2*world) each — 4 KiB per layer here, next to a
+// ~25 us collective.
+void allgather_cb(struct ggml_tensor * dst, const struct ggml_tensor * a, int ith, int nth,
+                  void * userdata) {
+    (void) nth;
+    if (ith != 0) {
+        return;
+    }
+    auto * arg = static_cast<ggml_comm_arg *>(userdata);
+    struct ggml_comm * comm = arg->comm;
+    const size_t total = ggml_nbytes(a);
+    if (total != ggml_nbytes(dst)) {
+        std::fprintf(stderr, "comm_op: allgather shape mismatch\n");
+        return;
+    }
+    if (a->type != GGML_TYPE_F32) {
+        std::fprintf(stderr, "comm_op: allgather wants f32, got %s\n", ggml_type_name(a->type));
+        return;
+    }
+    // The block layout is only meaningful when the transport has a peer, and
+    // tools/roce's allgather is the 2-rank algorithm (ops.h). Anything else is a
+    // local copy plus a line, never a silent half-gather.
+    const int world = (comm->rs != nullptr && comm->rs->size > 1) ? comm->rs->size : 1;
+    const int64_t row_width = a->ne[0];
+    if (world != 2 || total % 2 != 0 || row_width % 2 != 0 || row_width <= 0) {
+        static bool warned = false;
+        if (!warned) {
+            std::fprintf(stderr, "comm_op: allgather with world=%d total=%zu ne0=%lld: local copy only\n",
+                         world, total, (long long) row_width);
+            warned = true;
+        }
+        std::memcpy(dst->data, a->data, total);
+        account(comm, arg->idx, total, 0);
+        return;
+    }
+    const int64_t rows = (int64_t) (ggml_nelements(a) / row_width);
+    const size_t row_bytes = (size_t) row_width * sizeof(float);
+    const size_t half_row = row_bytes / 2;
+    const size_t half_bytes = total / 2;  // == rows * half_row
+    const int rank = comm->rs->rank;
+    const int64_t t0 = ggml_time_us();
+
+    if (!comm->active) {
+        // no_comm negative control: the padded tensor (own block + zeros) is the
+        // answer and must be wrong. Same as the AllReduce path.
+        std::memcpy(dst->data, a->data, total);
+        account(comm, arg->idx, half_bytes, ggml_time_us() - t0);
+        return;
+    }
+
+    // Scratch lives across calls: graph nodes run in order on one thread
+    // (n_tasks=1 by construction, see the header), so one buffer is enough.
+    static std::vector<uint8_t> packed_in, packed_out;
+    if (packed_in.size() < half_bytes) {
+        packed_in.resize(half_bytes);
+        packed_out.resize(2 * half_bytes);
+    }
+    const auto * src = static_cast<const uint8_t *>(a->data);
+    for (int64_t r = 0; r < rows; ++r) {
+        std::memcpy(packed_in.data() + (size_t) r * half_row,
+                    src + (size_t) r * row_bytes + (size_t) rank * half_row, half_row);
+    }
+    try {
+        roce::allgather(*comm->rs, packed_in.data(), half_bytes, packed_out.data());
+    } catch (const std::exception & e) {
+        // Same reasoning as allreduce_cb: name the node before the abort.
+        const int tidx = arg->idx;
+        const char * tag = (tidx >= 0 && static_cast<size_t>(tidx) < comm->stats.size())
+                               ? comm->stats[tidx].tag : "?";
+        std::fprintf(stderr, "COMM_FAIL tag=%s bytes=%zu polls_us=%lld what=%s\n",
+                     tag, half_bytes, (long long) (ggml_time_us() - t0), e.what());
+        std::fflush(stderr);
+        throw;
+    }
+    auto * d = static_cast<uint8_t *>(dst->data);
+    for (int64_t r = 0; r < rows; ++r) {
+        // world == 2 (checked above): rank 0's half goes left, rank 1's goes right,
+        // which is the sum the masked formulation produced (x + 0 == x).
+        std::memcpy(d + (size_t) r * row_bytes,
+                    packed_out.data() + (size_t) r * half_row, half_row);
+        std::memcpy(d + (size_t) r * row_bytes + half_row,
+                    packed_out.data() + half_bytes + (size_t) r * half_row, half_row);
+    }
+    account(comm, arg->idx, half_bytes, ggml_time_us() - t0);
+}
+
 void alltoallv_cb(struct ggml_tensor * dst, const struct ggml_tensor * a,
                   const struct ggml_tensor * b, int ith, int nth, void * userdata) {
     (void) nth;
@@ -232,6 +329,18 @@ struct ggml_tensor * ggml_comm_allreduce_tagged(struct ggml_context * ctx, struc
 struct ggml_tensor * ggml_comm_allreduce(struct ggml_context * ctx, struct ggml_tensor * a,
                                          struct ggml_comm * comm) {
     return ggml_comm_allreduce_tagged(ctx, a, comm, "allreduce");
+}
+
+struct ggml_tensor * ggml_comm_allgather_tagged(struct ggml_context * ctx, struct ggml_tensor * a,
+                                                struct ggml_comm * comm, const char * tag) {
+    auto arg = std::make_unique<ggml_comm_arg>();
+    arg->comm = comm;
+    arg->idx = comm->stat_index(tag);
+    comm->args.push_back(std::move(arg));
+    struct ggml_tensor * y = ggml_map_custom1(ctx, a, allgather_cb, /*n_tasks=*/1,
+                                              comm->args.back().get());
+    ggml_set_name(y, tag);
+    return y;
 }
 
 struct ggml_tensor * ggml_comm_alltoallv_i64(struct ggml_context * ctx, struct ggml_tensor * snd,

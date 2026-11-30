@@ -7,6 +7,33 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **真 AllGather 取代「掩码 AllReduce」**：`tools/runner/comm_op.{h,cpp}` 新增 `ggml_comm_allgather_tagged()`——
+  线上只走本 rank 的那块（`nbytes/world`），对方的块回来，结果是按 rank 顺序的拼接，与掩码求和**同一个张量、一半的字节**。
+  `--tp-comm auto|allreduce|allgather`（`auto` 跟切分轴，所以 `--tp-split output` 现在就是"输出通道 + gather"）；
+  新增 `--tp-warmup N`（默认 1）与 `--tp-warmup-poll-ms N`（默认 500）。**fork 一行没动**：两端仍链 `libllama d9aa537649f19ccc`，
+  下面的差异全部在 runner 侧。同一二进制、同一张图实测：`COMM_OPS` 由 256 次 / **2,621,440 B** 变成 256 次 / **1,310,720 B**，
+  集合算子 p50 21–25 µs，ids `48ed5e045be53d2f`、logits 3,219,456 B 与单机参考**逐字节相同**，`TP_DEBUG` 256 行仍全 `ndiff=0`。
+- **进图前的暖机**：round 23 的 3/15 abort（首次集合算子 17–93 ms vs 100 ms 判死阈值）现在在**图外**付掉——
+  一次 4 KiB 真集合算子，只在那一次把 deadline 放宽到 500 ms，做完立刻恢复 100 ms（坏 rail 判据不变）。
+  暖机开 **11 次**两机运行：图内 `COMM_ALL max_us` 全在 100 ms 以下（412/454/470/503/4,535…），暖机自身
+  rank0 36–675 µs、rank1 7,434–54,355 µs；暖机关 **7 次**：图内首发 6/7 次在 **10,767–46,342 µs**（一次 719/1,024）。
+  11 次与 7 次都没 abort，但 20% 的基线在 7 次里本来就有一半概率不撞 → 只能说"首发代价被搬出了判死窗口"，不能说"abort 率降到 0"。
+- **判据钉死**：R3 的验收从"ids 在 fp16 容差内（9/16 还算 10/16）"改成三条硬口径——`--logits-out` 与单机参考**逐字节相同**、
+  `TP_DEBUG` 每行 `ndiff=0`、两条负向对照（`--tp-no-comm` 与参考及彼此都不同、`--tp-no-slice` 与参考逐字节相同）。口径写进 ADR-0018 附录 20。
+- **代价是"往返次数 × 长尾"，不是字节数**：`COMM_STAT` 每次调用 p50 21–30 µs、**p99 250–430 µs**；
+  按 p50 算每 token 16 次只有 0.34–0.40 ms，但把 16 个 tag 的 `avg_us × calls` 汇总（除以 15 步）是 **1.3–2.2 ms/token**，
+  与实测丢掉的 1.1–2.5 ms/token 同量级（`e3/state/r24-comm-budget.txt`）。这也解释了为什么**字节减半没有任何墙钟收益**：
+  allgather 6 次 104.3–119.4 tok/s vs 掩码 3 次 101.2–114.9，区间重叠。下一步因此不是"再切多点"，而是让集合算子不再每层占一次串行往返。
+- **为什么步长还是没变快（算术 + 分布）**：`e3/scripts/r24_gguf_meta.py` 读 olMoE 自己的元数据（`block_count=16`、
+  `embedding_length=2048`、`head_count=16`、`head_count_kv=16`、`expert_count=64`、`expert_used_count=8`、`feed_forward_length=1024`），
+  每 token 每层算账：QKV 12.58M MAC（18.7%）、`wo` 4.19M（**6.2%**）、注意力打分 0.09M、路由 0.13M、8/64 个专家 50.33M（**74.8%**）→
+  注意力整块 **24.9%**、MoE **75.0%**。切 `wo` 上限 3.1%（0.24 ms/token），抵不过 1.3–2.2 ms 的集合开销；
+  实测两端 **9 次** TP 运行 101.2–119.4 tok/s（p50 7.99–10.80 ms）对 **4 次**单机参考 126.0–129.8（p50 7.620–7.677）——
+  **最好的一次 TP 仍低于最差的一次参考**，即 −5% 到 −21%，不再写"持平"。速度的 3/4 在 MoE 上，属 R4。
+- **一条自己的负结果**：第一版 AllGather 把 rank 块当成"缓冲区的连续一半"（实际是**每行的列段**），
+  结果 ids `513bf76d4d283260`、logits 与参考从第 1 字节就不同，而 `RANKS_AGREE=1`/`RANK_LOGITS_BITWISE=1` ——
+  两 rank 逐位一致却是错的，正是 ADR-0018 附录 8 那个坑在新代码里的复现；只有"与单机参考逐字节比"能抓住它。
+  `e3/artifacts/r24-gates.md`
 - **切分轴决定 ids 能不能活下来**：`llama_tp_configure()` 增加 `mode`，`wo` 有两条 head 形状的轴，二者**不数值等价**。
   mode 1（`--tp-split output`）按 **hidden 维的 head** 切输出通道：每个输出通道由一个 rank 用全部 n 个输入、
   同一份权重、同一个 kernel 算完整点积，所以**没有任何点积被重新结合**；集合算子用「掩码 AllReduce」表达 AllGather

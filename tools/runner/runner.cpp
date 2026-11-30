@@ -88,6 +88,21 @@ struct Args {
     // unsliced path, so "is the pipe innocent" gets its own run instead of being
     // inferred from a difference that also contains the split.
     bool tp_no_slice = false;
+    // Which collective makes the slice whole.
+    //   auto      -> follows the split axis: output channels are gathered, input
+    //                rows are summed. This is the graph's intake, not a knob.
+    //   allreduce -> round 23's formulation: a masked vector summed over ranks.
+    //                Sends the full tensor (8,192 B per layer here); kept so the
+    //                byte accounting and the numbers can be compared on one binary.
+    //   allgather -> real gather: own block on the wire, half the bytes.
+    std::string tp_comm = "auto";
+    // Pay the first collective's cost before the graph instead of inside it. The
+    // first call after model load measured 17-93 ms (round 23) against a 100 ms
+    // dead-rail deadline, and 3 of 15 two-rank runs aborted on it. The warm-up is
+    // a real collective under its own wide deadline; the strict deadline is
+    // restored afterwards, so it keeps its meaning as a bad-rail detector.
+    int tp_warmup = 1;
+    int tp_warmup_poll_ms = 500;
 };
 
 void usage(const char * argv0) {
@@ -122,6 +137,11 @@ void usage(const char * argv0) {
         "  --tp-split input|output  split axis: input-head rows (AllReduce, not\n"
         "                      bit-exact) or output channels (AllGather, bit-exact)\n"
         "  --tp-no-slice       transport up, graph unsliced: plumbing control\n"
+        "  --tp-comm auto|allreduce|allgather\n"
+        "                      how the slice is made whole (default auto: output\n"
+        "                      channels gather, input rows sum)\n"
+        "  --tp-warmup N       0 disables the pre-graph warm-up collective (default 1)\n"
+        "  --tp-warmup-poll-ms N  deadline for the warm-up only (default 500)\n"
         "  -h, --help\n"
         "\n"
         "stdout: 'IDS: a,b,c' then 'TEXT_SHA256: <hex of the generation>'.\n",
@@ -185,6 +205,18 @@ Args parse(int argc, char ** argv) {
             }
         }
         else if (k == "--tp-no-slice") { a.tp_no_slice = true; }
+        else if (k == "--tp-comm" && need_value(i, argc, argv[0])) {
+            a.tp_comm = next();
+            if (a.tp_comm != "auto" && a.tp_comm != "allreduce" && a.tp_comm != "allgather") {
+                std::fprintf(stderr, "%s: --tp-comm wants auto, allreduce or allgather, got %s\n",
+                             argv[0], a.tp_comm.c_str());
+                a.show_help = true;
+            }
+        }
+        else if (k == "--tp-warmup" && need_value(i, argc, argv[0])) { a.tp_warmup = std::stoi(next()); }
+        else if (k == "--tp-warmup-poll-ms" && need_value(i, argc, argv[0])) {
+            a.tp_warmup_poll_ms = std::stoi(next());
+        }
         else if (k == "-h" || k == "--help") { a.show_help = true; }
         else {
             std::fprintf(stderr, "%s: unknown option %s\n", argv[0], k.c_str());
@@ -247,8 +279,18 @@ bool write_file(const std::string & path, const void * data, size_t n) {
 // same graph — see ggml_comm in comm_op.h.
 ggml_comm g_comm;
 
-ggml_tensor * tp_allreduce(ggml_context * ctx, ggml_tensor * a, const char * tag, void * user) {
-    return ggml_comm_allreduce_tagged(ctx, a, static_cast<ggml_comm *>(user), tag);
+// Which collective the hook runs, fixed once from --tp-comm before the graph is
+// built. The hook signature carries the tensor and the tag, not the args, and both
+// ranks run the same command line, so one global is enough — and it keeps the
+// libllama side ignorant of the transport's internals (ADR-0018 §0.5).
+bool g_tp_gather = true;
+
+ggml_tensor * tp_collective(ggml_context * ctx, ggml_tensor * a, const char * tag, void * user) {
+    ggml_comm * comm = static_cast<ggml_comm *>(user);
+    if (!g_tp_gather) {
+        return ggml_comm_allreduce_tagged(ctx, a, comm, tag);
+    }
+    return ggml_comm_allgather_tagged(ctx, a, comm, tag);
 }
 
 int64_t env_i64(const char * name, int64_t def) {
@@ -321,16 +363,24 @@ int main(int argc, char ** argv) {
         if (g_comm.slow_us > 0 && g_comm.slow_out_us <= g_comm.slow_us) {
             g_comm.slow_out_us = g_comm.slow_us + 1;
         }
+        // Which collective makes the slice whole, fixed before anything prints it.
+        // auto follows the split axis: output channels are gathered (bit-exact),
+        // input rows are summed (re-associates every dot product).
+        g_tp_gather = (a.tp_comm == "allgather")
+                      || (a.tp_comm == "auto" && a.tp_split == "output");
+        const char * hooks =
+            a.tp_no_slice ? "unsliced-plumbing-control"
+            : (a.tp_split == "output"
+                   ? (g_tp_gather ? "output-slice+gather" : "output-slice+masked-allreduce")
+                   : (g_tp_gather ? "input-slice+gather-MISMATCH" : "input-slice+allreduce"));
         std::printf("TP_INFO world=%d rank=%d role=%s rails_up=%d staging_mib=%zu "
                     "poll_slice_us=%llu no_comm=%d hooks=%s\n",
                     a.tp_world, a.tp_rank, a.tp_role.c_str(), rs.rails_up(),
                     rs.buf_len >> 20, (unsigned long long) (rs.poll_slice_ns / 1000ull),
-                    a.tp_no_comm ? 1 : 0,
-                    a.tp_no_slice ? "unsliced-plumbing-control"
-                                  : (a.tp_split == "output" ? "output-slice+allgather"
-                                                            : "input-slice+allreduce"));
-        std::printf("TP_SPLIT axis=%s no_slice=%d\n", a.tp_split.c_str(),
-                    a.tp_no_slice ? 1 : 0);
+                    a.tp_no_comm ? 1 : 0, hooks);
+        std::printf("TP_SPLIT axis=%s no_slice=%d comm=%s gather=%d warmup=%d\n",
+                    a.tp_split.c_str(), a.tp_no_slice ? 1 : 0, a.tp_comm.c_str(),
+                    g_tp_gather ? 1 : 0, a.tp_warmup);
     }
 
     llama_backend_init();
@@ -369,8 +419,44 @@ int main(int argc, char ** argv) {
     const int tp_cfg_world = a.tp_no_slice ? 1 : a.tp_world;
     const int tp_cfg_mode = (a.tp_split == "output") ? 1 : 0;
     llama_tp_configure(tp_cfg_world, a.tp_rank, a.tp_no_comm, tp_cfg_mode,
-                       tp_on ? tp_allreduce : nullptr,
+                       tp_on ? tp_collective : nullptr,
                        tp_on ? &g_comm : nullptr);
+
+    // ── R3: warm-up collective, before the first graph ────────────────────────
+    // The first collective of a run pays the peer skew that model loading left
+    // behind plus first-touch faults on the freshly allocated graph buffers. Round
+    // 23 measured that first call at 17-93 ms inside the graph, against the 100 ms
+    // dead-rail deadline, and 3 of 15 two-rank runs died on it ("completion timeout
+    // on rail enp101s0d1"). Paying it here, under a wide deadline, leaves the
+    // strict deadline in charge of what it was built for (a rail that is really
+    // gone). Payload = one rank's half of a layer's slice, i.e. the real size.
+    if (tp_on && a.tp_warmup > 0 && !a.tp_no_comm && !a.tp_no_slice) {
+        const size_t warm_in = 4096;
+        std::vector<uint8_t> win(warm_in, 0), wout(warm_in * (size_t) a.tp_world, 0);
+        const uint64_t saved_poll = rs.poll_slice_ns;
+        rs.poll_slice_ns = (uint64_t) a.tp_warmup_poll_ms * 1000000ull;
+        const int64_t t0 = ggml_time_us();
+        int warm_rc = 0;
+        std::string warm_err;
+        try {
+            roce::allgather(rs, win.data(), warm_in, wout.data());
+        } catch (const std::exception & e) {
+            warm_rc = 1;
+            warm_err = e.what();
+        }
+        const int64_t warm_us = ggml_time_us() - t0;
+        rs.poll_slice_ns = saved_poll;
+        std::printf("COMM_WARM kind=allgather bytes=%zu us=%lld rc=%d poll_ms=%d back_to_ms=%llu\n",
+                    warm_in, (long long) warm_us, warm_rc, a.tp_warmup_poll_ms,
+                    (unsigned long long) (saved_poll / 1000000ull));
+        if (!warm_err.empty()) {
+            std::printf("COMM_WARM_FAIL what=%s\n", warm_err.c_str());
+        }
+        std::fflush(stdout);
+    } else if (tp_on) {
+        std::printf("COMM_WARM skipped=%s\n",
+                    a.tp_no_comm ? "no_comm" : (a.tp_no_slice ? "no_slice" : "disabled"));
+    }
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
