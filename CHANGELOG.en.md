@@ -7,6 +7,31 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- `e3/scripts/r14_put.py` / `r14_g10_verify.sh`: a transfer tool that moves the sharded model and
+  **reconciles it on arrival** (SFTP, writes `.incoming-<name>` then renames atomically, skips a remote
+  file that is already complete). It closes G10's missing **UD-IQ3_XXS**: 4 shards, 83,626,438,426 B,
+  every shard's sha256 equal to the source-side downloader manifest (`.done`), per-shard E0 gate
+  **4/4 PASS**, and a tensor ledger of 1210+13+1 = **1224 = `split.tensors.count`** (`qwen4exp`,
+  `file_type=23`, `split.count=4`). Byte arithmetic cross-check: the source directory with its four
+  71-byte `.done` files is 83,626,438,710 B, the four arrived shards are 83,626,438,426 B, exactly 284 B
+  apart. Measured 125.2–126.8 MB/s (≈1 Gb/s, and **not** a rail: the rails only join the two 395 boxes,
+  the Windows side is not on them).
+- `e3/scripts/r14_rpc_base.sh` / `r14_rpc_probe_build.sh` / `r14_rpc_bw.cpp`: G7's protocol-layer
+  baseline. A scratch tree from `git archive HEAD` (no worktree entry, deployed tree untouched) builds
+  only `ggml-rpc-server`, and a small probe linking the same tree times one synchronous
+  `tensor_set`/`tensor_get` per size. First measurement of **the RPC protocol itself**: 1 MiB RDMA
+  SET/GET 341/375 µs (3.07/2.80 GB/s = 24.6/22.4 Gb/s, about **9 %** above round 10's raw 26.89 Gb/s),
+  TCP GET 1 MiB 734 µs (1.43 GB/s), `data_ok=1` at every size up to 8 MiB. Two reading rules that must
+  travel with the numbers: **a "clean" build is not a TCP build** (HEAD's transport already
+  auto-negotiates RDMA; TCP needs `GGML_RPC_NO_RDMA=1` and the server then logs
+  `peer does not support RDMA, continuing with TCP`), and **a TCP `SET` is not a bandwidth number**
+  (1 MiB in 53 µs = 19.8 GB/s is above the 40 GbE port's limit, so the call returns once the bytes are
+  in the socket buffer); only the TCP `GET` column is an honest round trip.
+- `e3/artifacts/r14-gates.md`: every number and its measuring convention this round — R1
+  (`eee3ff50…4b85`, byte-identical to rounds 10 and 13), R2 graph (`Z_FNV64 1fcce799edeede7a`,
+  relative error `1.09441352e-07`, `PASS`), five-size D2H/H2D (1 MiB 35 µs / 29.96 GB/s), the G10
+  transfer and four-shard gate, the G7 protocol-layer table, the fourth removable-disk inventory, the
+  full Windows-side `.gguf` list showing G12's missing shard, and the entry conditions for R3/R4.
 - `e3/scripts/r13_memlock.c`: a probe for the locked-memory budget in three shapes (`mlock`, back-to-back
   `ibv_reg_mr`, and one buffer per rail), with raw logs in `e3/state/r13-memlock-*.txt`. It closes
   `STATE.md` precondition 5: **the cap is cumulative `RLIMIT_MEMLOCK`**, which is 8 MiB for non-root on

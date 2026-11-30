@@ -7,6 +7,26 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- `e3/scripts/r14_put.py` / `r14_g10_verify.sh`：把 83.6 GB 的分片模型搬过去并**当场对账**的传输器
+  （SFTP，先写 `.incoming-<name>` 再原子改名，远端已完整的文件直接跳过）。用它补齐 G10 缺的
+  **UD-IQ3_XXS**：4 片 83,626,438,426 B，逐片 sha256 与源侧下载清单（`.done`）**四片全等**，
+  逐片 E0 闸门 **4/4 PASS**，张量账 1210+13+1 = **1224 = `split.tensors.count`**（`qwen4exp`、
+  `file_type=23`、`split.count=4`）。字节算术交叉验证：源目录含 4 个 71 B 的 `.done` 共
+  83,626,438,710 B，到达 4 片 83,626,438,426 B，差恰好 284 B。实测 125.2–126.8 MB/s（≈1 Gb/s，
+  **不是 rail**：rail 只在两台 395 之间，Windows 不在这条链上）。
+- `e3/scripts/r14_rpc_base.sh` / `r14_rpc_probe_build.sh` / `r14_rpc_bw.cpp`：G7 的"协议层"基线。
+  用 `git archive HEAD` 开一棵 scratch 树（不建 worktree、不动部署树）只编 `ggml-rpc-server`，
+  再链同一棵树的小探针逐尺寸计一次同步 `tensor_set`/`tensor_get`。第一次测到
+  **RPC 协议本身**：1 MiB RDMA SET/GET = 341/375 µs（3.07/2.80 GB/s = 24.6/22.4 Gb/s，
+  比 round 10 裸 RDMA 26.89 Gb/s 只贵约 **9%**），TCP GET 1 MiB = 734 µs（1.43 GB/s），
+  8 MiB 内 `data_ok=1` 全过。两条必须记住的口径：**"干净构建"不等于 TCP**（HEAD 的 transport
+  本来就会自协商 RDMA，要 TCP 得 `GGML_RPC_NO_RDMA=1`，服务端会打
+  `peer does not support RDMA, continuing with TCP`）；**TCP 的 SET 不是带宽数**（1 MiB 53 µs
+  = 19.8 GB/s 超过 40GbE 物理上限，是写进内核缓冲就返回），TCP 列只有 GET 是诚实往返。
+- `e3/artifacts/r14-gates.md`：本轮全部数字与口径——R1（`eee3ff50…4b85`，与 round 10/13
+  逐字节相同）、R2 graph（`Z_FNV64 1fcce799edeede7a`、相对误差 `1.09441352e-07`、`PASS`）、
+  D2H/H2D 五档（1 MiB 35 µs / 29.96 GB/s）、G10 传输与四片闸门、G7 协议层表、固态第 4 次盘点、
+  G12 缺片的 Windows 侧全量清单，以及 R3/R4 下一轮的前置条件。
 - `e3/scripts/r13_memlock.c`：量锁页预算的探针（`mlock` / 连续 `ibv_reg_mr` / 两 rail 各一块三种形状），
   配 `e3/state/r13-memlock-*.txt` 的原始日志。它把 STATE §9.8 前置 ⑤ 结掉：**上限是累计
   `RLIMIT_MEMLOCK`**，395-A 非 root 为 8 MiB（`mlock` 8 MiB 成功、9 MiB `ENOMEM`；1 MiB MR 第 8 个失败；

@@ -519,4 +519,63 @@ that process was non-root (as root, 64 MiB of MRs succeeds here). The honest sta
 budget is 8 MiB *cumulative*, and rails × slots can eat it"; why that particular 3 MiB run failed is
 still unexplained (the process likely held other locked pages).
 
+## Addendum 10 — a "clean" build is not TCP, and the RPC protocol layer costs ~9 % (2026-11-30, round 14)
+
+G7 — "the RPC/TCP baseline exists" — was still open after round 10, because the deployed `build-k1`
+carries the tensor-hash observation patch (~4 s and ~1 GB/s of hashing per leg) and the self-built
+multirail transport, so no number taken from it can be called a baseline.
+
+**1. What was built.** A scratch tree from `git archive HEAD` (no `git worktree` entry, no edit to the
+deployed tree, so the byte-gate binaries and the rollback copies are untouched), configured CPU-only and
+built for the single target `ggml-rpc-server`; a ~90-line probe links the same tree's `libggml-rpc` and
+times one synchronous `ggml_backend_tensor_set` / `get` per size. Scripts `e3/scripts/r14_rpc_base.sh`,
+`r14_rpc_probe_build.sh`, `r14_rpc_bw.cpp`; logs `e3/state/r14-rpc-*.txt`, `e3/state/r14-g7-*.txt`.
+
+**2. A "clean" build is not a TCP build.** The first probe run — no environment variables — printed
+`RDMA probed: dev=… gid=3 RoCEv2 qpn=4439` and `RDMA activated: … mtu=1024 rx_depth=24`. HEAD's
+transport already auto-negotiates RDMA (chunk 256 KiB, receive ring 24), so "pristine upstream = TCP"
+would have been an unlabelled measurement. Forcing TCP takes `GGML_RPC_NO_RDMA=1`, and the server then
+logs `[update_caps] peer does not support RDMA, continuing with TCP`. Any future "TCP baseline" must
+show that line in its evidence.
+
+**3. Measured (one rail, server on host-a, client on host-b; best of 5 after one warmup).**
+
+| size | RDMA SET | RDMA GET | RDMA SET/GET GB/s | TCP SET | TCP GET | TCP GET GB/s |
+|--:|--:|--:|--:|--:|--:|--:|
+| 64 KiB | 34.5 µs | 42.3 µs | 1.90 / 1.55 | 16.4 µs | 72.7 µs | 0.90 |
+| 256 KiB | 94.7 µs | 110.3 µs | 2.77 / 2.38 | 34.3 µs | 202.8 µs | 1.29 |
+| 1 MiB | 341.2 µs | 374.7 µs | 3.07 / 2.80 | 53.0 µs | 733.6 µs | 1.43 |
+| 4 MiB | 1333.9 µs | 1434.2 µs | 3.14 / 2.92 | 186.4 µs | 2995.7 µs | 1.40 |
+| 8 MiB | 2704.7 µs | 3323.0 µs | 3.10 / 2.52 | 1607.9 µs | 4512.5 µs | 1.86 |
+
+`data_ok=1` at every size and both transports, `PROBE_DONE bad=0`.
+
+**4. How to read it.**
+
+- **A TCP `SET` is not a bandwidth number.** 1 MiB in 53 µs is 19.8 GB/s, above what the 40 GbE port can
+  carry, so the call must return once the bytes sit in the kernel socket buffer; the real delivery shows
+  up as back-pressure on the next call. Only the TCP `GET` column is an honest round trip
+  (1.43 GB/s ≈ 11.4 Gb/s at 1 MiB).
+- **The RDMA leg carries completions in both directions**, so both columns are usable: 1 MiB gives
+  3.07 / 2.80 GB/s = 24.6 / 22.4 Gb/s against round 10's raw 26.89 Gb/s at the same size — the RPC
+  protocol layer costs about **9 %** at 1 MiB. The serializer is not the bottleneck; the link and the
+  x4 PCIe uplink are.
+- **The transport criterion is unaffected.** §"Addendum 6" compares raw legs (bare socket vs RDMA);
+  this table is the protocol layer and is context, not a gate. The gap between the two is the price of
+  the protocol: 15.24 Gb/s bare TCP versus 11.4 Gb/s through the RPC serializer with 256 KiB chunks and
+  a single-threaded read loop.
+
+**5. Striping is still source-only, and that is deliberate.** The default flipped in the source in round
+10 (Addendum 6) but the deployed pair still runs the old default. Deploying it means rebuilding
+`libggml-rpc` on both boxes *and* re-running the byte gate of round 8/9 (30 legs, per-block digests);
+shipping a behaviour change without its byte gate would leave the only lossless evidence we have
+describing binaries that no longer exist. Round 14 spent its time on G10 and G7 instead. The exact
+remaining steps are in `e3/artifacts/r14-gates.md` §8.
+
+**6. Planning fact this round established (transport, not model).** The 78 GiB model transfer could not
+use a rail: the rails are point-to-point between host-a and host-b, and the Windows box that holds the
+file is not on them. The transfer ran over the SSH/LAN side at a measured 125–127 MB/s (≈1 Gb/s), i.e.
+~11 minutes for 83.6 GB. Any future "ship a model and use the rails" plan has to bring the source onto
+one of the two boxes first.
+
 
