@@ -81,6 +81,18 @@ v4 (round 29) adds the second split, and it is the one the arithmetic points at:
          cache, the amax rescale path — because a silently wrong answer is worse
          than an unsliced layer.
 
+v5 (round 30) adds the measuring stick the MoE split was missing:
+
+   probe  With TP_DEBUG=1, build_moe_ffn() now also recomputes the *same* layer
+          with the full expert matrices (one extra FFN per layer, debug legs only)
+          and reports |collective(halves) - full| per layer at execution time, as
+          `TP_MOE_DIFF blk=… ndiff=… max_abs=… scale=… rel=…`. Round 29 could only
+          report the end-to-end gap (rel=2.440e-02) and had to leave open whether
+          it was created inside a layer by the re-associated down projection or
+          amplified across 16 layers by the router; this is the number that
+          separates the two. The attention probe (TP_DIFF) is the same op, so the
+          two axes are now measured with one instrument and one print format.
+
 Why a hook instead of calling the transport here: libllama must not depend on
 tools/roce (ADR-0018 §0.5: the transport is the runner's). The graph asks for a
 collective; the process supplies one. With world == 1, or no hook, the call is
@@ -116,6 +128,7 @@ MARK_GRAPH = "build_attn_out_tp"
 MARK_V2 = "E3 R3 v2"
 MARK_V3 = "E3 R3 v3"
 MARK_V4 = "E3 R4 v4"
+MARK_V5 = "E3 R5 v5"
 MARK_STRIDE = "int                       stride,"
 MARK_MOE_ARG = "int                       moe,"
 
@@ -294,8 +307,13 @@ static const char * llama_tp_tag_moe(int il) {
 // this op reports |collective(slice) - full| per layer, at execution time, on the
 // CPU. "Ids match" alone cannot say whether the split is right or the two ranks
 // are merely equally wrong (ADR-0018 appendix 8); this is the number instead.
+//
+// v5: `kind` labels the line. The expert FFN path reuses this op verbatim
+// (TP_MOE_DIFF), so both split axes are measured by one instrument and the two
+// reports cannot drift apart in what they compute.
 struct llama_tp_probe {
-    int il = 0;
+    int          il   = 0;
+    const char * kind = "TP_DIFF";
 };
 
 static std::vector<std::unique_ptr<llama_tp_probe>> g_tp_probes;
@@ -309,7 +327,7 @@ static void llama_tp_diff_cb(struct ggml_tensor * dst, const struct ggml_tensor 
     const auto * pr = static_cast<const llama_tp_probe *>(userdata);
     std::memcpy(dst->data, a->data, ggml_nbytes(a));
     if (a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32) {
-        std::printf("TP_DIFF blk=%d SKIP types %s/%s\n", pr->il,
+        std::printf("%s blk=%d SKIP types %s/%s\n", pr->kind, pr->il,
                     ggml_type_name(a->type), ggml_type_name(b->type));
         return;
     }
@@ -326,18 +344,26 @@ static void llama_tp_diff_cb(struct ggml_tensor * dst, const struct ggml_tensor 
         const double v = std::fabs((double) pb[i]);
         if (v > amax) amax = v;
     }
-    std::printf("TP_DIFF blk=%d n=%zu ndiff=%zu max_abs=%.6e scale=%.4f rel=%.3e\n",
-                pr->il, n, ndiff, max_abs, amax, amax > 0.0 ? max_abs / amax : 0.0);
+    std::printf("%s blk=%d n=%zu ndiff=%zu max_abs=%.6e scale=%.4f rel=%.3e\n",
+                pr->kind, pr->il, n, ndiff, max_abs, amax, amax > 0.0 ? max_abs / amax : 0.0);
+}
+
+static struct ggml_tensor * llama_tp_probe_kind(struct ggml_context * ctx,
+                                                struct ggml_tensor * total,
+                                                struct ggml_tensor * full,
+                                                int il, const char * kind) {
+    g_tp_probes.emplace_back(new llama_tp_probe());
+    g_tp_probes.back()->il   = il;
+    g_tp_probes.back()->kind = kind;
+    return ggml_map_custom2(ctx, total, full, llama_tp_diff_cb, /*n_tasks=*/1,
+                            g_tp_probes.back().get());
 }
 
 static struct ggml_tensor * llama_tp_probe_tensor(struct ggml_context * ctx,
                                                   struct ggml_tensor * total,
                                                   struct ggml_tensor * full,
                                                   int il) {
-    g_tp_probes.emplace_back(new llama_tp_probe());
-    g_tp_probes.back()->il = il;
-    return ggml_map_custom2(ctx, total, full, llama_tp_diff_cb, /*n_tasks=*/1,
-                            g_tp_probes.back().get());
+    return llama_tp_probe_kind(ctx, total, full, il, "TP_DIFF");
 }
 '''
 
@@ -487,6 +513,14 @@ MOE_ANCHOR_DOWN = ("        ggml_tensor * experts = build_lora_mm_id(down_exps, 
                    " // [n_embd, n_expert_used, n_tokens]\n")
 MOE_ANCHOR_OUT = '    cb(moe_out, "ffn_moe_out", il);\n'
 
+# v5 anchors: the tensor the expert GEMMs consume, and the slot-aggregation
+# epilogue (so the probe can repeat it for the unsliced result).
+MOE_ANCHOR_EXPERTS = "    ggml_tensor * experts = cache.slots == nullptr ?\n"
+MOE_ANCHOR_AGG = ("    if (n_expert_used_il == 1) {\n"
+                  "        // avoid returning a non-contiguous tensor\n"
+                  "        moe_out = ggml_cont(ctx0, moe_out);\n"
+                  "    }\n")
+
 MOE_INPUT = r'''    // ─── E3 R4 v4: split the expert FFN's intermediate dimension ─────────────
     // R3 split the attention output projection, 6.2% of a layer's MAC (round 24
     // arithmetic); the MoE block is 75.0%. Cutting n_ff puts half of the expert
@@ -564,6 +598,56 @@ MOE_OUT = r'''    // E3 R4 v4: complete the expert FFN. Each rank summed only it
         ++g_tp_moe_skipped;
     }
 '''
+MOE_PROBE_IN = r'''    // E3 R5 v5: the expert GEMMs' input, kept for the debug probe below (which
+    // recomputes this layer unsliced and compares). Recording a pointer cannot
+    // change the real path; nothing reads it unless TP_DEBUG is on.
+    ggml_tensor * tp_ffn_in = cur;
+'''
+
+MOE_SUM_SLOTS = r'''    // E3 R5 v5: the slot aggregation above, as a reusable lambda, so the debug
+    // probe can sum the unsliced result the same way instead of growing a second
+    // copy of that loop. Not called unless TP_DEBUG is on.
+    auto tp_sum_slots = [&](ggml_tensor * tp_ex) {
+        ggml_tensor * tp_sum = ggml_view_2d(ctx0, tp_ex, n_embd, n_tokens, tp_ex->nb[2], 0);
+        for (uint32_t i = 1; i < n_expert_used_il; ++i) {
+            tp_sum = ggml_add(ctx0, tp_sum,
+                              ggml_view_2d(ctx0, tp_ex, n_embd, n_tokens, tp_ex->nb[2],
+                                           i * tp_ex->nb[1]));
+        }
+        if (n_expert_used_il == 1) {
+            tp_sum = ggml_cont(ctx0, tp_sum);
+        }
+        return tp_sum;
+    };
+'''
+
+MOE_PROBE_OUT = r'''    // E3 R5 v5: the in-layer measuring stick for the expert path. Round 29 could
+    // only report the end-to-end gap (rel 2.44e-02) and had to leave open whether
+    // the split creates it inside a layer or the router amplifies it across 16.
+    // This recomputes the same layer with the full expert matrices, in the same
+    // graph and with the same router ids/weights, and reports
+    // |collective(halves) - full| per layer at execution time (TP_MOE_DIFF).
+    // One extra FFN per layer: a measurement leg, not a mode for production.
+    if (tp_moe && g_tp.debug) {
+        const bool tp_saved = tp_moe;
+        tp_moe = false;   // build_experts() reads this flag: false = full matrices
+        ggml_tensor * tp_full_experts = build_experts(tp_ffn_in, selected_experts, nullptr, true);
+        tp_moe = tp_saved;
+        if (down_exps_b) {
+            tp_full_experts = ggml_add_id(ctx0, tp_full_experts, down_exps_b, selected_experts);
+        }
+        if (post_exp_norm) {
+            tp_full_experts = ggml_mul(ctx0, tp_full_experts, post_exp_norm);
+            tp_full_experts = ggml_rms_norm(ctx0, tp_full_experts, post_exp_norm_eps);
+        }
+        if (!weight_before_ffn) {
+            tp_full_experts = ggml_mul(ctx0, tp_full_experts, weights);
+        }
+        ggml_tensor * tp_full_out = tp_sum_slots(tp_full_experts);
+        ggml_build_forward_expand(gf, tp_full_out);
+        moe_out = llama_tp_probe_kind(ctx0, moe_out, tp_full_out, il, "TP_MOE_DIFF");
+    }
+'''
 
 
 def read(p: str) -> str:
@@ -609,9 +693,12 @@ def _one(text: str, anchor: str, what: str) -> None:
 
 
 def patch_moe(text: str) -> str:
-    """The v4 expert-FFN split: state, three weight views, one tail collective."""
-    if MARK_V4 in text:
+    """The v4 expert-FFN split + the v5 probe: state, views, collective, stick."""
+    if MARK_V5 in text:
         return text
+    if MARK_V4 in text:
+        raise SystemExit("llama-graph.cpp carries v4 without the v5 probe; "
+                         "run `revert` first, then apply")
     _one(text, MOE_ANCHOR_INPUT, "build_moe_ffn input reshape")
     text = text.replace(MOE_ANCHOR_INPUT, MOE_INPUT + MOE_ANCHOR_INPUT, 1)
 
@@ -634,16 +721,27 @@ def patch_moe(text: str) -> str:
         '        ggml_tensor * experts = build_lora_mm_id(tp_moe ? tp_down_w : down_exps, cur,'
         ' ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]  E3 R4 v4\n', 1)
 
+    # v5: the probe needs the GEMM input and the slot epilogue. Both anchors sit
+    # outside the GEMM calls, so they are still pristine at this point.
+    _one(text, MOE_ANCHOR_EXPERTS, "experts build site")
+    text = text.replace(MOE_ANCHOR_EXPERTS, MOE_PROBE_IN + MOE_ANCHOR_EXPERTS, 1)
+    _one(text, MOE_ANCHOR_AGG, "slot aggregation epilogue")
+    text = text.replace(MOE_ANCHOR_AGG, MOE_ANCHOR_AGG + "\n" + MOE_SUM_SLOTS, 1)
+
     _one(text, MOE_ANCHOR_OUT, "ffn_moe_out")
-    text = text.replace(MOE_ANCHOR_OUT, MOE_OUT + MOE_ANCHOR_OUT, 1)
+    text = text.replace(MOE_ANCHOR_OUT, MOE_OUT + MOE_PROBE_OUT + MOE_ANCHOR_OUT, 1)
     return text
 
 
 def patch_gc(text: str) -> str:
+    v5 = (MARK_V5 in text and "llama_tp_probe_kind" in text and "TP_MOE_DIFF" in text)
+    if v5:
+        return text
     v4 = (MARK_V4 in text and "g_tp.moe" in text and "tp_up_w" in text
           and "llama_tp_tag_moe" in text)
     if v4:
-        return text
+        raise SystemExit("llama-graph.cpp carries v4 without the v5 probe; "
+                         "run `revert` first, then apply")
     if "struct llama_tp_state" in text:
         raise SystemExit("llama-graph.cpp already carries an older TP patch "
                          "(v1/v2/v3); run `revert` first, then apply")
@@ -684,12 +782,13 @@ def main() -> int:
               % (MARK_HDR in h, MARK_STRIDE in h, MARK_MOE_ARG in h,
                  "uint64_t * moe_sliced" in h))
         print("src/llama-graph.h   : decl=%s" % (MARK_GRAPH in g))
-        print("src/llama-graph.cpp : hook=%s impl=%s v3=%s v4=%s sites=%d/%d moe_views=%d"
+        print("src/llama-graph.cpp : hook=%s impl=%s v3=%s v4=%s v5=%s sites=%d/%d moe_views=%d probe=%d"
               % (MARK_GRAPH in c, "struct llama_tp_state" in c,
                  MARK_V3 in c and "g_tp.stride" in c,
                  MARK_V4 in c and "g_tp.moe" in c and "llama_tp_tag_moe" in c,
+                 MARK_V5 in c and "llama_tp_probe_kind" in c and "TP_MOE_DIFF" in c,
                  len(SITE_RE.findall(c)), SITES_EXPECTED,
-                 c.count("tp_moe ? tp_")))
+                 c.count("tp_moe ? tp_"), c.count("TP_MOE_DIFF")))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)

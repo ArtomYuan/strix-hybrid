@@ -7,6 +7,22 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- **专家切片的层内误差第一次被量出来：1e-8 … 2.2e-7，端到端 2.44e-02 是路由放大的**：`apply_tp.py`
+  **v5** 给 `build_moe_ffn()` 加了与注意力轴同一个层内探针（`TP_DEBUG=1` 时用**完整**专家矩阵把同一层
+  再算一遍——把 `tp_moe` 翻成 `false` 让已有的 `build_experts` lambda 读全量权重，不抄第二份 GEMM 代码——
+  套同样的路由权重与槽位求和，执行期比较，打印 `TP_MOE_DIFF blk=N ndiff= max_abs= scale= rel=`）；探针
+  算子从 v2 起就有，所以它长出的是 `kind` 标签而不是第二个实现。实测（olMoE q4_k_m、`--ngl 0`、`-n 8`
+  贪心、16 线程）：**每层相对误差 1.33e-08 … 2.24e-07**，16 层不随深度增长（层 2 绝对差最大 `7.63e-06`
+  但那一层 scale 也最大 `41.6`；层 5 `1.49e-08` 对 scale `0.086`），128 行两端逐行相同；`ndiff` 约 88%
+  元素——**差在最后几位，不是算错**。据此 `2.440e-02 / 2.24e-07 ≈ 1.1e5`（≈ 每层 2.1×），与 round 23 在
+  注意力轴上量到的路由增益漂移同量级 ⇒ **层内是干净的，端到端漂移由路由放大造成**，判据仍是「ids +
+  相对差」而不是逐字节。同二进制对照：注意力轴 64 行 `TP_DIFF` 全 `ndiff=0 / rel=0`。计时（本轮腿，跨腿
+  中位 ms/token）：参考 8.026 / 默认环 7.531 / `ROCE_RX_DEPTH=2` **7.266**（p99 7.824、137.90 tok/s）/
+  只算不传 6.353；方向与 round 29 一致但余量更小，**本轮不下新的速度结论**（参考腿自己就跨 7.645–8.621，
+  一条环档腿带 10.1 ms 集合离群）。7 条 `moe` 腿 ids 全 `48ed5e045be53d2f`、`TP_MOESTAT moe_sliced=32
+  moe_skipped=0`；负向对照仍两端互不相同（`7628d622…`/`cab95a05…`、`rel=8.51e-01`、`calls=0`）。两端重建后
+  `libllama 2ec7cbc302d9a8e0` 与 `runner 1ec93cfc5c09065e` 相同、`LLAMA_ERRORS=0/WARN=0`；**`libggml-hip`
+  仍是两份**（`2bcee880…` 83,676,560 B / `38fad2dd…` 83,676,304 B），本轮全部数字在 CPU 后端（`--ngl 0`）
 - **R4 第一步：切专家 FFN 的中间维，双机第一次比单机快**：`apply_tp.py` **v4** 给
   `llama_tp_configure()` 加 `moe`，并在 `build_moe_ffn()` 里把 `up_exps`/`gate_exps` 切第二维、
   `down_exps` 切第一维（每端算 `n_ff/world` 个中间通道，字节偏移用 `ggml_row_size(type, lo)`，

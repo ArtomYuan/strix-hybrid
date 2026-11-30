@@ -1594,3 +1594,73 @@ one round are not homogeneous, and medians only save you when there are enough o
 but **`libggml-hip` is still two binaries** (`2bcee8809ad3b5c6` 83,676,560 B vs `38fad2dda36a2d9e`
 83,676,304 B) — unchanged from rounds 22–28, so no accelerator-side claim is made. Per-leg p99 is the worst of
 fifteen decode samples, not a percentile of thousands.
+
+## Addendum 26 — the expert split's error is created by the router, not by the split (2026-11-30, round 30)
+
+**1. Addendum 25 left one number missing, on purpose.** It reported the expert-FFN split's
+end-to-end effect (el = 2.440e-02 on the logits, deterministic) and stated that the in-layer
+error had not been measured, because `TP_DEBUG`'s probe only covered `build_attn_out_tp`. Without that
+number two very different stories fit the same data: a split that computes `rel 1e-2` per layer
+(wrong, and the ids would be surviving by luck) or a split whose per-layer error is `~1e-7` and
+whose end-to-end effect comes from the router amplifying last-bit differences across sixteen
+layers.
+
+**2. `apply_tp.py` v5 measures it, in the same graph.** With `TP_DEBUG=1` `build_moe_ffn()`
+records the tensor the expert GEMMs consume, runs the layer a second time with the *full* expert
+matrices (`tp_moe = false` flips what the existing `build_experts` lambda reads — no second copy
+of the GEMM code), applies the same router weights and the same slot sum, and compares the two
+outputs at execution time: `TP_MOE_DIFF blk=N n=… ndiff=… max_abs=… scale=… rel=…`. The probe op
+is the one the attention split has used since v2, so it grew a `kind` label instead of a twin
+implementation, and both axes now print through one code path. Cost is one extra FFN per layer on
+debug legs only (measured: 10.83 ms/token on the `-n 8` debug leg against ~7.5 ms/token without).
+
+**3. The number: 1.3e-08 … 2.24e-07 relative, flat across depth.** 128 lines per rank (8 graphs ×
+16 layers), all 128 identical between the two ranks. Layer 2 has the largest absolute difference
+(`7.63e-06`) on the largest scale (`41.6`); layer 5 has `1.49e-08` on `0.086`; the *ratio*
+is what stays constant (median ~1.1e-07, max 2.24e-07) from layer 0 through layer 15. A split that
+were numerically broken would trend with depth; this does not. `ndiff` is about 88% of elements —
+almost every float moves in its last bits — which is exactly what re-associating the down
+projection's accumulation should do.
+
+**4. So the 2.44e-02 is amplification, and the arithmetic says how much.** `2.440e-02 /
+2.24e-07 = 1.1e5`, i.e. ~2.1× per layer over sixteen layers. That is the same order addendum 19
+measured for router gain drift on the *attention* axis (`1e-06` at layer 1 → `6e-03` at layer
+15), and it is consistent with addendum 25's observation that the top-1 logit only moves by ≤0.09
+and every margin stays positive. The honest sentence is therefore: **the split is numerically clean
+inside a layer; the router turns its last-bit differences into a 2.4e-02 logit shift over the depth
+of a token, and the ids survive because the margins are wider than the shift.** The gate stays
+"ids equal + relative gap", not byte equality — v5 does not make the split exact, it makes its error
+attributable.
+
+**5. The instrument gets a control on the same binary.** `TP_DEBUG=1` with the attention axis
+(`--tp-split output --tp-stride 1 --tp-moe 0`) prints 64 `TP_DIFF` lines per rank, **every one
+`ndiff=0 max_abs=0 rel=0`**, ids `11b10ddf44d9b8af` on both ranks. The same op that reports
+1e-7 on the expert path reports exactly 0 on the attention path, so the 1e-7 is a property of the
+split, not of the instrument.
+
+**6. Correctness and timing on the v5 binary, with the caveats doing their job.** Seven `moe`
+legs produced `48ed5e045be53d2f` (the single-machine id vector, also produced by all three
+reference legs), `RANKS_AGREE=1`, `RANK_LOGITS_BITWISE=1`, `rel=2.440e-02` identical to the
+last digit and `TP_MOESTAT moe_sliced=32 moe_skipped=0`. The negative control (`--tp-no-comm`)
+still disagrees between the ranks (`7628d6229d89f73f` vs `cab95a059f730597`, `rel=8.514e-01`,
+`calls=0`), so the positive legs are not the appendix-8 trap. Timing, medians over this round's
+legs: reference 8.026, depth-1 7.531, depth-2 **7.266** (p99 7.824, 137.90 tok/s), compute-only
+6.353 ms/token. The ordering of addendum 25 reproduces (depth 2 < depth 1 < single machine) but the
+margin does not, and the legs say why: the three reference legs alone span 7.645–8.621 and one
+depth-2 leg carried a 10.1 ms collective. **No new speed claim is made here**; addendum 25's
+8-leg-per-arm 1.07 ms stands as the estimate, and this round's legs exist so the rebuilt binary has
+its own numbers.
+
+**7. Still open, unchanged.** The receive ring's default is still 1: `staging 1 MiB / (depth+1) =
+256 KiB` per slot, so a 512 KiB exchange throws in `exchange2()`. The fix (slot = max(payload, …),
+buffer grown to `depth × slot` instead of the slot derived from the buffer) is a `RailSet::open()`
+signature change plus a `bench 512 KiB` leg and was not done this round. Expert **sharding** is
+untouched again: every rank still holds all weights, so resident memory did not move.
+
+**8. Build.** Both ends: `revert` → `apply` v5 (**+472/−13** lines) → `cmake --build -j32` →
+`make runner`; `LLAMA_ERRORS=0`, `LLAMA_WARN=0`. `libllama` `2ec7cbc302d9a8e0`,
+`libggml-cpu` `4e3c2ed73fdb2859`, `src/llama-graph.cpp` `301f26db4fbb966b` and `runner`
+`1ec93cfc5c09065e` (163,144 B) are identical on both ends; `runner` is unchanged from round 29
+because the new code lives in the fork. `libggml-hip` is **still two binaries**
+(`2bcee8809ad3b5c6` 83,676,560 B vs `38fad2dda36a2d9e` 83,676,304 B) and every number in this
+addendum is a CPU-backend measurement (`--ngl 0`).

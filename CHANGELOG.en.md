@@ -7,6 +7,29 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- **The expert split's in-layer error measured for the first time: 1e-8 … 2.2e-7, and the end-to-end
+  2.44e-02 is router amplification**: `apply_tp.py` **v5** gives `build_moe_ffn()` the same in-layer probe the
+  attention axis has had since v2 (`TP_DEBUG=1` recomputes the same layer with the **full** expert matrices —
+  flipping `tp_moe` to `false` is enough because the existing `build_experts` lambda reads it, so no second copy
+  of the GEMM code — with the same router weights and slot sum, and compares at execution time:
+  `TP_MOE_DIFF blk=N ndiff= max_abs= scale= rel=`). The probe op already existed, so it grew a `kind` label
+  instead of a twin implementation. Measured (olMoE `q4_k_m`, `--ngl 0`, `-n 8` greedy, 16 threads):
+  **per-layer relative error 1.33e-08 … 2.24e-07**, flat from layer 0 to layer 15 (layer 2 carries the largest
+  absolute difference, `7.63e-06`, on the largest scale, `41.6`; layer 5 has `1.49e-08` against `0.086`), and
+  all 128 lines identical on both ranks. `ndiff` is about 88% of elements — the differences are in the last
+  bits, not a wrong answer. Hence `2.440e-02 / 2.24e-07 = 1.1e5` (about 2.1x per layer), the same order as the
+  router-gain drift round 23 measured on the attention axis, so **the layer is numerically clean and the
+  end-to-end drift is the router amplifying it**; the gate stays "ids + relative gap", not byte equality.
+  Control on the same binary: the attention axis prints 64 `TP_DIFF` lines, all `ndiff=0 / rel=0`. Timing
+  (this round's legs, medians in ms/token): reference 8.026, default ring 7.531, `ROCE_RX_DEPTH=2` **7.266**
+  (p99 7.824, 137.90 tok/s), compute-only 6.353; the ordering matches round 29 but the margin is smaller, so
+  **no new speed claim is made this round** (the reference legs alone span 7.645-8.621 and one ring leg carried
+  a 10.1 ms collective outlier). Seven `moe` legs all produce `48ed5e045be53d2f` with `TP_MOESTAT
+  moe_sliced=32 moe_skipped=0`; the negative control still disagrees between the ranks (`7628d622…` vs
+  `cab95a05…`, `rel=8.51e-01`, `calls=0`). After the rebuild `libllama 2ec7cbc302d9a8e0` and `runner
+  1ec93cfc5c09065e` are identical on both ends with `LLAMA_ERRORS=0/WARN=0`; **`libggml-hip` is still two
+  binaries** (`2bcee880…` 83,676,560 B / `38fad2dd…` 83,676,304 B) and every number here is a CPU-backend
+  measurement (`--ngl 0`)
 - **R4's first step: splitting the expert FFN's intermediate dimension makes the two-machine run faster than one
   machine for the first time**: `apply_tp.py` **v4** adds `moe` to `llama_tp_configure()`, and `build_moe_ffn()`
   cuts `up_exps`/`gate_exps` on their second axis and `down_exps` on its first, so each rank computes
