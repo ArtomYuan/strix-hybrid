@@ -7,6 +7,29 @@
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 ### Added
+- ADR-0018 **Addendum 17** turns R3's start line from five scattered sentences into a checkable list, and in
+  the process measures the ground it stands on: **the CPU side of the two boxes is one build, the accelerator
+  side is not**. `libllama` / `libggml` / `libggml-base` / `libggml-cpu` and R1's oracle `llama-completion`
+  (`19a02531…`) are byte-identical across the two ends, while `libggml-hip.so.1.0.0` differs by **408 bytes**
+  (85,997,472 vs 85,997,064; `0be4f673…` vs `2d57b80f…`) and `llama-cli` by 180 KB, with the same compiler
+  string and the same sampled CMake keys (cause not investigated). So "both ends run the same binary" holds
+  for `comm_pair` (`e550f11f…`), `runner` (`f99c9513…`) and the CPU libraries, and fails for the HIP backend;
+  a TP=2 speedup is therefore measured between two slightly different accelerators, and an accel-vs-accel
+  digest match still cannot stand in for a correctness gate. The addendum also writes the six precondition
+  families as command-plus-expected-output: tree baseline, per-layer instrumentation, accounting bans (never
+  sum stage p50s), correctness (single-machine CPU reference, negative control must invert the exit code),
+  engineering constraints (`poll_slice` 100 ms, 395-A's non-root 8 MiB memlock, `min_rnr_timer` 12 at compile
+  time with `ROCE_MIN_RNR=1` at run time), and the known-open items (rank 0's 15-23 ms first call per layer,
+  slow-peak share not comparable across legs). Evidence in `e3/artifacts/r21-gates.md`.
+- `e3/scripts/r21_offcheck.py` and `e3/state/r21-*`: the mechanical default-off check over this round's 12
+  logs (zero `COMM_SLOW` rows, five `COMM_STAT` field-list comparisons against round 20, `RESULT PASS`), the
+  ninth run of R1 (round 10 first, then 13/14/15/16/17/18/20; round 19 skipped) — `eee3ff50…4b85`, 120 B, run 1 == run 2, 32/32 token ids, CLI two newlines
+  longer), the four-shape R2 staged gate at 20/20 checks (all eight digest/error cells byte-identical to
+  rounds 16-20), `graph` at `1fcce799edeede7a`, `alltoallv` passing on asymmetric counts, five D2H sizes
+  (1 MiB 35 us / 29.96 GB/s, 16 MiB 587 us / 28.58 GB/s), the read-only tree re-check (on 395-B, 13 of the 14
+  changed tracked files match and `transport.cpp` is the only DIFF; 395-A reads 13 of 15 because of its deleted
+  `build-xcframework.sh`, so "13/14 SAME" is a per-box statement), the eleventh read-only SSD inventory (still not attached; nothing
+  mounted or formatted) and the closeout (no listening ports, no leftover processes, all four rails up).
 - `tools/runner/comm_op.{h,cpp}`: the slow-peak census is **split into two bands, and each tag's first call
   gets its own column** (`COMM_SLOW_OUT_US=<us>`, default 3000; still only printed when `COMM_SLOW_US` is
   set). Per tag: `first_calls` / `first_us`, and the peak is filed as `peak` (`threshold <= us < out`) or

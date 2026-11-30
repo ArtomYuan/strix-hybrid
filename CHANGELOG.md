@@ -7,6 +7,24 @@
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 ### 新增
+- ADR-0018 **附录 17**（R3 的开始线从五节散落的句子变成一张可检查的清单）：把两端的构建底座一次取全，
+  结果发现**CPU 侧是一份构建、加速器侧不是**——`libllama`/`libggml`/`libggml-base`/`libggml-cpu` 与
+  R1 的对照物 `llama-completion`（`19a02531…`）两端逐字节相同，而 `libggml-hip.so.1.0.0` 两端差 **408 B**
+  （85,997,472 vs 85,997,064，`0be4f673…` vs `2d57b80f…`）、`llama-cli` 差 180 KB（编译器串与拍到的 CMake
+  项相同，原因未查）。因此"两端同一个二进制"只对 `comm_pair`（`e550f11f…`）、`runner`（`f99c9513…`）
+  和 CPU 库成立；TP=2 的加速比是在两份略有不同的加速器库之间量的，且跨机 accel digest 相等**又一次**
+  不能当选正确性判据。附录 17 同时把 R3 的六类前置写成"命令 + 期望输出"：树基线、打点口径、
+  账目禁忌（不许把阶段 p50 相加）、正确性判据（单机 CPU 参考 + 负向对照翻退出码）、工程约束
+  （`poll_slice` 100 ms、A 非 root 8 MiB 锁页、`min_rnr_timer` 编译期 12 / 运行期 `ROCE_MIN_RNR=1`）、
+  以及已知开口（rank 0 每层 15–23 ms 首次调用、慢峰占比不可跨腿比）。`e3/artifacts/r21-gates.md`。
+- `e3/scripts/r21_offcheck.py` 与 `e3/state/r21-*`：本轮 12 个日志的"默认关"机器检查（0 条 `COMM_SLOW`
+  行、5 处 `COMM_STAT` 字段表与 round 20 同名日志逐项相同，`RESULT PASS`）、R1 第 9 次运行
+  （`eee3ff50…4b85`、120 B、run1==run2、32/32、CLI 多 2 换行）、R2 staged 四形状 20/20 检查
+  （digest 与四个 `MAX_REL_ERR` 八格与 round 16–20 逐字节相同）、`graph` `1fcce799edeede7a`、
+  `alltoallv` `A2AV_VERIFY PASS`、D2H 五档（1 MiB 35 µs / 29.96 GB/s、16 MiB 587 µs / 28.58 GB/s）、
+  树基线只读复验（B 端 14 个改动文件里 13 SAME、`transport.cpp` 是唯一 DIFF；A 端 15 个里 13 SAME，
+  多的一条是 ` D build-xcframework.sh`——"13/14 SAME"只对 B 成立）、第 11 次固态只读盘点（仍不在机器上，
+  未 mount、未格式化）与收盘检查（`PORTS none`、三进程全空、四 rail up）。
 - `tools/runner/comm_op.{h,cpp}`：慢峰普查**拆成两档 + 每 tag 首次调用单列**（`COMM_SLOW_OUT_US=<µs>`，
   默认 3000；仍是 `COMM_SLOW_US` 打开才有输出）。每个 tag 多记 `first_calls`/`first_us`，
   慢峰按 `threshold ≤ us < out` 与 `us ≥ out` 分成 `peak`/`out`（边缘钳到严格大于阈值，故 `peak + out == slow`

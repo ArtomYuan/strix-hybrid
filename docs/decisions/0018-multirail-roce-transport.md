@@ -935,3 +935,70 @@ shipping default, `COMM_SLOW_US=500` and `COMM_SLOW_OUT_US=3000`. The first call
 folded into `slow_pct`; it is printed, because "one 15-23 ms call per layer on rank 0" is itself a budget
 line for TP=2. The correctness criterion stays the single-machine CPU reference — the cross-rank digest
 agreement is demonstrably not a correctness criterion (Addendum 8).
+
+## Addendum 17 — the baseline R3 inherits is not one binary, so the preconditions become a checklist (2026-11-30, round 21)
+
+Round 21 changed no code. Its job was to freeze the ground R3 will stand on and to say, in checkable terms,
+what "ready" means — because the last four rounds each discovered that something previously believed was not
+true, and Addendum 16 left R3's start line split across five sections. Two things came out of the freeze: the
+CPU side of the two boxes is one build, the accelerator side is not; and every R3 precondition is now a
+command with an expected output rather than a sentence.
+
+**1. The two ends' CPU libraries are byte-identical; the accelerator library is not.** Measured this round on
+the deployed `build-k1/bin` (both trees at `79c69f4b…`, detached HEAD):
+
+| artifact | 395-A | 395-B |
+|:--|:--|:--|
+| `libllama.so.1.0.0` | `c3bca467…26e9f` | same |
+| `libggml.so.1.0.0` | `8d2c4650…30d6a` | same |
+| `libggml-base.so.1.0.0` | `d99a4ca9…ae15d` | same |
+| `libggml-cpu.so.1.0.0` | `ae88f99a…a5d697` | same |
+| `libggml-hip.so.1.0.0` | `0be4f673…ba949e8` (85,997,472 B) | `2d57b80f…afe7b7f` (85,997,064 B) — **differs** |
+| `libggml-rpc.so.1.0.0` | `03280c61…65c9e9` | same (the stripe-by-default build) |
+| `llama-completion` | `19a02531…7500e17` | same (the R1 oracle) |
+| `llama-cli` | `83d70cca…d513146` (1,362,584 B) | `19ccc250…7ef7fa5` (1,542,200 B) — differs |
+
+Same compiler string (`AMD clang 24.0.0git`, `bdc35841c97f…`), same sampled CMake keys (`AMDGPU_TARGETS=gfx1151`,
+`GGML_CUDA:BOOL=OFF`, `GGML_CUDA_FA=ON`), and a 408-byte delta in `libggml-hip`. The cause was not
+investigated and does not need to be: what matters for R3 is that "both ends run the same build" is true for
+`comm_pair`, `runner` and the CPU libraries and false for the HIP backend and the CLI. A TP=2 speedup
+measured across these two boxes compares two slightly different accelerators. It also means an
+accel-vs-accel digest match still cannot stand in for a correctness gate — the rule in Addendum 8/12/15 holds
+for a second, independent reason.
+
+**2. The freeze's measured state.** R1 reproduces for the ninth time (round 10 first, then rounds 13/14/15/16/17/18/20; round 19 skipped) on the same un-rebuilt `runner`
+(`f99c9513…7e30`): text `eee3ff50…4b85`, 120 B, run 1 == run 2, 32/32 token ids equal to the re-tokenised CLI
+text, CLI 2 trailing newlines longer. The R2 staged gate reproduces all **eight** numbers of Addendum 12/15/16
+for the fourth consecutive round (digests `c851900768bcad79` / `77fb377c9e8705e2` / `ff600f28960f4e6a` /
+`c47bda5e783771ba`, max relative errors 1.09441352e-07 / 2.31342836e-07 / 2.32604985e-07 / 2.35320418e-07),
+`graph` stays at `1fcce799edeede7a`, and `alltoallv` passes on asymmetric counts. D2H this round: 7 us at
+64 KiB, 35 us at 1 MiB (29.96 GB/s), 587 us at 16 MiB (28.58 GB/s); in the 64 KiB pipeline the copies are
+8 + 34 us p50 against a comm p50 of 50 us and p99 of 2235 us.
+
+**3. What "ready for R3" means, as a checklist.** Each item below was verified this round; a future round
+that finds any of them false must stop and say so rather than proceed.
+
+- Tree: both ends `79c69f4b…`; on 395-B, 13 of the 14 changed tracked files match the `.pre-r3` backup and the
+  only DIFF is `ggml/src/ggml-rpc/transport.cpp` (round 15's deployment); 395-A carries one extra deletion,
+  `build-xcframework.sh` (` D`), so it reads 13 of 15 — both diffs are accounted for, and "13/14 SAME" is a
+  per-box statement, not a pair-wide one. Rollback point is `.pre-r3b`, never `git checkout`/`stash` inside
+  the tree.
+- Instrumentation: one tag per layer, `{first_us, slow, slow_ex_first, peak, out, mean, p99}`, with
+  `ROCE_MIN_RNR=1`, spin default 200 us, `COMM_SLOW_US=500`, `COMM_SLOW_OUT_US=3000`, and the test instant.
+- Accounting: never sum stage p50s (Addendum 12); a `calls=1` `COMM_STAT` is one reading, not a rate; mean is
+  reported next to p50/p99 because warm-up and the slow peak both land in it (this round's 64 KiB comm mean is
+  839 us against a 50 us p50).
+- Correctness: single-machine CPU reference with fp16 tolerance, negative control must also invert the exit
+  code.
+- Engineering: `poll_slice` default 100 ms for `comm_pair` (a rail pull costs exactly this); 395-A's non-root
+  memlock is 8 MiB cumulative, so `--staging-mib 8` fails there without root; `min_rnr_timer` stays 12 at
+  compile time and R3 sets `ROCE_MIN_RNR=1` at run time; R4's hotness ledger must come from `build_hotness`.
+- Known-open: rank 0 pays a 15-23 ms first call per layer; slow-peak share is not comparable across legs
+  (45/51/62 on one shape in one day); the HIP library delta above.
+
+**4. What this round did not do.** R3's graph patch (`build_attn_*` / `build_moe_ffn`) and R4's expert sharding
+are still untouched; G12 still waits on a human answer about whether a sixth shard exists (five shards carry
+1042 of the declared 1043 tensors, and the publication-side manifest lists five), so "two-machine `-n 64`
+produces Chinese" cannot even reach the load. The mobile SSD the owner mentioned is, for the eleventh
+read-only pass, not attached to 395-A: no non-NVMe block device, no USB storage in `lsusb`, no dmesg hit —
+nothing was mounted, nothing formatted, no byte on that disk was touched.
