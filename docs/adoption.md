@@ -4,15 +4,16 @@
 > 结构照 `agent-ready-repo-spec` 的 `templates/adoption.md.tmpl`；规范只提供选项，**决定与理由记在这里**。
 > 每个"采用"都必须有落点；没有落点的决定等于没采用。
 
-- **specVersion**：3.1.0（55 条判据 / 8 板块）。3.0.0 → 3.1.0 只新增 `spec/audit-prompt.md`，**判据零变化**；本记录于 2026-11-29 按 3.1.0 重签。
-- **采用日期**：2026-11-29
+- **specVersion**：3.3.1（57 条判据 / 8 板块）。3.1.0 → 3.3.1 新增两条 `should`（`governance/commit-identity`、`documents/environment-independent`），判据无收紧；本记录于 2026-12-02 按 3.3.1 重签。
+- **采用日期**：2026-11-29（初签 3.1.0）；**重签日期**：2026-12-02（3.3.1）
 - **决策人**：@ArtomYuan
 - **目标档位**：L2
-- **复审日期**：2027-02-28
+- **复审日期**：2026-03-02
 
-> **符合性声明**：本仓库符合 `agent-ready-repo-spec` **3.1.0**，目标档位 **L2**。
+> **符合性声明**：本仓库符合 `agent-ready-repo-spec` **3.3.1**，目标档位 **L2**。
 >
-> 两处未满足的 `should`（R005 CI、R060 必需检查）见下方「未采用」；本声明在 `specVersion` 升号时自动作废，按复审日期重签。
+> 两处未满足的 `should`（`settings/ci-exists`、`settings/main-protection` 的必需检查一项）见下方「未采用」；
+> 其余 `should` 均已满足并写明落点。本声明在 `specVersion` 升号时自动作废，按复审日期重签。
 
 ## 决定
 
@@ -30,6 +31,8 @@
 | 10 | 文档集 | README（双语）/ LICENSE + NOTICE / CHANGELOG（双语）/ ADR / ARCHIVE / ROADMAP / CONTRIBUTING / SECURITY | 对应文件本身 |
 | 11 | 发布物 | 每个版本 tag + Release 页（四节正文 + 升号理由） | `releases/tag/v0.2.0` 起的 3 个 Release 页 |
 | 12 | 平台设置 | 见「设置」节 | 本文件 |
+| 13 | 提交身份约定（`governance/commit-identity`，3.2.0 新增） | 采用：bot 身份 + 人类署名 + PR+squash 三行写进 `AGENTS.md` | `AGENTS.md` §15（身份值同第 6 行） |
+| 14 | 记录边界（`documents/environment-independent`，3.3.0 新增） | 采用：仓库只留与环境无关的陈述，环境现场进本地日志（`.local/devlog/`，整个目录被忽略） | `docs/`（`npu/npu-bringup.md` 改写、`.tasks/` 移除）+ `.gitignore` 的 `.local/` + `AGENTS.md` §15 末行 |
 
 ## 未采用
 
@@ -46,6 +49,8 @@
   **恢复路径**：出现第二位人类维护者时，把 `/AGENTS.md`、`/.github/` 指给第二人并打开该开关。
 - **CODE_OF_CONDUCT（`documents/code-of-conduct`，旧 `R021`）** —— 单人维护，不收外部贡献。
 - **commitlint（`governance/commit-lint-carrier`，旧 `R028`）** —— 无自动生成 CHANGELOG 的需求；格式由 `AGENTS.md` §12 约束。
+- **workflow 的 `permissions` 与第三方 Action 固定 SHA（`settings/workflow-permissions`，旧 `R061`）** —— 不适用：本库没有 `.github/workflows/`，该条的前提不成立。
+  与上面 R005 同源；一旦引入 workflow，这条立即生效（显式声明 `permissions`、第三方 Action 固定到 40 位 SHA）。
 - **共享工具配置文件 / `permissions.deny`（`R024` / `R026`）** —— 本库没有仓内的工具配置文件（Agent 配置在设备上）。**条件一旦成立（引入仓内配置），这两条立即生效**：文件必须提交、`deny` 必须非空。
 - **`require_extra_approval_for_unattributed_changes`** —— ruleset 里**显式设为 `false`**（GitHub 默认 `true`；单人库 + bot 代提交会把 PR 永久锁死）。有第二位复核人时再打开。
 
@@ -79,7 +84,7 @@
 
 ## 复审
 
-- **复审日期**：2027-02-28
+- **复审日期**：2026-03-02
 - **触发复审**：`specVersion` 升号（声明自动转为待复核）/ 出现第二位维护者 / 开始接受外部 PR / 引入 CI
 - **破窗流程**：临时绕过门禁需管理员当次指令，并记入 `CHANGELOG` 的 `[Unreleased]`
 
@@ -88,3 +93,9 @@
 - 平台设置（ruleset、必需检查、Actions 权限、代码安全开关）没有任何工具读得到，只能靠本表 + 人工核对；仓库内文件可以直接打开核对。
 - `specVersion` 一升，本文件对应的符合性声明自动作废待复核（见 `agent-ready-repo-spec` `spec/README.md`「符合性声明」四个条件）。
 - 符合性声明由仓库主人写；本文件顶部是声明原文，下方记录决定、落点与理由。
+
+## 变更说明
+
+- 2026-12-02 由 3.1.0 重签到 3.3.1：新增的 `governance/commit-identity`（3.2.0）与
+  `documents/environment-independent`（3.3.0）两条 `should` **均已满足**，落点见决定表第 13、14 行；
+  3.3.1 只改本地日志落点（`.local/devlog/<YYYY-MM-DD>.md`），判据未变。判据无收紧，档位维持 L2。
