@@ -178,4 +178,13 @@ runner-clean:
 	$(MAKE) -C tools/runner clean
 
 .PHONY: engine-test engine-gate engine-plan engine-sim engine-trace security-scan \
-	roce-test roce-bench roce-clean runner runner-comm runner-clean
+	roce-test roce-bench roce-clean runner runner-comm runner-clean lib-hash lib-check
+
+# ---- tools/build/: toolchain pin + two-machine artifact check ----
+include tools/build/toolchain.mk
+
+lib-hash:
+	bash tools/build/lib-hash.sh "$(LLAMA_LIBDIR)"
+
+lib-check:
+	bash tools/build/lib-check.sh "$(A_HOST)" "$(B_HOST)" "$(LLAMA_LIBDIR)"

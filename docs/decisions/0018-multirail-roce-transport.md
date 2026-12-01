@@ -6,6 +6,10 @@ TP=2 speed gate: the transport meets its corrected criterion, the two-machine fo
 its value is restated as capacity. See §「收束（2026-12-01）」and Addenda 39–46 for the speed line, Addendum 47
 for the build unification.
 
+**Superseded path (2026-12-01):** the RPC multirail patch set itself (`tools/roce/rpc-multirail/`)
+was deleted — the self-built runner replaced it, so the RPC route is history rather than a fallback.
+The measurements below stay as the record of what that route delivered on the wire.
+
 ## Context
 
 Both boxes carry a dual-port ConnectX-3 Pro and two physically independent 40G links that used to be
