@@ -10,7 +10,7 @@ NPU 不在第一版关键路径上（ADR-0009），这份文档是背景资料�
 
 ## 1. IOMMU 默认是关的
 
-**事实：** `amdxdna` 需要 SVA，进而需要 AMD IOMMU；这台机器出厂 `cmdline` 带 `amd_iommu=off`，
+**事实：** `amdxdna` 需要 SVA，进而需要 AMD IOMMU；该机型出厂 `cmdline` 带 `amd_iommu=off`，
 NPU 设备能列出来但无法映射。
 
 改 `/etc/default/grub`：
