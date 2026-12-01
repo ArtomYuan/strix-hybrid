@@ -41,19 +41,21 @@ tile `m=k=n=32`；当前最终件 `wa1536_K512_N512_t64_4r` 用 **`m=k=n=64`**
 |:--|:--|:--|
 | NPU 设备 | `/dev/accel0`，`npu2`（XDNA2，8 列） | `amd_iommu=on iommu=pt` + amdxdna，见 `docs/setup/395-b-npu.md` |
 | XRT（用户态） | `/opt/xilinx/xrt`；`xrt-smi --version` = 2.25.37 | 运行时链接 `/opt/xilinx/xrt/lib`；构建 kernel 不用 xrt-smi |
-| mlir-aie 源码 | `/home/user/source/mlir-aie`，tag **v1.4.4**，commit `e5c705c7b04bb8470db7364287843ba96e487a6e` | aiecc / aie-opt 在 `build/bin` |
-| mlir-aie Python 包 | **`/home/user/source/mlir-aie/build/python`**（v1.4.4 构建树） | **不能用** `ironenv/lib/python3.12/site-packages` 里 pip 装的 1.3.4 wheel：没有 `DispatchTime`，`whole_array.py` 导入即失败 |
-| mlir-aie venv | `/home/user/source/mlir-aie/ironenv`（Python 3.12） | 提供运行时依赖 |
-| Peano（AIE 编译器） | `/home/user/source/mlir-aie/ironenv/lib/python3.12/site-packages/llvm-aie` | `llvm-aie` 2026-09-21 构建；aiecc 用它编译 kernel 源码 |
+| mlir-aie 源码 | `<mlir-aie-src>`，tag **v1.4.4**，commit `e5c705c7b04bb8470db7364287843ba96e487a6e` | aiecc / aie-opt 在 `build/bin` |
+| mlir-aie Python 包 | **`<mlir-aie-src>/build/python`**（v1.4.4 构建树） | **不能用** `ironenv/lib/python3.12/site-packages` 里 pip 装的 1.3.4 wheel：没有 `DispatchTime`，`whole_array.py` 导入即失败 |
+| mlir-aie venv | `<mlir-aie-src>/ironenv`（Python 3.12） | 提供运行时依赖 |
+| Peano（AIE 编译器） | `<mlir-aie-src>/ironenv/lib/python3.12/site-packages/llvm-aie` | `llvm-aie` 2026-09-21 构建；aiecc 用它编译 kernel 源码 |
 | 生成器源文件 | `programming_examples/basic/matrix_multiplication/whole_array/whole_array.py` | v1.4.4 内容，md5 `942bff95ecf013da49636a6f68a2f789` |
+
+> 上表的 `<mlir-aie-src>` / `<models-dir>` 是本机布局占位，按你自己的路径替换；绝对路径不入库（`documents/machine-independent`，见 agent-ready-repo-spec 3.3.0）。
 
 ## 3. 环境
 
 ```bash
-source /home/user/source/mlir-aie/ironenv/bin/activate
-export PATH=/home/user/source/mlir-aie/build/bin:/home/user/source/mlir-aie/ironenv/lib/python3.12/site-packages/llvm-aie/bin:$PATH
-export PYTHONPATH=/home/user/source/mlir-aie/build/python
-export LD_LIBRARY_PATH=/home/user/source/mlir-aie/build/lib:/home/user/source/mlir-aie/ironenv/lib/python3.12/site-packages/mlir_aie/lib
+source <mlir-aie-src>/ironenv/bin/activate
+export PATH=<mlir-aie-src>/build/bin:<mlir-aie-src>/ironenv/lib/python3.12/site-packages/llvm-aie/bin:$PATH
+export PYTHONPATH=<mlir-aie-src>/build/python
+export LD_LIBRARY_PATH=<mlir-aie-src>/build/lib:<mlir-aie-src>/ironenv/lib/python3.12/site-packages/mlir_aie/lib
 ```
 
 ## 4. 构建命令
@@ -61,7 +63,7 @@ export LD_LIBRARY_PATH=/home/user/source/mlir-aie/build/lib:/home/user/source/ml
 在生成器目录执行（`--xclbin-path`/`--insts-path` 是编译模式，不跑 NPU）：
 
 ```bash
-cd /home/user/source/mlir-aie/programming_examples/basic/matrix_multiplication/whole_array
+cd <mlir-aie-src>/programming_examples/basic/matrix_multiplication/whole_array
 python3 whole_array.py \
   -M <M> -K <K> -N <N> -m 32 -k 32 -n 32 \
   --n-aie-cols <1|2|4|8> --b-col-maj 0 --c-col-maj 0 \
@@ -138,7 +140,7 @@ SX_INSTS=bench/npu/xclbin/artifacts/wa1536_K512_N512_8c.bin \
 # 4c 基线重建件：先 `git checkout 5538096 -- tools/sx-npu-all.cpp src/backends/npu_xrt.cpp`
 # 后 make sx-npu-all（或用已构建的 4c 时代二进制）
 SX_ALL=1 SX_PACK_CACHE=/tmp/sx_pack_old ./sx-npu-all \
-  /home/user/models/Qwen3-1.7B-gptq-xpu.sx \
+  <models-dir>/Qwen3-1.7B-gptq-xpu.sx \
   <rebuilt-4c>.xclbin <rebuilt-4c>.bin 0 /tmp/prof_in.bin
 md5sum -c bench/npu/xclbin/base_expected_abs.md5   # 期望 28/28
 
