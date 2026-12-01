@@ -194,6 +194,6 @@ still bind our design are already restated in ADR 0009-0013 and in `ARCHIVE.md`.
 | E5 动态均衡 / 更细 EP | NOT STARTED | — |
 
 **下一条安全动作**：无待开工的手工步骤。E3 的速度线按判据停着（`STOP_SPEED_LINE`，重开需要新的判据或新的机器数），
-容量线的三个入口记录在本机交付笔记里（不入库；`documents/machine-independent`）。G12 缺第 6 片是发布侧问题，
+容量线的三个入口记录在本机交付笔记里（不入库；`documents/environment-independent`）。G12 缺第 6 片是发布侧问题，
 需要人给片源；在此之前不重试加载。
 禁止重复运行：主库历史上任何 filter-repo / force-push（除非按 AGENTS.md §3.4 重新审批并复走 ADR 0014 闸门）。

@@ -22,13 +22,13 @@
 | [`CONTRIBUTING.md`](../CONTRIBUTING.md) | 贡献流程：分支模型、提交格式、PR 流程、评审响应时间 |
 | [`SECURITY.md`](../SECURITY.md) | 支持版本、私密漏洞上报、响应时限、影响分级 |
 
-## 我想知道这台机器的硬件到底什么样
+## 硬件与 NPU 路线（背景资料，不在 v1 关键路径上）
 
 | 文档 | 内容 |
 |:--|:--|
 | [`bench/p0-npu-gemm.md`](https://github.com/ArtomYuan/strix-hybrid-experiments/blob/master/docs/bench/p0-npu-gemm.md) | NPU INT8 GEMM 首次微基准、XRT/IRON 可用性 |
 | [`bench/p0c-single-core.md`](https://github.com/ArtomYuan/strix-hybrid-experiments/blob/master/docs/bench/p0c-single-core.md) | 单 core 口径下的上限 |
-| [`setup/395-b-npu.md`](setup/395-b-npu.md) | 395 上把 NPU 工具链搭起来的完整步骤 |
+| [`setup/npu-bringup.md`](setup/npu-bringup.md) | NPU 工具链 bring-up：两处必踩的坑 + 唯一的冒烟判据 |
 | [`npu/xclbin-build.md`](npu/xclbin-build.md) | xclbin 的重建配方与"什么算重建成功"的判据 |
 | [`npu/xrt-free-runtime.md`](npu/xrt-free-runtime.md) | 不走 XRT 的直连 DRM 路线（研究分支，未落地） |
 
