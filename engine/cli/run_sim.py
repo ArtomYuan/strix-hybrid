@@ -4,6 +4,7 @@
             [--budgets 0.125,0.25,0.5,1,2]  (GiB)
             [--trace zipf|uniform|hotset] [--length 4000] [--seed 13]
             [--zipf-s 1.0] [--hot-frac 0.2 --hot-weight 0.9]
+            [--trace-jsonl TRACE.jsonl]     (measured router trace, protocol v0)
             [--json sim.json] [--md sim.md]
 
 When two or more files are given they are treated as the SAME model at different
@@ -12,6 +13,12 @@ shape on every file, same seed), and the only variable is bytes per expert.
 That is the A/B that answers the lab's low-bit claim as an engineering number
 (ROADMAP E1/E2 gate language).
 
+--trace-jsonl replaces the synthetic generators with a trace captured from the
+real router (`engine.backend.trace` protocol v0, e.g. written by the MOE_TRACE
+build of llama.cpp). The trace is read ONCE as (layer, expert) pairs and then
+replayed per file through that file's own unit ids, so the A/B still varies only
+bytes-per-expert. Every row then reports `trace_source=measured:<file>`.
+
 Every reported row carries its `trace_source`; synthetic traces are labelled as
 such. No row here is presented as a measured router hit rate.
 """
@@ -19,9 +26,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import sys
 
+from engine.backend.trace import read_trace
 from engine.core.placement.cache import CacheStats, ExpertCache, run_trace
 from engine.loader import gguf
 from engine.loader.gsq_rco import non_uniformity, units_of
@@ -31,6 +40,36 @@ GiB = 1 << 30
 
 def _expert_units(f: gguf.GGUFFile):
     return [u for u in units_of(f) if u.kind == "expert"]
+
+
+def _measured_events(trace_path: str):
+    """([(layer, expert_id), ...], n_decisions) from a measured trace, in trace order.
+
+    Order inside one routing decision is the recorded one (descending router
+    weight), so replaying it keeps the short-term locality the real router had.
+    """
+    events = []
+    trace = read_trace(trace_path)
+    for o in trace:
+        for e in o["experts"]:
+            events.append((o["layer"], e["id"]))
+    return events, len(trace)
+
+
+def _replay(events, ex_units):
+    """Map (layer, expert) to this file's unit ids; returns (uids, n_unmapped)."""
+    by_key = {}
+    for u in ex_units:
+        by_key.setdefault((u.layer, u.expert_index), []).append(u.uid)
+    out = []
+    unmapped = 0
+    for key in events:
+        uids = by_key.get(key)
+        if uids is None:
+            unmapped += 1
+            continue
+        out.extend(uids)
+    return out, unmapped
 
 
 def _make_trace(kind: str, n: int, length: int, a: argparse.Namespace):
@@ -62,6 +101,8 @@ def main(argv=None) -> int:
     ap.add_argument("--zipf-s", type=float, default=1.0)
     ap.add_argument("--hot-frac", type=float, default=0.2)
     ap.add_argument("--hot-weight", type=float, default=0.9)
+    ap.add_argument("--trace-jsonl", default=None,
+                    help="measured router trace (protocol v0); overrides --trace/--length/--seed")
     ap.add_argument("--json", dest="json_out", default=None)
     ap.add_argument("--md", dest="md_out", default=None)
     a = ap.parse_args(argv)
@@ -84,12 +125,36 @@ def main(argv=None) -> int:
         files.append((p, f, ex))
 
     budgets = [int(float(x) * GiB) for x in a.budgets.split(",")]
-    base_trace = _make_trace(a.trace, len(files[0][2]), a.length, a)
-    src = "synthetic:%s(len=%d,seed=%d,s=%.2f,hot=%.2f/%.2f)" % (
-        a.trace, a.length, a.seed, a.zipf_s, a.hot_frac, a.hot_weight)
+    events = None
+    n_decisions = 0
+    if a.trace_jsonl:
+        try:
+            events, n_decisions = _measured_events(a.trace_jsonl)
+        except (OSError, ValueError) as e:
+            print("TRACE %s: %s" % (a.trace_jsonl, e), file=sys.stderr)
+            return 2
+        if not events:
+            print("TRACE %s: no routing decisions" % a.trace_jsonl, file=sys.stderr)
+            return 2
+        src = "measured:%s(decisions=%d,expert_hits=%d)" % (
+            os.path.basename(a.trace_jsonl), n_decisions, len(events))
+        base_trace = None
+    else:
+        base_trace = _make_trace(a.trace, len(files[0][2]), a.length, a)
+        src = "synthetic:%s(len=%d,seed=%d,s=%.2f,hot=%.2f/%.2f)" % (
+            a.trace, a.length, a.seed, a.zipf_s, a.hot_frac, a.hot_weight)
     rows = []
     for p, f, ex in files:
-        trace = [ex[i].uid for i in base_trace]
+        if events is None:
+            trace = [ex[i].uid for i in base_trace]
+        else:
+            trace, unmapped = _replay(events, ex)
+            if unmapped:
+                print("WARN %s: %d (layer,expert) accesses have no unit (trace from another "
+                      "checkpoint?)" % (p, unmapped), file=sys.stderr)
+            if not trace:
+                print("SKIP %s: measured trace maps to no unit of this file" % p, file=sys.stderr)
+                return 2
         for b in budgets:
             st = run_trace(ExpertCache(b, ex), trace, src)
             d = st.as_dict()
@@ -119,7 +184,10 @@ def main(argv=None) -> int:
             json.dump({"trace_source": src, "rows": rows}, fh, ensure_ascii=False, indent=1)
         print("json -> %s" % a.json_out)
     if a.md_out:
-        L = ["# E1 预算扫描", "", "trace: `%s`（合成，未接真路由器；口径已标注）" % src, ""]
+        kind = ("实测路由器 trace，逐 token 回放（来源与机器见生成该 trace 的实验记录）；"
+                "不是无损，也不是合成" if events is not None
+                else "合成，未接真路由器；口径已标注")
+        L = ["# E1 预算扫描", "", "trace: `%s`（%s）" % (src, kind), ""]
         L += ["| 文件 | 预算 GiB | 常驻专家 | 覆盖(数量) | 命中率(次数) | 命中率(字节) | 驱逐 | 提升 |",
               "|:--|--:|--:|--:|--:|--:|--:|--:|"]
         for d in rows:

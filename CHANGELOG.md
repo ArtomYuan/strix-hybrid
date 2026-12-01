@@ -5,6 +5,7 @@
 ## [Unreleased]
 - 收束（2026-12-01）：E3（TP=2 跨机）按判据**停止速度线**——八个独立二进制、最好一次仍比单机慢 **+19.72%**（p50 5.956 对 4.975 ms/token）；逐次调用仪器把差距拆开后，集合算子**内部**只占 **11%**（+8.8 µs/层），其余 **72 µs/层在回调之外，未定位**。双机的价值因此改写为**容量**：专家分片每 rank 持 **53.692%**（2,261,379,072 B）、设备 **2,439.2 MiB**，对单机 **4,299.2 MiB**。本轮只改文档与状态板，不跑新实验、不重跑性能线。
 - 可见性：按管理员指令于 2026-11-29 恢复 **public**；变更前跑过标识扫描（工作树 106 文件 + 全历史 312 blob / 117 提交 / 提交信息，均 0 命中）与旧对象残留探测（`ba68a44`、`320e462`、`1f4c81b` 全部 422）。同日启用 ruleset `protect-master`：必须 PR、批准数 0、只允许 squash、禁强推、禁删分支、线性历史，`bypass_actors` 为空——**`master` 直推自此关闭**。
+- 收束（2026-12-01）：E3-min 记为 **COMPLETE**；E1b/E2 的 **"measured" 半边记为完成**，E1b 的"输出逐 token 不变"**明确记为未验**（本库没有前向路径，证据只到专家 slab 字节级）。E3（TP=2 跨机）的结果在 `feat/roce-transport` 分支上，按判据**停止速度线**——八个独立二进制、最好仍慢 **+19.72%**，集合算子内部只占差距 **11%**，其余 **72 µs/层在回调之外、未定位**；双机的价值改写为**容量**（专家分片每 rank 持 53.692%、设备 2,439.2 MiB，对单机 4,299.2 MiB）。本轮只改文档与状态板，不跑新实验、不重跑性能线。
 - 可见性：按管理员指令 `PATCH private`（2026-11-13），strix-hybrid 由 public 转为 **private**；外部主页/raw/codeload 实测 404、匿名 clone 401，owner refs 与 tags 完好。对外发布纪律不变，恢复 public 需另一次显式指令。
 
 - 新增 `tools/build/`（`toolchain.mk`、`lib-hash.sh`、`lib-check.sh`）与 `docs/build.md`：把 HIP 构建的
@@ -662,6 +663,57 @@
 - E3-min 离线件：`engine/backend/trace.py`（JSONL 路由 trace 协议 v0：校验/画像/hotness 侧车，ADR-0015 附件 A）、`engine/backend/adapter.py`（runner 契约，只组命令不谎称执行）、`engine/cli/trace_stats.py`。
 - `.tasks/TASK-001.md`：E3A 真 trace 捕获任务卡（done_when/evidence/子卡 001a-c；status=blocked 待指令）。
 - 测试新增 7 项：协议严格校验、measured→unit uid 映射、measured hotness 贯通 plan/cache、adapter 契约不越权（项数以 `make engine-test` 的输出为准）。
+- `engine/cli/run_sim.py`：新增 `--trace-jsonl`——用**实测路由器 trace**（协议 v0）替代合成生成器：
+  trace 只读一次、按 (layer, expert) 逐条回放，再经每个文件自己的单元 uid 展开，因此多量化 A/B 的唯一变量
+  仍是"每专家字节"；每行 `trace_source` 报 `measured:<file>(decisions=…,expert_hits=…)`。
+  不传该参数时行为完全不变（合成路径与标注维持原样）。
+- 测试 +2 项（项数以 `make engine-test` 输出为准）：`run_sim --trace-jsonl` 的 measured 标注与
+  "同一条序列喂所有文件"断言；trace 层号在 checkpoint 里不存在时拒绝（rc=2，不静默空跑）。
+- 测试 +4 项（共 31）：协议严格校验、measured→unit uid 映射、measured hotness 贯通 plan/cache、adapter 契约不越权。
+### 实测
+- olMoE-1B-7B q4_k_m 真路由 trace（45,855 条决策、16 层、每层 ≥1,200 个 token_pos）过了
+  `engine.backend.trace` 严格校验与 `build_hotness` 映射（3,072 个专家单元权重，0 个未知层/id）；
+  采集方法、三处读回陷阱与未达标项写在 `e3/artifacts/moe-trace.md`（内网笔记树，不进库）。
+- measured A/B（同一 trace、六个预算）：同字节预算下 q2_k 命中率更高（1 GiB 92.89% vs 79.20%）；
+  同"常驻字节占比"下两条量化线几乎重合（0.25 GiB 57.11% vs 57.00%）——位宽不改变路由。
+- 路由接近均匀：top1 占比 3.4–5.8%，覆盖 90% 访问需 54/64 个专家，"少数热专家"假设在 olMoE 上不成立。
+- UD-IQ4_XS（`qwen4exp`）在 host-a 上从源码构建 llama-k1 并跑通：4 片合计 **93,672,359,738 B** 权重加载成功，
+  同参数两轮生成的文本**逐字节相同**（sha256 `5f2c61ee…`）；两轮 prompt 97.1 / 98.7 t/s、generation
+  25.1 / 25.2 t/s（`-n 16`、512 上下文、单次短跑口径，**不作稳态性能结论**）。
+  方法与未做项（无 golden 对照）见内网 `e3/artifacts/udiq-runtime.md`。
+- GSQ-RCO 第 6 片：两台机器都没有该片，模型目录也没有任何来源信息，而 `SHA256SUMS`/`sizes.expected`/`verify.log`
+  三份清单**自身只有 5 项**——即"自校验全 OK 但模型不完整"。分片完整性算术（1042 vs 声明 1043）不闭合，
+  故运行时验证**未启动**（缺的是数据，不是代码）。
+### 新增
+- `engine/backend/trace.py::resolve_shards()` + `build_hotness` 分片感知：分片 checkpoint 的第一片只有元数据
+  （0 张量），旧实现单文件扫描会对真模型报 `checkpoint ... has no expert units`。现在按 `split.*` 解析全部
+  分片、校验"各片张量数合计 == `split.tensors.count`"（ADR-0017 C2），缺片先报缺片。
+  `--model` 也可传逗号分隔的显式分片列表。顺带记一个格式坑：**文件名 1-based（`-00001-of-00004`）而
+  `split.no` 0-based**，按 `split.no` 直接拼文件名会去找不存在的 `-00000-of-…`。
+- 测试 +5（`SplitCheckpointHotness`：全部分片解析、显式列表、缺片即报、张量算术不闭合即报、
+  单文件路径行为不变）；全量 **41 tests OK (skipped=4)**。
+### 实测
+- 第二个模型的真 trace：UD-IQ4_XS（`qwen4exp`，48 层 × 512 专家）**21,277 条决策、48/48 层**
+  （层 0–46 各 452 个位置、层 47 为 33），`top_k` 不一致 0 行，`build_hotness` 产出 **73,728** 个单元权重、
+  未知层 `[]`、专家 id 越界 0，分片张量算术 1224 == 声明 1224。
+  逐层 top1 占比 **0.4%–0.9%**、90% 覆盖需 **439–444/512** 个专家 → 与 olMoE 同向（"少数热专家"不成立）。
+  采集参数、未做项（该模型未做重跑复现、无量化 A/B）见内网 `e3/artifacts/moe-trace.md` §9。
+### 变更
+- `ROADMAP.md` 状态板按实测重写：E1b/E2 的 **"measured" 半边记为完成**（真路由 trace 换入，A/B 六预算逐行带 `trace_source=measured:<file>`），E1b 的"输出逐 token 不变"**明确记为未验**——证据只到专家 slab 字节级（3072 单元 sha256 全等）；**E3-min 新增为一整节并记为 COMPLETE**（两条真 trace：45,855 条 / 16 层、21,277 条 / 48 层，严格校验 + 三次逐字节一致）；E3 记为**负结果**并附八轮 × 单机对比表（+21.64 / +20.98 / +22.13 / +20.07 / +19.74 / +19.96 / +20.14 / +19.72 %）、"集合算子内部只占差距 11%"与容量表（53.692% / 2,439.2 MiB 对 100% / 4,299.2 MiB）；E3 的机器侧（`tools/runner/`、`tools/roce/`、ADR-0018）在 `feat/roce-transport` 分支，本分支只带 trace/引擎侧。
+- `engine/README.md` 补实测表，每张表带口径与来源：真路由 trace 两条（均标 `trace_source`）、**measured A/B 六预算**（1 GiB 79.20% → 92.89%、2 GiB 98.42% → 98.99%、4 GiB 两者 99.73% 且 0 驱逐；同常驻占比 0.25 GiB 57.00% vs 57.11%）、量化线加载器矩阵（UD-IQ4_XS 4/4、UD-IQ3_XXS 4/4、GSQ-RCO 5/5 且完整性算术不闭合）、运行时复证（UD-IQ4_XS 加载 **93,672,359,738 B** 两轮逐字节相同；GSQ-RCO 负向对照 rc=1 / 0.17 s；247.57 GiB 对 124 GiB UMA 的算术），以及"路由近均匀"这条负结果（olMoE top1 3.4–5.8%、90% 覆盖 54/64；qwen4exp 0.4–0.9%、439–444/512）。项数改为以 `make engine-test` 输出为准（本分支实测 **41 项**、`skipped=4`）。
+- `engine/README.md` 的"真件资产"由内网路径改成**取件 + 校验 + 跑测试的复现命令**（两个 olMoE 量化件按 `allenai/OLMoE-1B-7B-0924-GGUF`、Apache-2.0，落盘先比大小再比 sha256；权重不进 git）。`README.md`/`README.en.md` 只做最小干预：过期条目改指实测表、ADR 范围改为 0001–0017、补真件 env 与复现命令指引，章节结构未动、中英同步。
+### 修复
+- ADR 与"实测/负结果"小节对齐：ADR-0015 补第二个模型（qwen4exp 21,277 条 / 48 层）、measured A/B 换入与"路由近均匀"这条负结果；ADR-0016 补一次运行时实测（UD-IQ4_XS 93,672,359,738 B 两轮逐字节相同）并把 **GSQ-RCO 没有运行时证据**这条负结果写明（缺第 6 片 + 247.57 GiB 对 124 GiB UMA 装不下），顺带收掉"三条量化线都跑通"这种说法；ADR-0017 补契约的两次运行时检验（缺片时 0.17 s 即拒绝 = C2 的可执行形态；判据被改写为双机 `-n 64`）。
+- `README.md`/`README.en.md` 的过期指针：`engine/` 那行从"E3-min 离线件已铺 / 27 项单测"改为**已完成并指向实测表**；"真 runner 在 `.tasks/TASK-001.md`（阻塞待指令）"与"ADR 0001–0014"一并改到当前事实（TASK-001 已收口、ADR 到 0017）。两处中英同步，未改章节结构。
+- 逐条对账（round 2）：`engine/README.md` 的 E0 九行表与 E1 合成 trace 表有两处**证据缺失**（`e3/` 下没有产出它们的日志），已在表下写明，并把 E1 那条失效指针（合成版 `sim-ab.md` 已被 measured 版取代）改指到真正记录该数的那份文件；数字不删也不补。`ROADMAP.md` E0 的 `Evidence table` 同步注明。
+### 变更
+- ADR-0015（后端选型与 trace 提取）草案入库（status=proposed，随 TASK-001 开工定稿）；同日随 TASK-001 收口转为 accepted，见下条与「修复」里的 2026-12-01 追加。
+- ADR-0015 转 **accepted**：附件 A 协议已由 45,855 行实测 trace 验证，并补两条实现约束
+  （必须用调度器 eval callback 读回；`token_pos` 必须由 `ubatch.output` 映射）。
+- 新增 **ADR-0016**（基座与量化线复核：维持 llama.cpp fork + GGUF 单栈，SGLang 与 AWQ 不引入）
+  与 **ADR-0017**（UD_IQ/GSQ-RCO 契约 C1–C7：每张量 type/size 是唯一计量单位，分片完整性由 `split.*`
+  算术判定，清单不能作为完整性证据）；ADR 索引同步。
+### 新增
 - `AGENTS.md`：人与 Agent 共用的协作规则（启动/收尾顺序、修改边界、不可逆操作审批清单、身份与归属、安全基线、完成判定、交接契约、门禁位置、元规则）。
 - 协作入口六件：`.github/CODEOWNERS`、`.github/PULL_REQUEST_TEMPLATE.md`、`.github/ISSUE_TEMPLATE/{bug,feature}.yml` + `config.yml`、`SECURITY.md`、`CONTRIBUTING.md`，对应 `R011` / `R012` / `R013` / `R020` / `R010`；`docs/index.md` 治理节补两个入口。PR 模板里含 agent 参与声明与「怎么回滚」两节（`R048` / `R049`）。
 - 根文件补齐：`.editorconfig`（utf-8 / LF / 末尾换行 / Markdown 不 trim 行尾）与 `.gitattributes`（`* text=auto eol=lf` + 二进制判定），对应 `R015` / `R016`。仓库 blob 本来就是 LF（114 个文件），所以这次只声明、不重归一化。
@@ -683,7 +735,6 @@
 ### 修复
 - ADR 状态与"实测/负结果"小节对齐：ADR-0015 由 **proposed 转 accepted**（附件 A 的协议被 45,855 行真 trace 走通），并补上第二个模型（qwen4exp 21,277 条 / 48 层）、measured A/B 换入与"路由近均匀"这条负结果；ADR-0018 补一节收束清单（状态、实测项、负结果项），并把**构建统一那条根因与修法**写明白——两端 `libggml-hip` 不同不是源码问题，是**编译器解析到的 C++ 头不同**（一台只有 `c++/15`，另一台同时装了 15 与 16 而 clang 抓到 `c++/16`），一个参数钉住：`-DCMAKE_HIP_FLAGS=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15`；钉住后五个库与 150 个目标文件全部逐字节相同（`libggml-hip` 两端都是 `7d3242a150366052`、83,676,552 B），跨机 GPU 的 ids 与 logits 也逐字节相同（`rel_max=0.000000e+00`）。
 - `README.md`/`README.en.md` 的过期指针：`engine/` 那行从"E3-min 离线件已铺"改为**已完成并指向实测表**；"真 runner 在 `.tasks/TASK-001.md`（阻塞待指令）"改为指 `tools/runner/`（R1/R2 过闸门、E3 双机速度判据未过），并说明 `engine/parallel/{tp,ep}` 仍不存在。两处中英同步，未改章节结构。
-- 逐条对账（round 2）：`engine/README.md` 的 E0 九行表与 E1 合成 trace 表有两处**证据缺失**（`e3/` 下没有产出它们的日志），已在表下写明，并把 E1 那条失效指针（合成版 `sim-ab.md` 已被 measured 版取代）改指到真正记录该数的那份文件；数字不删也不补。`ROADMAP.md` E0 的 `Evidence table` 同步注明。
 - **round 36 的 `rel=2.949e-02` 口径是错的（round 37 更正）**：那一列记的是"v4/v8 的重结合"，实测是
   **对着 CPU 参考**测的——gate 脚本先算 `REF=/tmp/r36-ref-ngl$NGL.logits`，`refcpu` 分支之后才把 `NGL` 置 0，
   于是 CPU 腿把 GPU 参考的 logits 文件覆盖成自己的（今天 round 36 那份文件是 `d808a816dde28f5f`，正是 round 37
@@ -811,7 +862,6 @@
 - 文档账目修正：`docs/INDEX.md` → `docs/index.md`（大小写，`R022`）；`[Unreleased]` 不再写死测试计数（`R066`）；`README` 中英的 `tools/` 数量改成按用途描述（原「39 个」把 `security/scan_identifiers.py` 也算进去了）；`docs/decisions/README.md` 补 0015 行、`ARCHIVE.md` 给 `v0.1-lab` 标 Superseded（`R068`）。
 - 提交身份改造：`author` / `committer` 改为 `KujiraAgent[bot] <357582985+KujiraAgent[bot]@users.noreply.github.com>`，人类署名改为正文 `Co-authored-by: ArtomYuan <8846758+ArtomYuan@users.noreply.github.com>`；`AGENTS.md` 新增 §15，§4 与 §12 的旧口径改为指针。2026-11-12/13 的 4 个本地身份提交只记录、不改写。
 - `docs/adoption.md`：采用记录升到 `specVersion` **3.1.0**（3.0.0→3.1.0 判据零变化，重签）；未满足的 `should` 逐条写成书面偏离（R005 / R060 / R044），已清空的「已排期」表换成「本轮落地」表；设置表补 Release 行与「批准数 0 = 平台不强制」的说明。`docs/index.md` 的入口描述同步；**目标档位 L2 由 @ArtomYuan 于 2026-11-29 确认**，L1/L3 的取舍理由记在决定表第 1 行。顶部写入**符合性声明**（3.1.0 / L2，两处偏离指向「未采用」，`specVersion` 升号自动作废）。
-
 ## [v0.4.0](https://github.com/ArtomYuan/strix-hybrid/compare/v0.3.0...v0.4.0) (2026-11-12)
 
 ### 新增

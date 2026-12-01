@@ -19,7 +19,7 @@ engine/backend/adapter.py     runner 契约（命令拼装；不声称执行过�
 engine/cli/scan_gguf.py       命令行：跑闸门、出计划、写 json/md
 engine/cli/run_sim.py         命令行：同一模型不同量化的 A/B 预算扫描（`--trace` 合成 / `--trace-jsonl` 实测）
 engine/cli/trace_stats.py     命令行：`trace × model → hot.json + profile.md`（`trace_source` 从这里进下游）
-engine/tests/                 合成 GGUF + 真件断言，共 34 项（16 E0 + 11 E1 + 7 E3 协议级；4 项需真件 env）
+engine/tests/                 合成 GGUF + 真件断言，共 41 项（16 E0 + 11 E1 + 14 E3 侧：trace 协议 5、分片 checkpoint 5、measured 回放 2、adapter 契约 2；4 项需真件 env）
 ```
 
 依赖：只用标准库。任何有 `python3` 的机器都能跑（实测 py3.12 与 py3.14）。
@@ -119,7 +119,7 @@ ROADMAP 里的定义：**同一根权重文件，计划表里预测的字节合�
 **E1a 数据字节不变性（真件实测）**：tight（1 MiB+1 MiB 计划）与 loose（16 GiB+64 GiB 计划）两套放置下，
 olMoE 3072 个专家单元的 mmap sha256 逐单元全等——放置决策改变谁常驻，不改变任何字节；
 48 根 bulk 张量的切片首尾相接、总量精确等于张量字节（合成件上同样断言；当时全量 27 项全绿、内网机 5.0 s /
-Windows 0.6 s，现在全量 34 项，项数以 `make engine-test` 输出为准）。
+Windows 0.6 s，现在全量 41 项，项数以 `make engine-test` 输出为准）。
 
 口径与证据（对账后改写）：这张表是**合成 trace**（`trace_source=synthetic:*`），只证明机制与字节账目。
 它此前指向 `e3/trace/olmoe-q4km.sim-ab.md` 的"合成版"，但那个文件现在是 **measured 版**（就是上面 E2 节那张表），

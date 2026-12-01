@@ -34,7 +34,7 @@ src/ include/         2026-10 实验留下的引擎骨架（.sx 容器加载、K
 tools/                实验期工具（引擎子进程、selftest、打包与转换脚本）+ `security/scan_identifiers.py`（推送前标识扫描），面向 395（HIP gfx1151 + XRT）
 Makefile              构建上述骨架；通用 GPU 路径由 ggml 适配层提供，不在这里
 engine/               E0+E1+E2+E3-min 已落地并实测：加载/Placement/LRU 缓存计量/字节不变性/真路由 trace（45,855 条 / 16 层与 21,277 条 / 48 层）+ 命令行 + 单测（项数以 `make engine-test` 输出为准）；实测表见 engine/README.md
-docs/decisions/       ADR：架构决策与依据（索引见 docs/decisions/README.md；第一版只读 0009–0014 就够）
+docs/decisions/       ADR 0001–0018：架构决策与依据（索引见 docs/decisions/README.md；第一版只读 0009–0014 就够）
 docs/LESSONS.md       实验期的结论、口径与被否决的路
 ARCHIVE.md            实验记录外移的去处、锚点对照、重写与脱敏做了什么
 ROADMAP.md            引擎阶段计划（E0–E4，每阶段一个可测闸门）
