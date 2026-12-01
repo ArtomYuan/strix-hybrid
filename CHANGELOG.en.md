@@ -5,6 +5,7 @@
 ## [Unreleased]
 - Closure (2026-12-01): E3 (TP=2 across two machines) **stops its speed line** by its own criterion — eight separate binaries, and the best of them is still **+19.72%** slower than one box (p50 5.956 vs 4.975 ms/token). Per-call instrumentation splits the gap and puts only **11%** of it inside the collective (**+8.8 µs/layer**); the other **72 µs/layer sits outside the callback and is unlocated**. The two-machine value is therefore restated as **capacity**: an expert shard holds **53.692%** (2,261,379,072 B) per rank and **2,439.2 MiB** of device, against **4,299.2 MiB** on one box. This round changes documentation and the status board only; no new experiments, no re-run of the performance line.
 - Visibility: restored to **public** by owner instruction on 2026-11-29; before the change an identifier scan (106 working-tree files plus full history: 312 blobs / 117 commits / commit messages, 0 hits) and a stale-object probe (`ba68a44`, `320e462`, `1f4c81b` all 422) were run. A `protect-master` ruleset went live the same day: pull request required, 0 approvals, squash only, no force-push, no branch deletion, linear history, empty `bypass_actors` — **direct pushes to `master` are closed**.
+- Closure (2026-12-01): E3-min is recorded as **COMPLETE**; E1b/E2's **measured half is recorded as complete**, while E1b's "output unchanged token-for-token" is **explicitly recorded as unverified** (this repository has no forward path; the evidence stops at expert-slab bytes). E3 (TP=2 across two machines) is measured on the `feat/roce-transport` branch and **stops its speed line** by its own criterion — eight separate binaries, the best still **+19.72%** slower, only **11%** of the gap inside the collective and **72 µs/layer outside the callback and unlocated**. Its value is restated as **capacity** (an expert shard holds 53.692% per rank and 2,439.2 MiB of device against 4,299.2 MiB on one box). This round changes documentation and the status board only; no new experiments, no re-run of the performance line.
 - Visibility: by owner instruction (`PATCH private`, 2026-11-13), strix-hybrid moved from public to **private**; anonymous homepage/raw/codeload measured 404 and anonymous clone 401, while owner refs and tags are intact. Publication discipline is unchanged; becoming public again requires a separate explicit instruction.
 
 - Added `tools/build/` (`toolchain.mk`, `lib-hash.sh`, `lib-check.sh`) and `docs/build.md`, pinning
@@ -789,6 +790,66 @@
 - E3-min offline pieces: `engine/backend/trace.py` (JSONL routing-trace protocol v0: validation/profile/hotness sidecar, ADR-0015 Annex A), `engine/backend/adapter.py` (runner contract: command composition only, never claims execution), `engine/cli/trace_stats.py`.
 - `.tasks/TASK-001.md`: E3A real-trace capture task card (done_when/evidence/subcards 001a-c; status=blocked pending owner go).
 - 7 more tests added: strict protocol validation, measured→unit-uid mapping, measured hotness flowing through plan/cache, adapter boundary discipline (read the count from `make engine-test`).
+- `engine/cli/run_sim.py`: new `--trace-jsonl` — replaces the synthetic generator with a **measured
+  router trace** (protocol v0): the trace is read once, replayed as (layer, expert) pairs and expanded
+  through each file's own unit uids, so a quantisation A/B still varies only bytes-per-expert. Every row
+  reports `trace_source=measured:<file>(decisions=…,expert_hits=…)`; without the flag the behaviour is unchanged.
+- 2 more tests (count follows the `make engine-test` output): measured labelling plus "the same sequence
+  drives every file", and a trace layer that does not exist in the checkpoint is rejected (rc=2, no silent no-op).
+- 4 more tests (31 total): strict protocol validation, measured→unit-uid mapping, measured hotness flowing through plan/cache, adapter boundary discipline.
+### Measured
+- A real router trace for olMoE-1B-7B q4_k_m (45,855 decisions, 16 layers, ≥1,200 token positions per layer)
+  passes strict `engine.backend.trace` validation and the `build_hotness` mapping (3,072 expert-unit weights,
+  0 unknown layers/ids). Capture method, the three read-back traps and the open gaps live in
+  `e3/artifacts/moe-trace.md` (intranet notes tree, not in the repo).
+- Measured A/B on one trace, six budgets: at equal byte budget q2_k hits more (1 GiB 92.89% vs 79.20%);
+  at equal resident byte share the two quantisations nearly coincide (0.25 GiB 57.11% vs 57.00%) — bit width
+  does not change routing.
+- Routing is close to uniform: top-1 share 3.4-5.8% and 54 of 64 experts are needed for 90% of accesses,
+  so the "a few hot experts" assumption does not hold on olMoE.
+- UD-IQ4_XS (`qwen4exp`) built from source on host-a and ran: 4 shards totalling **93,672,359,738 B** loaded,
+  and two runs with identical args produced **byte-identical** text (sha256 `5f2c61ee…`); prompt 97.1 / 98.7 t/s
+  and generation 25.1 / 25.2 t/s (`-n 16`, 512 context, single short run — **not** a steady-state number).
+  Method and gaps (no golden reference) live in the intranet `e3/artifacts/udiq-runtime.md`.
+- GSQ-RCO shard 6: absent on both machines and the model directory carries no provenance, while
+  `SHA256SUMS` / `sizes.expected` / `verify.log` each contain only 5 entries — i.e. "self-check all OK" on an
+  incomplete model. The split arithmetic (1042 vs 1043 declared tensors) does not close, so the runtime check
+  was **not** started (missing data, not missing code).
+### Added
+- `engine/backend/trace.py::resolve_shards()` and shard-aware `build_hotness`: the first shard of a split
+  checkpoint carries metadata only (0 tensors), so the single-file scan used to fail on a real model with
+  `checkpoint ... has no expert units`. It now resolves every shard from `split.*`, checks that the shard
+  tensor counts add up to `split.tensors.count` (ADR-0017 C2) and reports a missing shard as a missing shard.
+  `--model` also accepts an explicit comma-separated shard list. Format trap recorded along the way:
+  **file names are 1-based (`-00001-of-00004`) while `split.no` is 0-based**.
+- 5 more tests (`SplitCheckpointHotness`: all shards resolved, explicit list, missing shard, tensor arithmetic
+  mismatch, single-file checkpoint unchanged); **41 tests OK (skipped=4)** in total.
+### Measured
+- A second model's real trace: UD-IQ4_XS (`qwen4exp`, 48 layers x 512 experts) — **21,277 decisions over 48/48
+  layers** (452 positions in layers 0-46, 33 in layer 47), 0 rows with a `top_k` mismatch, `build_hotness`
+  produced **73,728** unit weights with no unknown layers and no out-of-range expert ids, and the split tensor
+  arithmetic closed (1224 == declared 1224). Per-layer top-1 share **0.4%-0.9%**, 90% coverage needs
+  **439-444 of 512** experts — same direction as olMoE ("a few hot experts" does not hold).
+  Capture parameters and gaps (no repeat-run determinism, no quant A/B for this model) are in the intranet
+  `e3/artifacts/moe-trace.md` section 9.
+### Changed
+- The `ROADMAP.md` status board is rewritten from measurements: E1b/E2's **measured half is recorded as complete** (a real router trace drives the A/B and every budget row carries `trace_source=measured:<file>`), E1b's "output unchanged token-for-token" is **explicitly recorded as unverified** (the evidence stops at expert-slab bytes: 3072 units, sha256 all equal), **E3-min gains its own section and is COMPLETE** (two real traces: 45,855 rows / 16 layers and 21,277 rows / 48 layers, strictly validated, three runs byte-identical), and E3 is recorded as a **negative result** with the eight-round versus-single-machine table (+21.64 / +20.98 / +22.13 / +20.07 / +19.74 / +19.96 / +20.14 / +19.72 %), the "only 11% of the gap is inside the collective" correction and the capacity table (53.692% / 2,439.2 MiB against 100% / 4,299.2 MiB). E3's machine side (`tools/runner/`, `tools/roce/`, ADR-0018) lives on the `feat/roce-transport` branch; this branch carries the trace/engine side only.
+- `engine/README.md` gains measured tables, each with its methodology and source: two real router traces (both labelled with `trace_source`), the **measured A/B over six budgets** (1 GiB 79.20% → 92.89%, 2 GiB 98.42% → 98.99%, 4 GiB both 99.73% with zero evictions; at equal resident share 0.25 GiB 57.00% vs 57.11%), the quantization-line loader matrix (UD-IQ4_XS 4/4, UD-IQ3_XXS 4/4, GSQ-RCO 5/5 with the completeness arithmetic not closing), the runtime re-verification (UD-IQ4_XS loads **93,672,359,738 B** with two byte-identical runs; the GSQ-RCO negative control fails at rc=1 in 0.17 s; 247.57 GiB against a 124 GiB UMA), plus the "routing is near-uniform" negative result (olMoE top-1 3.4–5.8%, 90% coverage needs 54/64; qwen4exp 0.4–0.9%, 439–444/512). The quoted test count now defers to `make engine-test` (measured on this branch: **41 tests**, `skipped=4`).
+- `engine/README.md`'s checkpoint section no longer points at an intranet path: it carries **fetch, verify and run instructions** (both olMoE checkpoints from `allenai/OLMoE-1B-7B-0924-GGUF`, Apache-2.0 — compare the size and then the sha256 before trusting a file; weights stay out of git). `README.md`/`README.en.md` get minimal edits only: stale entries now point at the measured tables, the ADR range reads 0001–0017, the two checkpoint env variables and the repro pointer are added, section structure untouched, both languages in sync.
+### Fixed
+- ADRs aligned with their measured/negative sections: ADR-0015 gains the second model (qwen4exp, 21,277 rows / 48 layers), the measured-A/B swap-in and the "routing is near-uniform" negative result; ADR-0016 gains the runtime measurement (UD-IQ4_XS 93,672,359,738 B, two byte-identical runs) and states the **GSQ-RCO has no runtime evidence** negative result (missing shard 6, and 247.57 GiB does not fit a 124 GiB UMA), which retires the phrase "all three quant lines run"; ADR-0017 gains the contract's two runtime checks (a missing shard is refused in 0.17 s, the executable form of C2; the gate itself was restated as the two-machine `-n 64` form).
+- Stale pointers in `README.md`/`README.en.md`: the `engine/` line no longer says "E3-min offline pieces are in place / 27 unit tests" but records E3-min as **complete** and points at the measured tables; "the real runner lives in `.tasks/TASK-001.md` (blocked on owner instruction)" and "ADR 0001-0014" are brought up to date (TASK-001 closed, ADRs through 0017). Both languages in sync, section structure untouched.
+- Line-by-line reconciliation (round 2): two tables in `engine/README.md` are marked **evidence missing** — the nine-row E0 table and the synthetic-trace E1 table, since `e3/` holds no log that produced them — and E1's stale pointer (the synthetic `sim-ab.md`, since replaced by the measured version) now names the file that actually records those figures; no number was deleted or invented. `ROADMAP.md`'s E0 `Evidence table` line says the same.
+### Changed
+- ADR-0015 (backend selection and trace extraction) drafted into the repo (status=proposed; finalized when TASK-001 starts); it moved to accepted the same day when TASK-001 closed, see the next entry and the 2026-12-01 addition under Fixed.
+- ADR-0015 moved to **accepted**: Annex A is validated by 45,855 measured trace lines, plus two implementation
+  constraints that are now part of the protocol (read back via the scheduler eval callback; `token_pos` must be
+  mapped through `ubatch.output`).
+- Added **ADR-0016** (base and quant lines: keep the llama.cpp fork + GGUF single stack; SGLang and AWQ not
+  adopted) and **ADR-0017** (UD_IQ/GSQ-RCO contract C1-C7: per-tensor type/size is the only accounting unit,
+  shard completeness is decided by `split.*` arithmetic, manifests cannot prove completeness); decision index
+  updated.
+### Added
 - `AGENTS.md`: shared working rules for humans and agents (startup/close-out order, edit boundaries, irreversible-operation approval list, identity and attribution, security baseline, definition of done, handoff contract, gate location, meta-rules).
 - Collaboration entry points: `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/ISSUE_TEMPLATE/{bug,feature}.yml` plus `config.yml`, `SECURITY.md`, `CONTRIBUTING.md` (R011 / R012 / R013 / R020 / R010); two entries added to the governance section of `docs/index.md`. The PR template carries the agent-participation line and a rollback section (R048 / R049).
 - Root files: `.editorconfig` (utf-8 / LF / final newline / no trailing-whitespace trim in Markdown) and `.gitattributes` (`* text=auto eol=lf` plus binary detection), covering `R015` / `R016`. Blobs were already LF (114 files), so this declares the state without renormalising history.
@@ -815,7 +876,6 @@
 ### Fixed
 - ADR status now matches their measured/negative sections: ADR-0015 moves from **proposed to accepted** (appendix A's protocol is exercised by 45,855 real trace rows) and gains the second model (qwen4exp, 21,277 rows / 48 layers), the measured-A/B swap-in and the "routing is near-uniform" negative result; ADR-0018 gains a closure section (status, what was measured, what came out negative) and states the **build-unification root cause and its fix**: the two `libggml-hip` files differed not because of the sources but because of the **C++ headers the compiler resolved** (one box had only `c++/15`, the other had 15 and 16 installed and clang picked `c++/16`), pinned by one flag, `-DCMAKE_HIP_FLAGS=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15`. With it pinned, five libraries and 150 object files are byte-identical (`libggml-hip` is `7d3242a150366052`, 83,676,552 B on both ends) and the cross-machine GPU ids and logits are byte-identical too (`rel_max=0.000000e+00`).
 - Stale pointers in `README.md`/`README.en.md`: the `engine/` line no longer says "E3-min offline pieces are in place" but records E3-min as **complete** and points at the measured tables; "the real runner lives in `.tasks/TASK-001.md` (blocked on owner instruction)" now points at `tools/runner/` (R1/R2 pass their gates, E3's two-machine speed gate did not) and keeps `engine/parallel/{tp,ep}` marked as absent. Both languages in sync, section structure untouched.
-- Line-by-line reconciliation (round 2): two tables in `engine/README.md` are marked **evidence missing** — the nine-row E0 table and the synthetic-trace E1 table, since `e3/` holds no log that produced them — and E1's stale pointer (the synthetic `sim-ab.md`, since replaced by the measured version) now names the file that actually records those figures; no number was deleted or invented. `ROADMAP.md`'s E0 `Evidence table` line says the same.
 - **Round 36's `rel=2.949e-02` column was measured against the wrong reference (corrected in round 37)**: it
   was written up as "the v4/v8 re-association", but it is the comparison against the **CPU** reference. The gate
   script resolved `REF=/tmp/r36-ref-ngl$NGL.logits` before the `refcpu` branch forced `NGL=0`, so the CPU leg
@@ -984,7 +1044,6 @@
 - Documentation ledger fixes: `docs/INDEX.md` → `docs/index.md` (case, `R022`); `[Unreleased]` no longer hard-codes the test count (`R066`); the `tools/` line in both READMEs now describes the directory instead of counting it (the old "39" included `security/scan_identifiers.py`); `docs/decisions/README.md` gains the 0015 row and `ARCHIVE.md` marks `v0.1-lab` as Superseded (`R068`).
 - Commit identity switched to `KujiraAgent[bot] <357582985+KujiraAgent[bot]@users.noreply.github.com>`, with human attribution moved to a body trailer `Co-authored-by: ArtomYuan <8846758+ArtomYuan@users.noreply.github.com>`; `AGENTS.md` gains §15 and §4/§12 now point at it. The four 2026-11-12/13 commits made under a local identity are recorded as a deviation, not rewritten.
 - `docs/adoption.md`: the adoption record is bumped to `specVersion` **3.1.0** (3.0.0 → 3.1.0 changed no rules; re-signed); every unmet `should` is now a written deviation (R005 / R060 / R044), the empty "scheduled gaps" table is replaced by a "landed this round" table, and the settings table gains the release row plus the "0 approvals = not enforced by the platform" note. The `docs/index.md` entry follows; **target level L2 is confirmed by @ArtomYuan on 2026-11-29**, with the L1/L3 trade-offs recorded in decision row 1. The **conformance statement** now sits at the top (3.1.0 / L2, pointing at the two deviations in "not adopted", void on any `specVersion` bump).
-
 ## [v0.4.0](https://github.com/ArtomYuan/strix-hybrid/compare/v0.3.0...v0.4.0) (2026-11-12)
 
 ### Added

@@ -33,11 +33,11 @@ Revisit trigger
 | [0013](0013-not-on-strata.md) | Do not bolt multi-machine support onto Strata; own the scheduler, delegate kernels | accepted |
 | [0014](0014-repo-governance-experiment-split.md) | Split the experiment record into a private archive; rewrite and redact history in one pass | accepted |
 | [0015](0015-e3min-backend-trace.md) | E3-min backend = llama.cpp child process + own trace patch; JSONL router-trace protocol v0 | accepted |
+| [0016](0016-base-and-quant-lines.md) | Base stays the llama.cpp fork + GGUF quant lines; SGLang and AWQ are not adopted | accepted |
+| [0017](0017-udiq-gsqrco-contract.md) | UD_IQ/GSQ-RCO contract: per-tensor bytes as the only unit, shard completeness by `split.*` arithmetic | accepted |
 | [0018](0018-multirail-roce-transport.md) | Two independent RoCE v2 rails + a self-built multirail transport; no bandwidth-aggregation claim | accepted |
 
-**Branch note:** ADR-0016 and ADR-0017 (base and quant lines, UD_IQ/GSQ-RCO contract) live on the
-`feat/e3-min-moe-trace` branch; 0015 is here because its consumer side (`engine/backend/`) is in both.
-
 **Reading order for the first version of the engine:** 0009 → 0010 → 0011 → 0012 → 0013, then 0014 for why
-the history looks the way it does. 0001-0008 are lab-era records kept because their measurements and
-rejections still bind what we may re-litigate.
+the history looks the way it does; 0015–0017 are the E3-era records (trace protocol, base/quant re-review,
+quant-checkpoint contract). 0001-0008 are lab-era records kept because their measurements and rejections
+still bind what we may re-litigate.

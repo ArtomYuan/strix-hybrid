@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections import Counter, defaultdict
 from typing import Dict, List, Tuple
 
@@ -22,9 +23,52 @@ from engine.loader.gsq_rco import units_of
 
 PROTOCOL_VERSION = 0
 
+# llama.cpp split-checkpoint naming: "<prefix>-00002-of-00004.gguf"
+_SPLIT_NAME = re.compile(r"^(?P<pre>.*)-(?P<no>\d+)-of-(?P<tot>\d+)\.gguf$", re.IGNORECASE)
+
 
 class TraceError(ValueError):
     pass
+
+
+def resolve_shards(path: str) -> List[str]:
+    """Every shard file of one (possibly split) checkpoint, in `split.no` order.
+
+    ADR-0017 C2/C3: the first shard of a split checkpoint carries ONLY metadata
+    (`split.tensors.count` = the whole model), so scanning that one file reports
+    zero tensors and "no expert units" — which is what a real 4-shard checkpoint
+    did to this module. Completeness is decided by the `split.*` arithmetic, not
+    by a manifest: a missing sibling raises here instead of surfacing later as a
+    confusing "no expert units".
+
+    `path` may also be a comma-separated explicit list of shards.
+
+    Note the off-by-one that is part of the format: the FILE names are 1-based
+    (`-00001-of-00004.gguf`) while `split.no` inside the GGUF is 0-based. Deriving
+    file names from `split.no` directly looks for a `-00000-of-...` that never
+    exists — which is how this function first failed on a real 4-shard checkpoint.
+    """
+    if "," in path:
+        return [p.strip() for p in path.split(",") if p.strip()]
+    base = os.path.basename(path)
+    m = _SPLIT_NAME.match(base)
+    if not m:
+        return [path]
+    total = int(m.group("tot"))
+    if total <= 1:
+        return [path]
+    width = len(m.group("no"))
+    out = []
+    for i in range(total):
+        name = "%s-%0*d-of-%0*d.gguf" % (m.group("pre"), width, i + 1, width, total)
+        p = os.path.join(os.path.dirname(path) or ".", name)
+        if not os.path.exists(p):
+            raise TraceError(
+                "split checkpoint incomplete: shard %s is missing "
+                "(split.count=%d); ADR-0017 C2 — a manifest listing fewer shards "
+                "cannot prove completeness" % (name, total))
+        out.append(p)
+    return out
 
 
 def _validate_obj(o: dict, lineno: int) -> Tuple[int, int, List[Tuple[int, float]], int]:
@@ -111,10 +155,27 @@ def build_hotness(trace_path: str, gguf_path: str, weight_floor: float = 0.01
     never appear in the trace keep the floor (they stay cacheable, just cold).
     """
     trace = read_trace(trace_path)
-    f = gguf.scan(gguf_path)
-    ex_units = [u for u in units_of(f) if u.kind == "expert"]
+    shards = resolve_shards(gguf_path)
+    files = [gguf.scan(s) for s in shards]
+    declared = set()
+    for f in files:
+        v = f.kv.get("split.tensors.count")
+        if isinstance(v, int):
+            declared.add(v)
+    have = sum(f.n_tensors for f in files)
+    if len(declared) > 1:
+        raise TraceError("shards disagree on split.tensors.count: %s (ADR-0017 C2)"
+                         % sorted(declared))
+    if declared:
+        want = next(iter(declared))
+        if have != want:
+            raise TraceError(
+                "split tensor arithmetic does not close: shards carry %d tensors, "
+                "metadata declares %d (ADR-0017 C2)" % (have, want))
+    ex_units = [u for f in files for u in units_of(f) if u.kind == "expert"]
     if not ex_units:
-        raise TraceError("checkpoint %s has no expert units" % gguf_path)
+        raise TraceError("checkpoint %s has no expert units (%d shard(s) scanned)"
+                         % (gguf_path, len(files)))
     per_layer: Dict[int, Counter] = defaultdict(Counter)
     n_experts_seen: Dict[int, set] = defaultdict(set)
     for o in trace:
@@ -148,6 +209,8 @@ def build_hotness(trace_path: str, gguf_path: str, weight_floor: float = 0.01
         "trace_source": "measured:%s" % os.path.basename(trace_path),
         "trace_path": trace_path,
         "checkpoint": gguf_path,
+        "checkpoint_shards": [os.path.basename(s) for s in shards],
+        "tensors_in_shards": have,
         "layers_traced": len(per_layer),
         "layers_in_checkpoint": len(ck_layers),
         "layers_traced_unknown_to_checkpoint": unknown_layers,
