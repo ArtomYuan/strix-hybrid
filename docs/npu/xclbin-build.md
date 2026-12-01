@@ -47,7 +47,7 @@ tile `m=k=n=32`；当前最终件 `wa1536_K512_N512_t64_4r` 用 **`m=k=n=64`**
 | Peano（AIE 编译器） | `<mlir-aie-src>/ironenv/lib/python3.12/site-packages/llvm-aie` | `llvm-aie` 2026-09-21 构建；aiecc 用它编译 kernel 源码 |
 | 生成器源文件 | `programming_examples/basic/matrix_multiplication/whole_array/whole_array.py` | v1.4.4 内容，md5 `942bff95ecf013da49636a6f68a2f789` |
 
-> 上表的 `<mlir-aie-src>` / `<models-dir>` 是布局占位，按你自己的路径替换；绝对路径不入库（`documents/environment-independent`，见 agent-ready-repo-spec 3.3.0）。
+> 上表的 `<mlir-aie-src>` / `<models-dir>` 是布局占位，按你自己的路径替换；绝对路径不入库（`documents/environment-independent`，agent-ready-repo-spec 3.3.0，tag v3.3.0 已发布）。
 
 ## 3. 环境
 

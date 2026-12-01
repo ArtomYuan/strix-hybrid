@@ -48,7 +48,8 @@
   rows, mean 0.07, max 1.02) while each side is deterministic across runs, so it is not noise; up to 160 tokens and
   on decode steps they are still byte-identical. The boundary is measured, the cause is not: it is not located yet
   (suspected to be graph splitting / kernel selection changing with batch size).
-- Record-boundary pass (agent-ready-repo-spec 3.3.0, `documents/environment-independent`): content that only held
+- Record-boundary pass (agent-ready-repo-spec 3.3.0's `documents/environment-independent`, tag v3.3.0 published):
+  content that only held
   for one machine left the repository.
   - `docs/setup/395-b-npu.md` (host name, local source layout, local Python paths) became the
     machine-independent `docs/setup/npu-bringup.md`: the two reproducible traps stay (IOMMU off by default;

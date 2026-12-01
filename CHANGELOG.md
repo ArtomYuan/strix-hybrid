@@ -37,7 +37,8 @@
 - E4-b 的**已知边界**：把 prompt 拉长测到 320 token 时，EP 与单机的 logits 出现系统性小差异（4 行全部不同、
   均值 0.07、最大 1.02），而两端各自跑两次完全一致，所以不是噪声；≤160 token 与解码步仍逐字节相同。
   目前只有现象与分界，没有定位到原因（怀疑与批大小改变后图切分/算子选择有关），未修。
-- 记录边界整改（agent-ready-repo-spec 3.3.0 · `documents/environment-independent`）：把只对本机成立的内容移出库。
+- 记录边界整改（按 agent-ready-repo-spec 3.3.0 的 `documents/environment-independent`，tag v3.3.0 已发布）：
+  把只对本机成立的内容移出库。
   - `docs/setup/395-b-npu.md`（机器名 + 本机源码布局 + 本机 Python 路径）改写为与机器无关的
     `docs/setup/npu-bringup.md`：保留两处可复现的坑（IOMMU 默认关、memlock 8 MB 导致 XRT mmap 失败），
     写成「前提 + 事实 + 怎么验证」，路径换成 `<mlir-aie-src>` / `<xrt-src>` / `<venv>`；机器细节进本地日志。

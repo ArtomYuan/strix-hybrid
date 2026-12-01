@@ -3,7 +3,7 @@
 > **前提（哪个环境）：** 本文的步骤与错误文本来自一台 Ryzen AI MAX+ 395（`gfx1151`）的 Ubuntu 26.04.1、
 > kernel 7.0.0-38。换机型或换发行版内核，第 1、3 节的坑可能出现也可能不出现，第 6 节必须重跑。
 > **占位：** `<mlir-aie-src>`、`<xrt-src>`、`<venv>` 按你自己的目录替换——绝对路径不入库
-> （`documents/environment-independent`，agent-ready-repo-spec 3.3.0）。
+> （`documents/environment-independent`，agent-ready-repo-spec 3.3.0，tag v3.3.0 已发布）。
 
 NPU 不在第一版关键路径上（ADR-0009），这份文档是背景资料：把工具链搭起来需要的步骤，
 以及两处**不看就会踩**的坑。
