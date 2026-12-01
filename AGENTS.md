@@ -125,4 +125,4 @@
 - 合并方式：分支 → PR（由 bot 开）→ 人类批准 → squash；审批人只出现在批准记录里，不写进提交。
 - 禁止：任何 agent 用本地临时身份（形如 `agent@…local`）提交，或直接推送 `master`。
 - 历史偏差（只记录、不改写）：2026-11-12/13 的 4 个提交 `5a4d9a3`、`b78d7e6`、`f1d1031`、`9f41f3f` 的 committer 是本地 agent 身份（当时 agent 用本地身份直推 master）；保持原样，不做 rebase / filter-branch / force push。
-- 任务卡与本地现场记录：`DEVLOG.local.md`（`.gitignore` 的 `*.local.md` 已覆盖，不入库）；本库不再保留 `.tasks/`。
+- 任务卡与本地现场记录：`.local/devlog/<YYYY-MM-DD>.md`（整个 `.local/` 目录被 `.gitignore` 覆盖，不入库）；本库不再保留 `.tasks/`。
