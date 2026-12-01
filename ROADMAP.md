@@ -194,6 +194,6 @@ still bind our design are already restated in ADR 0009-0013 and in `ARCHIVE.md`.
 | E5 动态均衡 / 更细 EP | NOT STARTED | — |
 
 **下一条安全动作**：无待开工的手工步骤。E3 的速度线按判据停着（`STOP_SPEED_LINE`，重开需要新的判据或新的机器数），
-容量线的入口写在交付说明里（内网笔记树 `e3/DELIVERY.md`「下一轮的三个入口」）。G12 缺第 6 片是发布侧问题，
-需要人给片源；在此之前不重试加载。
+容量线的入口写在交付说明里（内网笔记树 `e3/DELIVERY.md`「下一轮的三个入口」）。G12 的片源已齐：第 6 片以 engram 表发布、文件名不带分片后缀（勘误见 ADR-0017），6/6 在盘、张量合计 1043；
+卡点因此从"缺片源"变成"247.57 GiB 装不进 124 GiB 单机"。
 禁止重复运行：主库历史上任何 filter-repo / force-push（除非按 AGENTS.md §3.4 重新审批并复走 ADR 0014 闸门）。
