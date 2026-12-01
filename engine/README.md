@@ -42,10 +42,11 @@ python3 -m engine.cli.trace_stats 真trace.jsonl 模型.gguf --json hot.json --m
 
 ## 真件资产（不进 git）
 
-两个 olMoE 量化件按 `allenai/OLMoE-1B-7B-0924-GGUF`（Apache-2.0）取，放在**内网机的 `~/models/gguf/olmoe-e1/`**：
+两个 olMoE 量化件按 `allenai/OLMoE-1B-7B-0924-GGUF`（Apache-2.0）取，放在 `$MODELS/olmoe-e1/`（`MODELS` 默认 `$HOME/models/gguf`）：
 
 ```bash
-mkdir -p ~/models/gguf/olmoe-e1 && cd ~/models/gguf/olmoe-e1
+MODELS=${MODELS:-$HOME/models/gguf}
+mkdir -p "$MODELS/olmoe-e1" && cd "$MODELS/olmoe-e1"
 # HF 仓 allenai/OLMoE-1B-7B-0924-GGUF 的 q4_k_m 与 q2_k 各一个文件；
 # 落盘后先比大小再比 sha256，与 HF 的 Content-Length 一致才算取完（半截文件曾被当真件哈希过两次）。
 sha256sum ./*.gguf && ls -l ./*.gguf
@@ -209,7 +210,7 @@ qwen4exp top1 占 0.4–0.9%、90% 覆盖要 **439–444/512**（均匀分别是
 2. **E1b 的"输出逐 token 不变"仍未验**：真 trace 已经能把 A/B 换成 measured，但"换放置不改输出"要靠前向路径，
    本仓库自己不做前向；现在的证据只到专家 slab 的字节级（3072 单元 sha256 全等）。
 3. **qwen4exp 那条 trace 没做复现件**，也**没有**该模型的量化 A/B（那台机只有一条量化线）。
-4. olMoE 真件放在内网机 `~/models/gguf/olmoe-e1/`（约 6.8 GB，Apache-2.0）；权重不进 git，复现命令在上面
+4. olMoE 真件放在 `$MODELS/olmoe-e1/`（约 6.8 GB，Apache-2.0）；权重不进 git，复现命令在上面
    「真件资产」一节——这一节就是替代旧文档里"资产在内网某路径"这类失效指针的东西。
 
 ## 下一步

@@ -15,7 +15,7 @@
 | 轮次 | 手段 | e2e |
 |:--|:--|--:|
 | 起点 | Arc 脚手架（embed 与 lm_head 各起一个 torch 子进程） | 33.7 s |
-| 1 | 删脚手架，embed / final norm / lm_head 回 `.sx` 本机路径 | 21.4 s |
+| 1 | 删脚手架，embed / final norm / lm_head 回 `.sx` 本地路径加载 | 21.4 s |
 | 2 | 逐位 CRC32 → 表驱动 + 校验戳（每请求 13.2 s） | 8.07 s |
 | 3 | scratch 复用（1 MiB × 16128 次分配） | 7.35 s |
 | 4 | pack cache mmap（每请求 1.35 GiB → 1 ms） | 6.61 s |
@@ -58,7 +58,7 @@
         embed（torch XPU）→ scp → NPU prefill → scp → lm_head（torch XPU）→ decode
         每请求两个 Python 解释器：启动 3.45 s + 载 HF 权重 1.3 s ×2 ≈ 10.8 s，实际计算 0.7 s
         问题：请求路径跨到第二台机器，违反"自有格式、一次加载"的契约
-阶段 1  .sx 本机路径
+阶段 1  .sx 本地路径加载
         embed = 行取 + int8 反量化（5 ms）；final norm + lm_head = RMSNorm + int8 GEMV（21 ms）
         engine 整个搬到 host-b，请求路径单机
 阶段 2  GPU 主 lane（未完成，见 §8）

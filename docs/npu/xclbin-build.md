@@ -39,21 +39,23 @@ tile `m=k=n=32`；当前最终件 `wa1536_K512_N512_t64_4r` 用 **`m=k=n=64`**
 
 | 组件 | 版本/路径 | 说明 |
 |:--|:--|:--|
-| NPU 设备 | `/dev/accel0`，`npu2`（XDNA2，8 列） | `amd_iommu=on iommu=pt` + amdxdna，见 `docs/setup/395-b-npu.md` |
+| NPU 设备 | `/dev/accel0`，`npu2`（XDNA2，8 列） | `amd_iommu=on iommu=pt` + amdxdna，见 `docs/setup/npu-bringup.md` |
 | XRT（用户态） | `/opt/xilinx/xrt`；`xrt-smi --version` = 2.25.37 | 运行时链接 `/opt/xilinx/xrt/lib`；构建 kernel 不用 xrt-smi |
-| mlir-aie 源码 | `/home/user/source/mlir-aie`，tag **v1.4.4**，commit `e5c705c7b04bb8470db7364287843ba96e487a6e` | aiecc / aie-opt 在 `build/bin` |
-| mlir-aie Python 包 | **`/home/user/source/mlir-aie/build/python`**（v1.4.4 构建树） | **不能用** `ironenv/lib/python3.12/site-packages` 里 pip 装的 1.3.4 wheel：没有 `DispatchTime`，`whole_array.py` 导入即失败 |
-| mlir-aie venv | `/home/user/source/mlir-aie/ironenv`（Python 3.12） | 提供运行时依赖 |
-| Peano（AIE 编译器） | `/home/user/source/mlir-aie/ironenv/lib/python3.12/site-packages/llvm-aie` | `llvm-aie` 2026-09-21 构建；aiecc 用它编译 kernel 源码 |
+| mlir-aie 源码 | `<mlir-aie-src>`，tag **v1.4.4**，commit `e5c705c7b04bb8470db7364287843ba96e487a6e` | aiecc / aie-opt 在 `build/bin` |
+| mlir-aie Python 包 | **`<mlir-aie-src>/build/python`**（v1.4.4 构建树） | **不能用** `ironenv/lib/python3.12/site-packages` 里 pip 装的 1.3.4 wheel：没有 `DispatchTime`，`whole_array.py` 导入即失败 |
+| mlir-aie venv | `<mlir-aie-src>/ironenv`（Python 3.12） | 提供运行时依赖 |
+| Peano（AIE 编译器） | `<mlir-aie-src>/ironenv/lib/python3.12/site-packages/llvm-aie` | `llvm-aie` 2026-09-21 构建；aiecc 用它编译 kernel 源码 |
 | 生成器源文件 | `programming_examples/basic/matrix_multiplication/whole_array/whole_array.py` | v1.4.4 内容，md5 `942bff95ecf013da49636a6f68a2f789` |
+
+> 上表的 `<mlir-aie-src>` / `<models-dir>` 是布局占位，按你自己的路径替换；绝对路径不入库（`documents/environment-independent`，agent-ready-repo-spec 3.3.0，tag v3.3.0 已发布）。
 
 ## 3. 环境
 
 ```bash
-source /home/user/source/mlir-aie/ironenv/bin/activate
-export PATH=/home/user/source/mlir-aie/build/bin:/home/user/source/mlir-aie/ironenv/lib/python3.12/site-packages/llvm-aie/bin:$PATH
-export PYTHONPATH=/home/user/source/mlir-aie/build/python
-export LD_LIBRARY_PATH=/home/user/source/mlir-aie/build/lib:/home/user/source/mlir-aie/ironenv/lib/python3.12/site-packages/mlir_aie/lib
+source <mlir-aie-src>/ironenv/bin/activate
+export PATH=<mlir-aie-src>/build/bin:<mlir-aie-src>/ironenv/lib/python3.12/site-packages/llvm-aie/bin:$PATH
+export PYTHONPATH=<mlir-aie-src>/build/python
+export LD_LIBRARY_PATH=<mlir-aie-src>/build/lib:<mlir-aie-src>/ironenv/lib/python3.12/site-packages/mlir_aie/lib
 ```
 
 ## 4. 构建命令
@@ -61,7 +63,7 @@ export LD_LIBRARY_PATH=/home/user/source/mlir-aie/build/lib:/home/user/source/ml
 在生成器目录执行（`--xclbin-path`/`--insts-path` 是编译模式，不跑 NPU）：
 
 ```bash
-cd /home/user/source/mlir-aie/programming_examples/basic/matrix_multiplication/whole_array
+cd <mlir-aie-src>/programming_examples/basic/matrix_multiplication/whole_array
 python3 whole_array.py \
   -M <M> -K <K> -N <N> -m 32 -k 32 -n 32 \
   --n-aie-cols <1|2|4|8> --b-col-maj 0 --c-col-maj 0 \
@@ -82,7 +84,7 @@ python3 whole_array.py \
 
 `bench/npu/xclbin/build_kernels.sh` 是上述命令的封装（`--all` 构建全部、`--verify`
 校验 md5 判据、`--clean` 让 `NPU_CACHE_HOME` 指向临时目录强制完整构建）。
-JIT 缓存命中时一次构建 <1 s；`--clean` 完整构建约 1–2 min。缓存位置 `~/.npu/cache/`
+JIT 缓存命中时一次构建 <1 s；`--clean` 完整构建约 1–2 min。缓存位置 `<npu-jit-cache>`
 （`objects/` 是 kernel 目标文件缓存，`builds/` 是 per-design 成品缓存）。
 
 tile64 最终件的可重建判据（同一配方重建后 `--verify` 应输出 `VERIFY-OK`）：
@@ -138,7 +140,7 @@ SX_INSTS=bench/npu/xclbin/artifacts/wa1536_K512_N512_8c.bin \
 # 4c 基线重建件：先 `git checkout 5538096 -- tools/sx-npu-all.cpp src/backends/npu_xrt.cpp`
 # 后 make sx-npu-all（或用已构建的 4c 时代二进制）
 SX_ALL=1 SX_PACK_CACHE=/tmp/sx_pack_old ./sx-npu-all \
-  /home/user/models/Qwen3-1.7B-gptq-xpu.sx \
+  <models-dir>/Qwen3-1.7B-gptq-xpu.sx \
   <rebuilt-4c>.xclbin <rebuilt-4c>.bin 0 /tmp/prof_in.bin
 md5sum -c bench/npu/xclbin/base_expected_abs.md5   # 期望 28/28
 
@@ -148,7 +150,7 @@ md5sum -c bench/npu/xclbin/base_expected_abs.md5   # 期望 28/28
 本轮实测：4c 重建件（UUID 不同）+ 4c 时代二进制第一次跑 28 层 **5.618 s /
 `npu_ms=3956.229` / md5 28/28**（日志 `/tmp/npu-lab/logs/repro_rebuilt.log`；
 输入 `/tmp/prof_in.bin` md5 `09cdaea834360446bd7f432c89e3780d`）；最终 8c 重建件
-+ HEAD 二进制 **28/28**（本机与独立复核各一次）。即 **xclbin 元数据不同，
++ HEAD 二进制 **28/28**（执行方与复核方各一次）。即 **xclbin 元数据不同，
 功能完全同一**。
 
 A/B/C 三个新 kernel 的数值正确性另用 `bench/npu/callbench.cpp` 做纯整型逐元素比对
@@ -166,5 +168,5 @@ A/B/C 三个新 kernel 的数值正确性另用 `bench/npu/callbench.cpp` 做纯
 - `n_aie_cols=8` 用满 32 个 core；再叠 `M`（limb 堆叠）不超 L1/L2 容量（每 core 12×4 个 32×32 输出块）。
 - xclbin 的 UUID 随机是工具链行为，不是失败；不要为了让 md5 相同去改 UUID，也不要拿整体
   md5 相符当作可重建性判据。
-- 本配方依赖 `~/source/mlir-aie` 的 v1.4.4 构建树与 Peano；换版本前必须先按 §5 重跑判据，
+- 本配方依赖 `<mlir-aie-src>` 的 v1.4.4 构建树与 Peano；换版本前必须先按 §5 重跑判据，
   否则 `input_with_addresses.mlir` 的指令调度可能变化。
