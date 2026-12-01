@@ -150,4 +150,41 @@ security-scan:
 engine-trace:
 	$(ENGINE_PY) -m engine.cli.trace_stats $(TRACE) $(MODEL) --md trace_profile.md
 
-.PHONY: engine-test engine-gate engine-plan engine-sim engine-trace security-scan
+# ---- tools/roce/ (M1): self-contained C++ transport, needs libibverbs ----
+# Building here proves the target exists; running the pair needs two machines
+# with RoCE ports (see e3/scripts/roce_run.py in the private notes tree).
+roce-test:
+	$(MAKE) -C tools/roce roce-test
+	$(MAKE) -C tools/roce roce-test-asan
+
+roce-bench:
+	$(MAKE) -C tools/roce roce-bench
+
+roce-clean:
+	$(MAKE) -C tools/roce clean
+
+# ---- tools/runner/ (M2): self-hosted runner + collectives as graph operators ----
+# Needs a llama.cpp build tree to link against: set LLAMA_SRC (default
+# $(HOME)/src/llama-k1, libs from $(LLAMA_SRC)/build-k1/bin).
+# `runner` is the R1 binary (byte-gate vs the CLI); `runner-comm` is the R2
+# two-rank driver that runs allreduce/alltoallv as ggml graph nodes.
+runner:
+	$(MAKE) -C tools/runner runner
+
+runner-comm:
+	$(MAKE) -C tools/runner comm_pair
+
+runner-clean:
+	$(MAKE) -C tools/runner clean
+
+.PHONY: engine-test engine-gate engine-plan engine-sim engine-trace security-scan \
+	roce-test roce-bench roce-clean runner runner-comm runner-clean lib-hash lib-check
+
+# ---- tools/build/: toolchain pin + two-machine artifact check ----
+include tools/build/toolchain.mk
+
+lib-hash:
+	bash tools/build/lib-hash.sh "$(LLAMA_LIBDIR)"
+
+lib-check:
+	bash tools/build/lib-check.sh "$(A_HOST)" "$(B_HOST)" "$(LLAMA_LIBDIR)"
