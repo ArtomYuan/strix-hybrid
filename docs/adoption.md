@@ -12,7 +12,10 @@
 
 > **符合性声明**：本仓库符合 `agent-ready-repo-spec` **3.3.1**，目标档位 **L2**。
 >
-> 两处未满足的 `should`（`settings/ci-exists`、`settings/main-protection` 的必需检查一项）见下方「未采用」；
+> **三处未满足的 `should`**（`settings/ci-exists`、`settings/main-protection` 的必需检查一项、
+> `governance/owner`）见下方「未采用」。
+> **三处判为「不适用」**（`settings/workflow-permissions`、`layout/tool-settings`、
+> `agent-config/permissions-deny`——前提不成立：本库没有 `.github/workflows/`，也没有仓内工具配置）见「不适用」节。
 > 其余 `should` 均已满足并写明落点。本声明在 `specVersion` 升号时自动作废，按复审日期重签。
 
 ## 决定
@@ -26,7 +29,7 @@
 | 5 | 提交规范 | 仅文档约定，无 commitlint | `AGENTS.md` §12 |
 | 6 | 提交身份 | `KujiraAgent[bot] <357582985+KujiraAgent[bot]@users.noreply.github.com>`；人类署名走正文 `Co-authored-by:` | `AGENTS.md` §15 |
 | 7 | agent 指令形态 | 单根 `AGENTS.md`，无平台级指令文件 | `AGENTS.md` |
-| 8 | 权限基线 | 不适用：本库无仓内共享工具配置文件 | 见「未采用」 |
+| 8 | 权限基线 | 不适用：本库无仓内共享工具配置文件 | 见「不适用」节 |
 | 9 | 硬约束形态 | 本地门禁（`make engine-test` / `make security-scan`）+ GitHub ruleset | `Makefile`、`AGENTS.md` §11、ruleset |
 | 10 | 文档集 | README（双语）/ LICENSE + NOTICE / CHANGELOG（双语）/ ADR / ARCHIVE / ROADMAP / CONTRIBUTING / SECURITY | 对应文件本身 |
 | 11 | 发布物 | 每个版本 tag + Release 页（四节正文 + 升号理由） | `releases/tag/v0.2.0` 起的 3 个 Release 页 |
@@ -37,7 +40,7 @@
 ## 未采用
 
 > 写清「不做」与「为什么」。不写，下一个人会当成漏了，然后顺手补错。
-> **本节每条都是某个未满足的 `should` 的书面理由**——即符合性声明的条件 2。
+> **本节每条要么是某个未满足的 `should` 的书面理由（条件 2），要么是明确不采用的 `may`**——后者不影响符合性，保留是为了让人知道那是决定，不是遗漏。
 
 - **CI workflow（`settings/ci-exists`，旧 `R005`）** —— 家族规范 `AGENTS.md` §8「GitHub 不存 workflows」，门禁全部在本地（`make engine-test` / `make security-scan`）。
   **代价已认**：PR 上没有可拒绝 agent 的机器依据，检查只能靠人在本地跑。
@@ -49,10 +52,15 @@
   **恢复路径**：出现第二位人类维护者时，把 `/AGENTS.md`、`/.github/` 指给第二人并打开该开关。
 - **CODE_OF_CONDUCT（`documents/code-of-conduct`，旧 `R021`）** —— 单人维护，不收外部贡献。
 - **commitlint（`governance/commit-lint-carrier`，旧 `R028`）** —— 无自动生成 CHANGELOG 的需求；格式由 `AGENTS.md` §12 约束。
-- **workflow 的 `permissions` 与第三方 Action 固定 SHA（`settings/workflow-permissions`，旧 `R061`）** —— 不适用：本库没有 `.github/workflows/`，该条的前提不成立。
-  与上面 R005 同源；一旦引入 workflow，这条立即生效（显式声明 `permissions`、第三方 Action 固定到 40 位 SHA）。
-- **共享工具配置文件 / `permissions.deny`（`R024` / `R026`）** —— 本库没有仓内的工具配置文件（Agent 配置在设备上）。**条件一旦成立（引入仓内配置），这两条立即生效**：文件必须提交、`deny` 必须非空。
 - **`require_extra_approval_for_unattributed_changes`** —— ruleset 里**显式设为 `false`**（GitHub 默认 `true`；单人库 + bot 代提交会把 PR 永久锁死）。有第二位复核人时再打开。
+
+## 不适用
+
+> 条件式判据的前提在本库不成立，**不计入偏离**。写清楚是哪个前提不成立，否则下一个人会当成漏了。
+
+- `settings/workflow-permissions`（旧 `R061`）—— 本库没有 `.github/workflows/`，无 workflow 可声明 `permissions`、无第三方 Action 可钉 SHA。
+- `layout/tool-settings`（旧 `R024`）—— 本库不提交仓内的共享工具配置文件（agent 配置在设备上，见 `AGENTS.md` §15 与 `.gitignore`）。
+- `agent-config/permissions-deny`（旧 `R026`）—— 同上，没有仓内权限声明文件，`deny` 清单无落点。
 
 ## 本轮落地（2026-11-29）
 
@@ -99,3 +107,5 @@
 - 2026-12-02 由 3.1.0 重签到 3.3.1：新增的 `governance/commit-identity`（3.2.0）与
   `documents/environment-independent`（3.3.0）两条 `should` **均已满足**，落点见决定表第 13、14 行；
   3.3.1 只改本地日志落点（`.local/devlog/<YYYY-MM-DD>.md`），判据未变。判据无收紧，档位维持 L2。
+- 同日修正：声明把「未满足的 `should`」与「前提不成立的**不适用**项」分开表述——
+  `governance/owner` 补入未满足清单，三条前提不成立的判据（`R061`、`R024`、`R026`）移入「不适用」节。
