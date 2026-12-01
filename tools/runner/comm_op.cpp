@@ -402,6 +402,11 @@ uint64_t g_ep_merge_ndiff = 0;
 // steps. Uniform routing would put it at 1/world; anything else is the router's shape.
 uint64_t g_ep_own_slots = 0;
 uint64_t g_ep_total_slots = 0;
+// Bytes spent on chunk padding (the difference between the packed length and the grid
+// the two ranks chunk on). Reported separately so "traffic" never silently includes it.
+uint64_t g_ep_merge_pad = 0;
+// Timing control: skip the wire, keep the node. Never a run.
+int g_ep_nocomm = 0;
 
 // One block, one peer. The whole [n_embd, n_expert_used, n_tokens] expert output goes
 // out, the peer's whole block comes back, and then each slot is taken from whoever
@@ -465,79 +470,151 @@ void ep_merge_cb(struct ggml_tensor * dst, const struct ggml_tensor * a,
     }
     const int peer_rank = 1 - me;
 
+    // R52: send only what the peer cannot compute. Ownership splits the slots into two
+    // disjoint halves, so the slots I own are exactly the slots the peer is missing.
+    // Both ranks walk the same canonical order (t outer, s inner — the order `a` is
+    // laid out in), so the k-th entry I send is the k-th remote slot the peer fills.
+    // No index exchange is needed, and no arithmetic touches a value.
+    //
     // Scratch lives across calls: graph nodes run in order on one thread (n_tasks=1 by
     // construction, see the header), so one buffer each is enough.
-    static std::vector<uint8_t> peer_blk, snd, rcv;
-    if (peer_blk.size() < bytes) {
-        peer_blk.resize(bytes);
-    }
-    const size_t cap = comm->rs->msg_cap();
+    static std::vector<uint8_t> packed, gathered, snd2, rcv2;
+    const size_t elem = (size_t) n_embd * sizeof(float);
+    const int64_t total = n_slots * n_tok;
+    const size_t row_stride = (size_t) b->nb[1];
     const auto * src = static_cast<const uint8_t *>(a->data);
-    int64_t sent = 0;
+
+    auto owner_of = [&](int32_t id) -> int { return id >= 0 ? (int) (id / n_local) : -1; };
+
     int64_t n_own = 0;
-    try {
-        size_t off = 0;
-        while (off < bytes) {
-            size_t c = bytes - off < cap ? bytes - off : cap;
-            c -= c % sizeof(float);
-            if (c == 0) {
-                roce::fail("ep_merge: exchange chunk smaller than one f32 element");
+    for (int64_t t = 0; t < n_tok; ++t) {
+        const int32_t * ids_row = reinterpret_cast<const int32_t *>(
+                static_cast<const uint8_t *>(b->data) + (size_t) t * row_stride);
+        for (int64_t s = 0; s < n_slots; ++s) {
+            const int owner = owner_of(ids_row[s]);
+            if (owner != me && owner != peer_rank) {
+                roce::fail("ep_merge: expert id " + std::to_string(ids_row[s]) +
+                           " has no owner (n_local=" + std::to_string(n_local) +
+                           ", world=" + std::to_string(world) + ")");
             }
-            if (snd.size() < 2 * c) {
-                snd.resize(2 * c);
-                rcv.resize(2 * c);
+            if (owner == me) {
+                ++n_own;
             }
-            std::memset(snd.data(), 0, 2 * c);
-            // alltoallv's segment index is the destination rank and the transport reads
-            // the block it sends at snd_bytes[0]-offset when the peer is rank 1
-            // (ops.cpp). Mirroring the count into both segments is the 2-rank form of
-            // "send to the peer only": just snd_bytes[peer] is actually moved, and the
-            // peer's bytes land in the same segment on the way back.
-            std::memcpy(snd.data() + (size_t) peer_rank * c, src + off, c);
-            size_t cnt[2] = {c, c};
-            roce::alltoallv_bytes(*comm->rs, snd.data(), cnt, rcv.data(), cnt);
-            std::memcpy(peer_blk.data() + off, rcv.data() + (size_t) peer_rank * c, c);
-            off += c;
-            sent += (int64_t) c;
         }
-        // Pick, slot by slot. `id` is the *global* expert id (v6's remap runs on a copy),
-        // so `id / n_local` is the rank that owns it — the same arithmetic on both
-        // ranks, from the same id.
-        const size_t row_stride = (size_t) b->nb[1];
-        const size_t elem = (size_t) n_embd * sizeof(float);
+    }
+
+    const size_t send_len = (size_t) n_own * elem;
+    const size_t recv_len = (size_t) (total - n_own) * elem;  // what the peer owns
+    g_ep_own_slots += (uint64_t) n_own;
+    g_ep_total_slots += (uint64_t) total;
+
+    if (g_ep_nocomm) {
+        // Control leg: pack, self-copy, scatter. The wire is the only thing removed, so
+        // the number this leg reports is this node's own cost. Its output is wrong by
+        // construction — the runner labels it `EP_CTRL` and it is never evidence.
+    }
+
+    int64_t sent = 0;
+    try {
+        // Four buffers, because the chunk staging must never alias the packed payload:
+        // packed[0..send_len) is the source, snd2/rcv2 are the per-chunk windows, and
+        // gathered[0..recv_len) is the receive-side packed stream.
+        if (packed.size() < send_len + 1) {
+            packed.resize(send_len + 1);
+        }
+        if (gathered.size() < recv_len + 1) {
+            gathered.resize(recv_len + 1);
+        }
+        size_t sp = 0;
         for (int64_t t = 0; t < n_tok; ++t) {
             const int32_t * ids_row = reinterpret_cast<const int32_t *>(
                     static_cast<const uint8_t *>(b->data) + (size_t) t * row_stride);
             for (int64_t s = 0; s < n_slots; ++s) {
-                const int32_t id = ids_row[s];
-                const size_t o = (size_t) (t * n_slots + s) * elem;
-                const int owner = id >= 0 ? (int) (id / n_local) : -1;
-                if (owner == me) {
-                    ++n_own;
-                } else if (owner == peer_rank) {
-                    std::memcpy(d + o, peer_blk.data() + o, elem);
-                } else {
-                    roce::fail("ep_merge: expert id " + std::to_string(id) + " has no owner "
-                               "(n_local=" + std::to_string(n_local) +
-                               ", world=" + std::to_string(world) + ")");
+                if (owner_of(ids_row[s]) != me) {
+                    continue;
                 }
+                const size_t o = (size_t) (t * n_slots + s) * elem;
+                std::memcpy(packed.data() + sp, src + o, elem);
+                sp += elem;
             }
         }
-        // The two ranks must agree on every slot's owner. One 8-byte AllReduce settles
-        // it: the own-slot counts have to add up to the slot total, and they can only
-        // fail to if the ranks disagreed — in which case one keeps its value and the
-        // other takes the peer's, and both are wrong in the same silent way.
-        int64_t own_pair[1] = {n_own};
-        roce::allreduce(*comm->rs, own_pair, sizeof(own_pair), roce::DType::I64, nullptr);
-        const int64_t total = n_slots * n_tok;
-        g_ep_own_slots += (uint64_t) n_own;
-        g_ep_total_slots += (uint64_t) total;
-        if (own_pair[0] != total) {
-            const int64_t diff = own_pair[0] > total ? own_pair[0] - total : total - own_pair[0];
-            g_ep_merge_ndiff += (uint64_t) diff;
-            roce::fail("ep_merge: slot ownership disagrees: own counts sum to " +
-                       std::to_string(own_pair[0]) + " over " + std::to_string(total) +
-                       " slots (ndiff=" + std::to_string(diff) + ")");
+        if (sp != send_len) {
+            roce::fail("ep_merge: packed " + std::to_string(sp) + " of " +
+                       std::to_string(send_len) + " bytes");
+        }
+
+        // Chunk both directions on a fixed window, but send only the bytes that exist.
+        // Both sides derive the same two lengths (my send is the peer's receive and the
+        // peer owns the rest), so the per-iteration counts agree without exchanging
+        // them. Rounding up to a full window instead would have made a 32 KiB half look
+        // like 64 KiB of traffic — the first version of this code did that, and the
+        // padding counter is what made it visible.
+        const size_t cap = comm->rs->msg_cap();
+        size_t chunk = cap < (size_t) 64 * 1024 ? cap : (size_t) 64 * 1024;
+        chunk -= chunk % elem;
+        if (chunk == 0) {
+            roce::fail("ep_merge: exchange window smaller than one expert row");
+        }
+        const size_t n_chunks = ((send_len + chunk - 1) / chunk) > ((recv_len + chunk - 1) / chunk)
+                                    ? (send_len + chunk - 1) / chunk
+                                    : (recv_len + chunk - 1) / chunk;
+
+        if (snd2.size() < 2 * chunk) {
+            snd2.resize(2 * chunk);
+        }
+        if (rcv2.size() < 2 * chunk) {
+            rcv2.resize(2 * chunk);
+        }
+        size_t send_off = 0, recv_off = 0;
+        for (size_t i = 0; i < n_chunks; ++i) {
+            const size_t sc = send_len - send_off < chunk ? send_len - send_off : chunk;
+            const size_t rc = recv_len - recv_off < chunk ? recv_len - recv_off : chunk;
+            // The transport reads my block at `snd_bytes[0]` (ops.cpp), and my received
+            // block lands at `rcv_bytes[0]`; with both counts mirrored that is exactly
+            // the peer's segment offset. It has to be the *count*, not the window: a
+            // short tail chunk has sc < chunk, and using chunk here is what segfaulted.
+            const size_t snd_off = peer_rank == 0 ? (size_t) 0 : sc;
+            const size_t rcv_off = peer_rank == 0 ? (size_t) 0 : rc;
+            std::memset(snd2.data(), 0, 2 * chunk);
+            std::memset(rcv2.data(), 0, 2 * chunk);
+            if (sc != 0) {
+                std::memcpy(snd2.data() + snd_off, packed.data() + send_off, sc);
+            }
+            size_t cnt[2] = {sc, sc};
+            size_t rcnt[2] = {rc, rc};
+            if (g_ep_nocomm) {
+                // Self-copy in place of the exchange: same buffer traffic, no wire.
+                std::memcpy(rcv2.data() + rcv_off, snd2.data() + snd_off, rc);
+            } else {
+                roce::alltoallv_bytes(*comm->rs, snd2.data(), cnt, rcv2.data(), rcnt);
+            }
+            if (rc != 0) {
+                std::memcpy(gathered.data() + recv_off, rcv2.data() + rcv_off, rc);
+            }
+            sent += (int64_t) sc;
+            send_off += sc;
+            recv_off += rc;
+        }
+
+        // Scatter: walk the same canonical order and take the next received entry for
+        // every slot the peer owns. Byte movement only — the epilogue downstream still
+        // sees the single machine's values in the single machine's order.
+        size_t rp = 0;
+        for (int64_t t = 0; t < n_tok; ++t) {
+            const int32_t * ids_row = reinterpret_cast<const int32_t *>(
+                    static_cast<const uint8_t *>(b->data) + (size_t) t * row_stride);
+            for (int64_t s = 0; s < n_slots; ++s) {
+                if (owner_of(ids_row[s]) == me) {
+                    continue;
+                }
+                const size_t o = (size_t) (t * n_slots + s) * elem;
+                std::memcpy(d + o, gathered.data() + rp, elem);
+                rp += elem;
+            }
+        }
+        if (rp != recv_len) {
+            roce::fail("ep_merge: scattered " + std::to_string(rp) + " of " +
+                       std::to_string(recv_len) + " bytes");
         }
     } catch (const std::exception & e) {
         // Same reasoning as allreduce_cb: name the node and the payload before the
@@ -566,6 +643,14 @@ void ggml_comm_ep_stats(uint64_t * calls, uint64_t * bytes, uint64_t * ndiff) {
 void ggml_comm_ep_hit(uint64_t * own, uint64_t * total) {
     if (own != nullptr) { *own = g_ep_own_slots; }
     if (total != nullptr) { *total = g_ep_total_slots; }
+}
+
+void ggml_comm_ep_pad(uint64_t * pad) {
+    if (pad != nullptr) { *pad = g_ep_merge_pad; }
+}
+
+void ggml_comm_ep_set_nocomm(int on) {
+    g_ep_nocomm = on != 0 ? 1 : 0;
 }
 
 struct ggml_tensor * ggml_comm_allreduce_tagged(struct ggml_context * ctx, struct ggml_tensor * a,

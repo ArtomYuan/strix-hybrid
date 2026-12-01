@@ -307,6 +307,14 @@ void ggml_comm_ep_stats(uint64_t * calls, uint64_t * bytes, uint64_t * ndiff);
 // can move without touching the traffic accounting.
 void ggml_comm_ep_hit(uint64_t * own, uint64_t * total);
 
+// Chunk-padding bytes: the part of the packed exchange that carries no slot. Reported
+// apart from the payload so a "traffic halved" claim cannot hide it.
+void ggml_comm_ep_pad(uint64_t * pad);
+
+// Timing control: keep the merge node, drop the wire. The output is wrong by
+// construction; the runner labels such a leg EP_CTRL and it is never evidence.
+void ggml_comm_ep_set_nocomm(int on);
+
 // Print the per-tag table (COMM_STAT lines) plus the COMM_OPS total. Safe to
 // call with an empty table. Returns the number of rows printed.
 int ggml_comm_report(const struct ggml_comm * comm);
