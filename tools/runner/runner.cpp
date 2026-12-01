@@ -130,6 +130,8 @@ struct Args {
     // expert-output blocks are exchanged whole and each slot is taken from the rank
     // that owns its expert. Needs --tp-world 2 and --tp-shard-experts 1.
     int ep = 0;
+    // R52: timing control — keep the merge node, drop the wire. Never a run.
+    int ep_no_comm = 0;
     // v8: the same configuration point, other axis. --tp-shard-nff 1 asks the
     // loader for this rank's half of every expert matrix's *intermediate*
     // dimension instead of half of the experts, so one arm gets both what v4 was
@@ -217,6 +219,8 @@ void usage(const char * argv0) {
         "                      (default 0). One collective per MoE layer, and the\n"
         "                      answer is no longer bit-exact against the reference\n"
         "  --ep 0|1            R51 v26: expert parallel. Each rank computes the slots\n"
+        "  --ep-no-comm 0|1    R52: timing control — pack and scatter, no exchange.\n"
+        "                      Wrong output by construction; priced as EP_CTRL\n"
         "                      whose expert it holds and the two expert-output blocks\n"
         "                      are merged (picked, not summed) before the router\n"
         "                      weights apply. Needs --tp-world 2 and --tp-shard-experts\n"
@@ -329,6 +333,14 @@ Args parse(int argc, char ** argv) {
             if (a.tp_shard_experts != 0 && a.tp_shard_experts != 1) {
                 std::fprintf(stderr, "%s: --tp-shard-experts wants 0 or 1, got %d\n",
                              argv[0], a.tp_shard_experts);
+                a.show_help = true;
+            }
+        }
+        else if (k == "--ep-no-comm" && need_value(i, argc, argv[0])) {
+            a.ep_no_comm = std::stoi(next());
+            if (a.ep_no_comm != 0 && a.ep_no_comm != 1) {
+                std::fprintf(stderr, "%s: --ep-no-comm wants 0 or 1, got %d\n",
+                             argv[0], a.ep_no_comm);
                 a.show_help = true;
             }
         }
@@ -992,6 +1004,7 @@ int main(int argc, char ** argv) {
     // With --ep 0 the hook is null and every v26 branch in the graph is dead code, so
     // the single-machine path is the pre-v26 path.
     llama_tp_ep_configure(a.ep, tp_on ? tp_ep_merge : nullptr, tp_on ? &g_comm : nullptr);
+    ggml_comm_ep_set_nocomm(a.ep != 0 && a.ep_no_comm);
     std::printf("EP_CFG mode=%d hook=%s\n", a.ep, a.ep != 0 && tp_on ? "set" : "null");
 
     // ── R3: warm-up collective, before the first graph ────────────────────────
@@ -1358,9 +1371,15 @@ int main(int argc, char ** argv) {
     {
         uint64_t ep_calls = 0, ep_bytes = 0, ep_ndiff = 0;
         ggml_comm_ep_stats(&ep_calls, &ep_bytes, &ep_ndiff);
-        std::printf("EP mode=%d merge_calls=%llu merge_bytes=%llu ndiff=%llu\n",
+        uint64_t ep_pad = 0;
+        ggml_comm_ep_pad(&ep_pad);
+        std::printf("EP mode=%d merge_calls=%llu merge_bytes=%llu ndiff=%llu pad_bytes=%llu\n",
                     a.ep, (unsigned long long) ep_calls, (unsigned long long) ep_bytes,
-                    (unsigned long long) ep_ndiff);
+                    (unsigned long long) ep_ndiff, (unsigned long long) ep_pad);
+        if (a.ep != 0 && a.ep_no_comm) {
+            // Labelled so a control leg can never be quoted as a result.
+            std::printf("EP_CTRL mode=nocomm note=output-invalid timing-only\n");
+        }
         // R51: local-first is a routing claim, so print the split it actually produced.
         // 1/world is what uniform routing gives; the olMoE router is not uniform.
         uint64_t ep_own = 0, ep_total = 0;

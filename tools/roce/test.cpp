@@ -356,6 +356,11 @@ int main(int argc, char** argv) {
                 {"mult8", {64, 16}, {16, 64}},
                 {"odd37", {37, 5}, {5, 37}},
                 {"zero", {0, 37}, {37, 0}},
+                // R52: the packed EP merge sends what it owns and receives what the peer
+                // owns, so the two directions carry different lengths. This case is the
+                // first one where the pairing is not just a swap of equal blocks:
+                // rank0 sends 64 / receives 37, rank1 sends 37 / receives 64.
+                {"asym", {37, 64}, {64, 37}},
             };
             auto payload = [](size_t sender, size_t block, size_t i) {
                 return static_cast<uint8_t>((sender * 64 + block * 100 + i) % 251);
