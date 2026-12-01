@@ -272,6 +272,41 @@ struct ggml_tensor * ggml_comm_alltoallv_i64(struct ggml_context * ctx,
                                              struct ggml_tensor * guard,
                                              struct ggml_comm_a2av * cfg);
 
+// Expert-parallel merge (round 51, apply_tp.py v26). `experts` is
+// [n_embd, n_expert_used, n_tokens] f32 — the local expert GEMM output, where a slot
+// whose expert lives on the peer holds a *placeholder* (v6's remap points a foreign
+// id at local expert 0). `ids` is [n_expert_used, n_tokens] i32 and carries the
+// **global** expert id of every slot, i.e. the router's choice before that remap.
+//
+// The op exchanges the whole block with the peer and then picks, slot by slot: a slot
+// this rank owns keeps its own value, a slot the peer owns takes the peer's. No
+// floating point arithmetic happens here — the tensor is moved and selected, never
+// combined — so the epilogue that follows (router-weight multiply, then the per-slot
+// sum) runs on the same values in the same order as the single machine, which is what
+// makes the result bit-exact instead of merely close.
+//
+// Why a whole block and not just the missed slots: the tensor's shape is what the
+// static graph was built around (ggml has no runtime-shaped node here), so both ranks
+// always produce [n_embd, n_expert_used, n_tokens] and the exchange carries the
+// placeholder slots too. Sending only the slots the peer actually misses is the
+// obvious next optimisation and is deliberately not done in this round.
+struct ggml_tensor * ggml_comm_ep_merge(struct ggml_context * ctx,
+                                        struct ggml_tensor * experts,
+                                        struct ggml_tensor * ids,
+                                        struct ggml_comm * comm,
+                                        const char * tag);
+
+// Counters for the runner's `EP_MERGE` line: calls, payload bytes handed to the
+// transport (one direction), and the number of slots whose ownership the two ranks
+// disagreed on. `ndiff` is 0 in every correct run by construction: a disagreement
+// fails the run instead of picking a side (see ep_merge_cb).
+void ggml_comm_ep_stats(uint64_t * calls, uint64_t * bytes, uint64_t * ndiff);
+
+// The routing split behind those bytes: slots this rank owned, and slots merged. Their
+// ratio is the local-first hit rate, and it is the only number here that a routing change
+// can move without touching the traffic accounting.
+void ggml_comm_ep_hit(uint64_t * own, uint64_t * total);
+
 // Print the per-tag table (COMM_STAT lines) plus the COMM_OPS total. Safe to
 // call with an empty table. Returns the number of rows printed.
 int ggml_comm_report(const struct ggml_comm * comm);

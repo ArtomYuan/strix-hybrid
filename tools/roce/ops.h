@@ -38,6 +38,15 @@ void allgather(RailSet& rs, const void* in, size_t in_bytes, void* out, ExchPhas
 void alltoallv_i64(RailSet& rs, const int64_t* snd, const size_t* sendcounts, int64_t* rcv,
                    const size_t* recvcounts);
 
+// Same exchange as alltoallv_i64 (segment i goes to peer i), but the counts are
+// bytes rather than int64 elements. A payload whose length is not a multiple of 8
+// -- f32 hidden states with an odd tail -- therefore moves as-is instead of being
+// truncated or padded to a whole element. Counts are still exchanged and
+// cross-checked, so a disagreement between the ranks fails rather than quietly
+// moving a different number of bytes.
+void alltoallv_bytes(RailSet& rs, const void* snd, const size_t* snd_bytes, void* rcv,
+                     const size_t* rcv_bytes);
+
 int ops_retries();
 void ops_reset_retries();
 

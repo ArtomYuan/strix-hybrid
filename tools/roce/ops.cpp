@@ -144,4 +144,47 @@ void alltoallv_i64(RailSet& rs, const int64_t* snd, const size_t* sendcounts, in
     });
 }
 
+// Byte-counted twin of alltoallv_i64: identical control-plane handshake and
+// validation, only the payload unit changes, so the two `* sizeof(int64_t)`
+// scalings above become the counts themselves.
+void alltoallv_bytes(RailSet& rs, const void* snd, const size_t* snd_bytes, void* rcv,
+                     const size_t* rcv_bytes) {
+    if (rs.rank < 0) fail("alltoallv_bytes before handshake");
+    if (rs.size != 2) fail("alltoallv_bytes: M1 supports exactly 2 ranks");
+    const int me = rs.rank;
+    const int peer = 1 - me;
+    const size_t k = half(rs);
+
+    size_t peer_send[2] = {snd_bytes[0], snd_bytes[1]};
+    rs.ctrl_bytes(peer_send, sizeof(peer_send));
+    size_t peer_recv[2] = {rcv_bytes[0], rcv_bytes[1]};
+    rs.ctrl_bytes(peer_recv, sizeof(peer_recv));
+
+    if (peer_recv[me] != snd_bytes[peer]) {
+        fail("alltoallv_bytes: peer's recvcount from me (" + std::to_string(peer_recv[me]) +
+             ") != my sendcount to it (" + std::to_string(snd_bytes[peer]) + ")");
+    }
+    if (peer_send[me] != rcv_bytes[peer]) {
+        fail("alltoallv_bytes: my recvcount from peer (" + std::to_string(rcv_bytes[peer]) +
+             ") != peer's sendcount to me (" + std::to_string(peer_send[me]) + ")");
+    }
+
+    const size_t my_send_bytes = snd_bytes[peer];
+    const size_t my_recv_bytes = peer_send[me];
+    if (my_send_bytes > rs.msg_cap() || my_recv_bytes > rs.msg_cap())
+        fail("alltoallv_bytes: block larger than one exchange");
+
+    const auto* s = static_cast<const uint8_t*>(snd);
+    auto* o = static_cast<uint8_t*>(rcv);
+    const uint8_t* my_block = s + (peer == 0 ? 0 : snd_bytes[0]);
+    uint8_t* my_out = o + (peer == 0 ? 0 : rcv_bytes[0]);
+
+    with_failover(rs, [&] {
+        Rail& r = rs.staging();
+        std::memcpy(r.buf.addr, my_block, my_send_bytes);
+        rs.exchange2(/*off_send=*/0, my_send_bytes, /*off_recv=*/k, my_recv_bytes);
+        std::memcpy(my_out, static_cast<uint8_t*>(r.buf.addr) + k, my_recv_bytes);
+    });
+}
+
 }  // namespace roce

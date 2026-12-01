@@ -4206,6 +4206,224 @@ def patch_v25_cx(text: str) -> str:
     return text + "\n// " + MARK_V25 + ": TP_SPLITS carries law=, violations print their own line.\n"
 
 
+MARK_V26 = "E3 R51 v26"
+
+# Round 51: expert parallel, as a merge and not a sum.
+#
+# v6 put half of the experts on each rank and made the other half contribute exactly
+# zero (the router weight is multiplied by 0), then added the two ranks' partial slot
+# sums with an AllReduce. That completes the layer, but it is not the single machine's
+# arithmetic: the per-slot additions are re-associated across ranks, which is why every
+# v6 leg reports "not bit-exact".
+#
+# v26 does not touch the expert GEMM's shape. Both ranks still produce
+# [n_embd, n_expert_used, n_tokens], with the foreign slots holding the v6 placeholder
+# (a foreign id is remapped to local expert 0). Between the expert output and the
+# epilogue (router-weight multiply, then the per-slot sum) it inserts one op that
+# exchanges the two blocks whole and then picks, slot by slot, the value of the rank
+# that owns the slot's expert. Nothing is added or multiplied by the merge: the epilogue
+# runs on the same values in the same order as on one machine, so the result is
+# bit-exact by construction.
+#
+# The reason it has to be a merge of whole blocks rather than "the peer computes the
+# slots I miss and hands them back into the same graph": the graph is static and a
+# custom op is a CPU callback, so it cannot run a GPU GEMM for the peer mid-graph. The
+# traffic is the whole block, placeholder slots included; sending only the slots the
+# peer misses is the obvious next optimisation and is deliberately not in this round.
+#
+# Two v6 behaviours have to step aside in EP mode, and both keep their non-EP text:
+#   * the foreign-slot weight mask (`weights *= tp_own`) — the merge replaces those
+#     slots' values, so zeroing their weights would discard the peer's contribution;
+#   * the per-layer AllReduce after the slot sum — after the merge both ranks hold the
+#     whole layer's expert output, so summing would double it.
+V26_H_OLD = """    LLAMA_API void llama_tp_memstat(uint64_t * weights_bytes_loaded, uint64_t * shard_tensors,
+                                    uint64_t * n_expert, uint64_t * n_local,
+                                    uint64_t * ffn_local, uint64_t * ffn_total, int * axis);
+"""
+V26_H_NEW = V26_H_OLD + """
+    // E3 R51 v26: expert parallel. The graph cannot call the transport (libllama does
+    // not link it, ADR-0018 0.5), so the merge is a second hook with its own signature:
+    // it needs the expert ids, which the collective's hook does not carry.
+    //
+    // `on` gates the graph side (the weight mask and the per-layer AllReduce step
+    // aside, and the merge is inserted after the expert GEMM). The expert axis must
+    // still be sharded (`llama_tp_shard_configure(..., 1)`), because "which rank owns
+    // this slot" is `id / n_local` and n_local comes from that shard.
+    typedef struct ggml_tensor * (*llama_tp_ep_merge_fn)(
+            struct ggml_context * ctx,
+            struct ggml_tensor   * experts,
+            struct ggml_tensor   * ids,
+            void                 * user,
+            const char           * tag);
+    LLAMA_API void llama_tp_ep_configure(int on, llama_tp_ep_merge_fn fn, void * user);
+    LLAMA_API int  llama_tp_ep_active(void);
+    // The expert-axis geometry the merge needs: how many experts this rank holds, the
+    // first global id it owns, and the global count. Returns 0 when this process holds
+    // no shard, so the merge cannot silently pick from a range it does not have.
+    LLAMA_API int  llama_tp_shard_local(int * n_local, int * base, int * n_expert);
+"""
+
+V26_STRUCT_OLD = """    llama_tp_allreduce_fn fn      = nullptr;
+    void                * user    = nullptr;
+};
+"""
+V26_STRUCT_NEW = """    llama_tp_allreduce_fn fn      = nullptr;
+    void                * user    = nullptr;
+    // E3 R51 v26: expert parallel. `ep` is read by the MoE block — it decides whether
+    // the v6 weight mask and the per-layer AllReduce run — and `ep_fn` is the merge
+    // itself, installed by the caller through llama_tp_ep_configure().
+    int                   ep      = 0;
+    llama_tp_ep_merge_fn  ep_fn   = nullptr;
+};
+"""
+
+V26_API_ANCHOR = """    if (moe_skipped != nullptr) { *moe_skipped = g_tp_moe_skipped; }
+}
+"""
+V26_API = r'''// E3 R51 v26: the expert-parallel switch. Called before the first graph is built:
+// `g_tp.ep` is what the MoE block reads, so it has to be set before build_moe_ffn()
+// runs, not when the first collective happens.
+void llama_tp_ep_configure(int on, llama_tp_ep_merge_fn fn, void * user) {
+    g_tp.ep    = on;
+    g_tp.ep_fn = fn;
+    // The hook's user pointer is the caller's own context; in the runner it is the same
+    // ggml_comm the collective hook gets, which is what makes the merge and the
+    // collectives account into one table.
+    if (fn != nullptr) {
+        g_tp.user = user;
+    }
+    LLAMA_LOG_INFO("%s: EP on=%d hook=%s\n", __func__, on, fn ? "set" : "null");
+}
+
+int llama_tp_ep_active(void) {
+    return g_tp.ep;
+}
+
+// E3 R51 v26: the geometry "owner = id / n_local" needs. Returns 0 when the expert axis
+// is not sharded, which is the one case where merging would be a guess.
+int llama_tp_shard_local(int * n_local, int * base, int * n_expert) {
+    if (g_tp_shard.on == 0 || g_tp_shard.world <= 1 || g_tp_shard.n_local <= 0) {
+        return 0;
+    }
+    if (n_local  != nullptr) { *n_local  = (int) g_tp_shard.n_local; }
+    if (base     != nullptr) { *base     = (int) (g_tp_shard.rank * g_tp_shard.n_local); }
+    if (n_expert != nullptr) { *n_expert = (int) g_tp_shard.n_expert; }
+    return 1;
+}
+
+// Same contract as llama_tp_tag_moe, and the `ep.` prefix is load bearing: the runner's
+// collective hook refuses these tags outright, because an expert-output merge that fell
+// through to a gather would concatenate two half-blocks into a tensor the epilogue then
+// sums as if it were whole.
+static const char * llama_tp_tag_ep(int il) {
+    static std::vector<std::unique_ptr<std::string>> pool;
+    if (il < 0) {
+        return "ep.blk";
+    }
+    while ((int) pool.size() <= il) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "ep.blk.%d.merge", (int) pool.size());
+        pool.emplace_back(new std::string(buf));
+    }
+    return pool[(size_t) il]->c_str();
+}
+
+// E3 R51 v26: the merge node. libllama does not link the transport, so the name the
+// graph calls is a trampoline onto the hook the caller installed. With no hook it is a
+// pass-through and says so once: the graph then runs exactly as it did before v26, which
+// is what keeps the single-machine reference a run of the same code path.
+static struct ggml_tensor * ggml_comm_ep_merge(struct ggml_context * ctx,
+                                               struct ggml_tensor * experts,
+                                               struct ggml_tensor * ids,
+                                               void * user,
+                                               const char * tag) {
+    if (g_tp.ep_fn == nullptr) {
+        static bool warned = false;
+        if (!warned) {
+            LLAMA_LOG_WARN("%s: EP is on but no merge hook was installed; %s left as is\n",
+                           __func__, tag);
+            warned = true;
+        }
+        return experts;
+    }
+    return g_tp.ep_fn(ctx, experts, ids, user, tag);
+}
+
+'''
+
+V26_ESH_OLD = """    bool tp_esh = false;
+    if (g_tp.world > 1 && g_tp.fn != nullptr && g_tp_shard.on > 0 &&
+"""
+V26_ESH_NEW = """    bool tp_esh = false;
+    // E3 R51 v26: this layer's *global* expert ids. v6 remaps them into local numbering
+    // in place (`selected_experts = tp_ids`), so the merge needs a handle taken before
+    // that, at function scope, to decide who owns each slot. Null = not sharded here.
+    ggml_tensor * tp_ep_ids = nullptr;
+    if (g_tp.world > 1 && g_tp.fn != nullptr && g_tp_shard.on > 0 &&
+"""
+
+V26_IDSRC_OLD = "            ggml_tensor * tp_ids_src = selected_experts;   // E3 R45: what v6 read\n"
+V26_IDSRC_NEW = (V26_IDSRC_OLD +
+                 "            tp_ep_ids = tp_ids_src;   // E3 R51 v26: the global ids, for the merge\n")
+
+V26_MASK_OLD = """            } else if (tp_own != nullptr) {
+                weights = ggml_mul(ctx0, weights, tp_own);
+"""
+V26_MASK_NEW = """            } else if (tp_own != nullptr && !g_tp.ep) {
+                // E3 R51 v26: EP keeps the true router weights. A foreign slot's value
+                // is replaced by the merge below, so multiplying its weight by 0 here
+                // would throw the peer's contribution away when the epilogue runs.
+                weights = ggml_mul(ctx0, weights, tp_own);
+"""
+
+V26_DOWN_OLD = ("        ggml_tensor * experts = build_lora_mm_id(tp_moe ? tp_down_w : down_exps,"
+                " cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]  E3 R4 v4\n"
+                "        cb(experts, \"ffn_moe_down\", il);\n")
+V26_DOWN_NEW = """        ggml_tensor * experts = build_lora_mm_id(tp_moe ? tp_down_w : down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]  E3 R4 v4
+        if (g_tp.ep && tp_ep_ids != nullptr) {
+            // E3 R51 v26: the expert output, before the epilogue touches it. Both ranks
+            // hold a full block: their own slots are right, the foreign ones are the v6
+            // placeholder. Swap the blocks and keep each slot's owner's value -- no
+            // arithmetic, so the weight multiply and the slot sum that follow run on the
+            // single machine's numbers in the single machine's order.
+            experts = ggml_comm_ep_merge(ctx0, experts, tp_ep_ids, g_tp.user, llama_tp_tag_ep(il)); // E3 R51 v26
+        }
+        cb(experts, "ffn_moe_down", il);
+"""
+
+V26_MOEOUT_OLD = "    if (tp_moe || tp_esh) {  // E3 R4 v6\n"
+V26_MOEOUT_NEW = ("    if ((tp_moe || tp_esh) && !g_tp.ep) {"
+                  "  // E3 R4 v6 / E3 R51 v26: EP merged already, summing would double it\n")
+
+
+def patch_v26_h(text: str) -> str:
+    """llama.h: the EP switch, the merge hook type and the shard geometry query."""
+    if MARK_V26 in text:
+        return text
+    if text.count(V26_H_OLD) != 1:
+        raise SystemExit("llama.h: v26 declaration anchor matched %d times"
+                         % text.count(V26_H_OLD))
+    return text.replace(V26_H_OLD, V26_H_NEW, 1)
+
+
+def patch_v26_gc(text: str) -> str:
+    """llama-graph.cpp: the EP switch, the merge node and the two v6 gates."""
+    if MARK_V26 in text:
+        return text
+    for old, new, what in ((V26_STRUCT_OLD, V26_STRUCT_NEW, "tp state struct"),
+                           (V26_API_ANCHOR, V26_API_ANCHOR + V26_API, "stats tail"),
+                           (V26_ESH_OLD, V26_ESH_NEW, "expert-shard block head"),
+                           (V26_IDSRC_OLD, V26_IDSRC_NEW, "global ids source"),
+                           (V26_MASK_OLD, V26_MASK_NEW, "weight mask"),
+                           (V26_DOWN_OLD, V26_DOWN_NEW, "expert down GEMM"),
+                           (V26_MOEOUT_OLD, V26_MOEOUT_NEW, "moe_out collective")):
+        if text.count(old) != 1:
+            raise SystemExit("llama-graph.cpp: v26 %s anchor matched %d times"
+                             % (what, text.count(old)))
+        text = text.replace(old, new, 1)
+    return text
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=os.path.expanduser("~/src/llama-k1"))
@@ -4364,6 +4582,16 @@ def main() -> int:
                  "law=%d n_backends=%d" in cxt,
                  "TP_SPLITS_LAW_VIOLATION step=%d" in cxt,
                  "const int tp_nsplit = (int) ggml_backend_sched_get_n_splits" in cxt))
+        print("v26                      : mark=%s ep_field=%s ep_hook=%s ep_ids=%s mask_gate=%s "
+              "merge=%d moeout_gate=%s h=%s"
+              % (MARK_V26 in c,
+                 "int                   ep      = 0;" in c,
+                 "llama_tp_ep_merge_fn  ep_fn   = nullptr;" in c,
+                 "tp_ep_ids = tp_ids_src;" in c,
+                 "tp_own != nullptr && !g_tp.ep" in c,
+                 c.count("ggml_comm_ep_merge(ctx0, experts, tp_ep_ids"),
+                 "(tp_moe || tp_esh) && !g_tp.ep" in c,
+                 "llama_tp_ep_configure" in h and "llama_tp_shard_local" in h))
         return 0
 
     os.makedirs(a.backup, exist_ok=True)
@@ -4493,6 +4721,13 @@ def main() -> int:
     # later arm's island count is a gate (SPLITS_GATE reads `law=`) instead of a reading.
     # llama-context.cpp only, inside the existing probe guard.
     cx1 = patch_v25_cx(cx1)
+    # v26 (round 51): expert parallel as a merge instead of a sum. Two files: llama.h
+    # (the switch, the merge hook type, the shard geometry) and llama-graph.cpp (the
+    # gate on v6's weight mask, the merge node after the expert down GEMM, and the gate
+    # on the per-layer AllReduce). Both entry paths above share these two calls, which
+    # is why they sit here and not inside the if/else.
+    h1 = patch_v26_h(h1)
+    c1 = patch_v26_gc(c1)
 
     pairs = (("include/llama.h", h0, h1),
              ("src/llama-graph.h", g0, g1),
