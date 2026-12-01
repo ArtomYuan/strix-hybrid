@@ -39,7 +39,7 @@ tile `m=k=n=32`；当前最终件 `wa1536_K512_N512_t64_4r` 用 **`m=k=n=64`**
 
 | 组件 | 版本/路径 | 说明 |
 |:--|:--|:--|
-| NPU 设备 | `/dev/accel0`，`npu2`（XDNA2，8 列） | `amd_iommu=on iommu=pt` + amdxdna，见 `docs/setup/npu-bringup.md` |
+| NPU 设备 | `/dev/accel0`，`npu2`（XDNA2，8 列） | `amd_iommu=on iommu=pt` + amdxdna，见 `docs/npu/npu-bringup.md` |
 | XRT（用户态） | `/opt/xilinx/xrt`；`xrt-smi --version` = 2.25.37 | 运行时链接 `/opt/xilinx/xrt/lib`；构建 kernel 不用 xrt-smi |
 | mlir-aie 源码 | `<mlir-aie-src>`，tag **v1.4.4**，commit `e5c705c7b04bb8470db7364287843ba96e487a6e` | aiecc / aie-opt 在 `build/bin` |
 | mlir-aie Python 包 | **`<mlir-aie-src>/build/python`**（v1.4.4 构建树） | **不能用** `ironenv/lib/python3.12/site-packages` 里 pip 装的 1.3.4 wheel：没有 `DispatchTime`，`whole_array.py` 导入即失败 |

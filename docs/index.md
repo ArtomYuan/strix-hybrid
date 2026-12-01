@@ -28,7 +28,7 @@
 |:--|:--|
 | [`bench/p0-npu-gemm.md`](https://github.com/ArtomYuan/strix-hybrid-experiments/blob/master/docs/bench/p0-npu-gemm.md) | NPU INT8 GEMM 首次微基准、XRT/IRON 可用性 |
 | [`bench/p0c-single-core.md`](https://github.com/ArtomYuan/strix-hybrid-experiments/blob/master/docs/bench/p0c-single-core.md) | 单 core 口径下的上限 |
-| [`setup/npu-bringup.md`](setup/npu-bringup.md) | NPU 工具链 bring-up：两处必踩的坑 + 唯一的冒烟判据 |
+| [`npu/npu-bringup.md`](npu/npu-bringup.md) | NPU 工具链 bring-up：两处必踩的坑 + 唯一的冒烟判据 |
 | [`npu/xclbin-build.md`](npu/xclbin-build.md) | xclbin 的重建配方与"什么算重建成功"的判据 |
 | [`npu/xrt-free-runtime.md`](npu/xrt-free-runtime.md) | 不走 XRT 的直连 DRM 路线（研究分支，未落地） |
 
