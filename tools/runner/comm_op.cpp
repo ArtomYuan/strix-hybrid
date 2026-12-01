@@ -7,11 +7,14 @@
 // would be a correctness bug hidden behind a thread count.
 #include "comm_op.h"
 
+#include "llama.h"  // the expert-axis geometry the merge needs (llama_tp_shard_local)
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <string>
 
 namespace {
 // Per-tag sample cap: 128 Ki calls * 4 B = 512 KiB per tag. A model with 48
@@ -387,7 +390,183 @@ void alltoallv_cb(struct ggml_tensor * dst, const struct ggml_tensor * a,
     }
 }
 
+// ── expert-parallel merge (round 51, apply_tp.py v26) ────────────────────────
+// Counters, not samples: what the merge's `EP_MERGE` line has to answer is "did it
+// run, how much did it move, and did the two ranks ever disagree about a slot" — the
+// COMM_STAT table answers the first two per tag, but only for tags a graph built.
+uint64_t g_ep_merge_calls = 0;
+uint64_t g_ep_merge_bytes = 0;
+uint64_t g_ep_merge_ndiff = 0;
+// Local-first is a claim about routing, so it needs the split, not just the traffic:
+// how many of the merged slots this rank owned. Rate = own / total over all layers and
+// steps. Uniform routing would put it at 1/world; anything else is the router's shape.
+uint64_t g_ep_own_slots = 0;
+uint64_t g_ep_total_slots = 0;
+
+// One block, one peer. The whole [n_embd, n_expert_used, n_tokens] expert output goes
+// out, the peer's whole block comes back, and then each slot is taken from whoever
+// owns its expert. Nothing here adds, multiplies or re-associates: the epilogue after
+// this node sees the same values in the same order as the single machine, which is why
+// the result can be bit-exact instead of merely close.
+//
+// The exchange is chunked by msg_cap(): a 6-token prompt row is 384 KiB of expert
+// output against a 256 KiB ring slot (round 31's slot rule), so one alltoallv_bytes
+// would be refused. Chunking moves the same bytes and only costs the extra
+// control-plane count handshakes.
+void ep_merge_cb(struct ggml_tensor * dst, const struct ggml_tensor * a,
+                 const struct ggml_tensor * b, int ith, int nth, void * userdata) {
+    (void) nth;
+    if (ith != 0) {
+        return;
+    }
+    auto * arg = static_cast<ggml_comm_arg *>(userdata);
+    struct ggml_comm * comm = arg->comm;
+    const size_t bytes = ggml_nbytes(a);
+    if (a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_I32) {
+        std::fprintf(stderr, "comm_op: ep_merge wants f32 experts + i32 ids, got %s / %s\n",
+                     ggml_type_name(a->type), ggml_type_name(b->type));
+        return;
+    }
+    if (!ggml_is_contiguous(a) || bytes != ggml_nbytes(dst)) {
+        std::fprintf(stderr, "comm_op: ep_merge layout: a=%zu dst=%zu contiguous=%d\n",
+                     bytes, ggml_nbytes(dst), (int) ggml_is_contiguous(a));
+        return;
+    }
+    const int64_t n_embd  = a->ne[0];
+    const int64_t n_slots = a->ne[1];
+    const int64_t n_tok   = a->ne[2];
+    if (b->ne[0] != n_slots || b->ne[1] != n_tok) {
+        std::fprintf(stderr, "comm_op: ep_merge ids %lldx%lld vs experts %lldx%lldx%lld\n",
+                     (long long) b->ne[0], (long long) b->ne[1],
+                     (long long) n_embd, (long long) n_slots, (long long) n_tok);
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    auto * d = static_cast<uint8_t *>(dst->data);
+    std::memcpy(d, a->data, bytes);
+
+    int n_local = 0, base = 0, n_expert = 0;
+    const int world = comm->rs != nullptr && comm->rs->size > 1 ? comm->rs->size : 1;
+    const int me = comm->rs != nullptr ? comm->rs->rank : 0;
+    if (llama_tp_shard_local(&n_local, &base, &n_expert) == 0 || n_local <= 0 ||
+        world != 2 || !comm->active || comm->rs == nullptr) {
+        // No expert shard in this process, or no peer: every slot was computed here,
+        // so there is nothing to merge and the local copy is the answer. Saying so is
+        // the point — selecting by ownership anyway would overwrite good values with
+        // the peer's, identical only by luck.
+        static bool warned = false;
+        if (!warned && n_local <= 0) {
+            std::fprintf(stderr, "comm_op: ep_merge without an expert shard (n_local=%d); "
+                                 "local copy only\n", n_local);
+            warned = true;
+        }
+        account(comm, arg->idx, 0, t0, ggml_time_us() - t0);
+        return;
+    }
+    const int peer_rank = 1 - me;
+
+    // Scratch lives across calls: graph nodes run in order on one thread (n_tasks=1 by
+    // construction, see the header), so one buffer each is enough.
+    static std::vector<uint8_t> peer_blk, snd, rcv;
+    if (peer_blk.size() < bytes) {
+        peer_blk.resize(bytes);
+    }
+    const size_t cap = comm->rs->msg_cap();
+    const auto * src = static_cast<const uint8_t *>(a->data);
+    int64_t sent = 0;
+    int64_t n_own = 0;
+    try {
+        size_t off = 0;
+        while (off < bytes) {
+            size_t c = bytes - off < cap ? bytes - off : cap;
+            c -= c % sizeof(float);
+            if (c == 0) {
+                roce::fail("ep_merge: exchange chunk smaller than one f32 element");
+            }
+            if (snd.size() < 2 * c) {
+                snd.resize(2 * c);
+                rcv.resize(2 * c);
+            }
+            std::memset(snd.data(), 0, 2 * c);
+            // alltoallv's segment index is the destination rank and the transport reads
+            // the block it sends at snd_bytes[0]-offset when the peer is rank 1
+            // (ops.cpp). Mirroring the count into both segments is the 2-rank form of
+            // "send to the peer only": just snd_bytes[peer] is actually moved, and the
+            // peer's bytes land in the same segment on the way back.
+            std::memcpy(snd.data() + (size_t) peer_rank * c, src + off, c);
+            size_t cnt[2] = {c, c};
+            roce::alltoallv_bytes(*comm->rs, snd.data(), cnt, rcv.data(), cnt);
+            std::memcpy(peer_blk.data() + off, rcv.data() + (size_t) peer_rank * c, c);
+            off += c;
+            sent += (int64_t) c;
+        }
+        // Pick, slot by slot. `id` is the *global* expert id (v6's remap runs on a copy),
+        // so `id / n_local` is the rank that owns it — the same arithmetic on both
+        // ranks, from the same id.
+        const size_t row_stride = (size_t) b->nb[1];
+        const size_t elem = (size_t) n_embd * sizeof(float);
+        for (int64_t t = 0; t < n_tok; ++t) {
+            const int32_t * ids_row = reinterpret_cast<const int32_t *>(
+                    static_cast<const uint8_t *>(b->data) + (size_t) t * row_stride);
+            for (int64_t s = 0; s < n_slots; ++s) {
+                const int32_t id = ids_row[s];
+                const size_t o = (size_t) (t * n_slots + s) * elem;
+                const int owner = id >= 0 ? (int) (id / n_local) : -1;
+                if (owner == me) {
+                    ++n_own;
+                } else if (owner == peer_rank) {
+                    std::memcpy(d + o, peer_blk.data() + o, elem);
+                } else {
+                    roce::fail("ep_merge: expert id " + std::to_string(id) + " has no owner "
+                               "(n_local=" + std::to_string(n_local) +
+                               ", world=" + std::to_string(world) + ")");
+                }
+            }
+        }
+        // The two ranks must agree on every slot's owner. One 8-byte AllReduce settles
+        // it: the own-slot counts have to add up to the slot total, and they can only
+        // fail to if the ranks disagreed — in which case one keeps its value and the
+        // other takes the peer's, and both are wrong in the same silent way.
+        int64_t own_pair[1] = {n_own};
+        roce::allreduce(*comm->rs, own_pair, sizeof(own_pair), roce::DType::I64, nullptr);
+        const int64_t total = n_slots * n_tok;
+        g_ep_own_slots += (uint64_t) n_own;
+        g_ep_total_slots += (uint64_t) total;
+        if (own_pair[0] != total) {
+            const int64_t diff = own_pair[0] > total ? own_pair[0] - total : total - own_pair[0];
+            g_ep_merge_ndiff += (uint64_t) diff;
+            roce::fail("ep_merge: slot ownership disagrees: own counts sum to " +
+                       std::to_string(own_pair[0]) + " over " + std::to_string(total) +
+                       " slots (ndiff=" + std::to_string(diff) + ")");
+        }
+    } catch (const std::exception & e) {
+        // Same reasoning as allreduce_cb: name the node and the payload before the
+        // abort, so a dead peer does not surface as an anonymous terminate.
+        const int tidx = arg->idx;
+        const char * tag = (tidx >= 0 && static_cast<size_t>(tidx) < comm->stats.size())
+                               ? comm->stats[static_cast<size_t>(tidx)].tag : "?";
+        std::fprintf(stderr, "COMM_FAIL tag=%s bytes=%zu polls_us=%lld what=%s\n",
+                     tag, bytes, (long long) (ggml_time_us() - t0), e.what());
+        std::fflush(stderr);
+        throw;
+    }
+    ++g_ep_merge_calls;
+    g_ep_merge_bytes += (uint64_t) sent;
+    account(comm, arg->idx, (size_t) sent, t0, ggml_time_us() - t0);
+}
+
 }  // namespace
+
+void ggml_comm_ep_stats(uint64_t * calls, uint64_t * bytes, uint64_t * ndiff) {
+    if (calls != nullptr) { *calls = g_ep_merge_calls; }
+    if (bytes != nullptr) { *bytes = g_ep_merge_bytes; }
+    if (ndiff != nullptr) { *ndiff = g_ep_merge_ndiff; }
+}
+
+void ggml_comm_ep_hit(uint64_t * own, uint64_t * total) {
+    if (own != nullptr) { *own = g_ep_own_slots; }
+    if (total != nullptr) { *total = g_ep_total_slots; }
+}
 
 struct ggml_tensor * ggml_comm_allreduce_tagged(struct ggml_context * ctx, struct ggml_tensor * a,
                                                 struct ggml_comm * comm, const char * tag) {
@@ -427,6 +606,21 @@ struct ggml_tensor * ggml_comm_alltoallv_i64(struct ggml_context * ctx, struct g
     // expresses "wait for this to land before moving bytes".
     struct ggml_tensor * y = ggml_map_custom2(ctx, snd, guard, alltoallv_cb, /*n_tasks=*/1, cfg);
     ggml_set_name(y, cfg->tag);
+    return y;
+}
+
+struct ggml_tensor * ggml_comm_ep_merge(struct ggml_context * ctx, struct ggml_tensor * experts,
+                                        struct ggml_tensor * ids, struct ggml_comm * comm,
+                                        const char * tag) {
+    // custom2 with `ids` as the guard, the same shape of edge v6's two mask ops use: the
+    // ids are a graph node of their own and the merge must not run before they land.
+    auto arg = std::make_unique<ggml_comm_arg>();
+    arg->comm = comm;
+    arg->idx = comm->stat_index(tag);
+    comm->args.push_back(std::move(arg));
+    struct ggml_tensor * y = ggml_map_custom2(ctx, experts, ids, ep_merge_cb, /*n_tasks=*/1,
+                                              comm->args.back().get());
+    ggml_set_name(y, tag);
     return y;
 }
 

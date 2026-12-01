@@ -6,7 +6,8 @@
 //
 // Cases: local pattern/checksum, 2-sided send/recv, 1-sided rdma_write, bulk
 // stream (default 10 GiB, --gib to change), allreduce / allgather / alltoallv
-// with exact integer results, and a physical rail pull + recover.
+// with exact integer results, the byte-counted alltoallv (8-byte multiple, 37
+// bytes, empty segment), and a physical rail pull + recover.
 #include <unistd.h>
 
 #include <cstdio>
@@ -340,6 +341,58 @@ int main(int argc, char** argv) {
             }
             report("alltoallv_i64", ok,
                    "to_rank0=" + std::to_string(sc[0]) + " to_rank1=" + std::to_string(sc[1]));
+        }
+        {
+            // Byte-counted alltoallv: MoE hidden states are f32, so a block length
+            // is not a multiple of the element size. Three configs cover an 8-byte
+            // multiple, a 37-byte odd tail and an empty segment. `from` is the
+            // reverse of `to` because both ranks run the same table.
+            struct BytesCase {
+                const char* name;
+                size_t to[2];
+                size_t from[2];
+            };
+            const BytesCase cases[] = {
+                {"mult8", {64, 16}, {16, 64}},
+                {"odd37", {37, 5}, {5, 37}},
+                {"zero", {0, 37}, {37, 0}},
+            };
+            auto payload = [](size_t sender, size_t block, size_t i) {
+                return static_cast<uint8_t>((sender * 64 + block * 100 + i) % 251);
+            };
+            const size_t me = static_cast<size_t>(rs.rank);
+            const size_t peer = static_cast<size_t>(1 - rs.rank);
+            bool ok = true;
+            std::string detail;
+            for (const BytesCase& c : cases) {
+                std::vector<uint8_t> snd(c.to[0] + c.to[1]);
+                for (size_t j = 0; j < 2; ++j) {
+                    const size_t off = (j == 0) ? 0 : c.to[0];
+                    for (size_t i = 0; i < c.to[j]; ++i) snd[off + i] = payload(me, j, i);
+                }
+                std::vector<uint8_t> rcv(c.from[0] + c.from[1], 0xa5);
+                alltoallv_bytes(rs, snd.data(), c.to, rcv.data(), c.from);
+                // What arrived is the block the peer addressed to me (its block
+                // `me`), placed at the peer's slot in the peer-ordered layout.
+                const size_t off = (peer == 0) ? 0 : c.from[0];
+                std::vector<uint8_t> want(c.from[peer]);
+                for (size_t i = 0; i < want.size(); ++i) want[i] = payload(peer, me, i);
+                bool one = want.empty() || std::memcmp(rcv.data() + off, want.data(), want.size()) == 0;
+                // Bytes outside the peer's block are not part of this exchange (with
+                // a 0-byte block that is the whole buffer), so the 0xa5 fill has to
+                // survive: it catches a write past either end of the block.
+                for (size_t i = 0; one && i < rcv.size(); ++i) {
+                    if (i >= off && i < off + want.size()) continue;
+                    one = rcv[i] == 0xa5;
+                }
+                if (!one) {
+                    std::printf("INFO alltoallv_bytes case=%s to=%zu,%zu from=%zu,%zu mismatch\n",
+                                c.name, c.to[0], c.to[1], c.from[0], c.from[1]);
+                }
+                ok = ok && one;
+                detail += std::string(c.name) + "=" + (one ? "ok " : "BAD ");
+            }
+            report("alltoallv_bytes", ok, detail + "me=" + std::to_string(me));
         }
 
         // 6. pull rail0, finish the allreduce on rail1, then bring it back

@@ -125,6 +125,11 @@ struct Args {
     // v6: load only this rank's half of the expert weights (needs --tp-world > 1
     // and a fork patched with apply_tp.py v6).
     int tp_shard_experts = 0;
+    // R51 v26: expert parallel. The expert axis is sharded (v6) as usual, but instead
+    // of zeroing the foreign slots' weights and summing the two half-answers, the two
+    // expert-output blocks are exchanged whole and each slot is taken from the rank
+    // that owns its expert. Needs --tp-world 2 and --tp-shard-experts 1.
+    int ep = 0;
     // v8: the same configuration point, other axis. --tp-shard-nff 1 asks the
     // loader for this rank's half of every expert matrix's *intermediate*
     // dimension instead of half of the experts, so one arm gets both what v4 was
@@ -211,6 +216,11 @@ void usage(const char * argv0) {
         "                      expert weights (memory axis; ids are remapped)\n"
         "                      (default 0). One collective per MoE layer, and the\n"
         "                      answer is no longer bit-exact against the reference\n"
+        "  --ep 0|1            R51 v26: expert parallel. Each rank computes the slots\n"
+        "                      whose expert it holds and the two expert-output blocks\n"
+        "                      are merged (picked, not summed) before the router\n"
+        "                      weights apply. Needs --tp-world 2 and --tp-shard-experts\n"
+        "                      1; must not be combined with --tp-moe (default 0)\n"
         "  --tp-shard-nff 0|1  R4 v8: load only this rank's half of every expert\n"
         "                      matrix's intermediate dimension (memory AND arithmetic\n"
         "                      axis; the tensors are the v4 views, materialised).\n"
@@ -322,6 +332,14 @@ Args parse(int argc, char ** argv) {
                 a.show_help = true;
             }
         }
+        else if (k == "--ep" && need_value(i, argc, argv[0])) {
+            a.ep = std::stoi(next());
+            if (a.ep != 0 && a.ep != 1) {
+                std::fprintf(stderr, "%s: --ep wants 0 or 1, got %d\n", argv[0], a.ep);
+                a.show_help = true;
+                a.fatal_args = true;
+            }
+        }
         else if (k == "--tp-shard-nff" && need_value(i, argc, argv[0])) {
             a.tp_shard_nff = std::stoi(next());
             if (a.tp_shard_nff != 0 && a.tp_shard_nff != 1) {
@@ -383,6 +401,25 @@ Args parse(int argc, char ** argv) {
             "  graph-side --tp-moe slice has nothing left to cut (round 38: identical\n"
             "  logits and ledger against plain nff). Drop one of the two.\n",
             argv[0], a.tp_moe);
+        a.fatal_args = true;
+    }
+    // R51 v26: EP merges the two ranks' expert-output blocks whole. `--tp-moe` splits
+    // each expert's intermediate dimension instead, so a slot's value would be a
+    // partial sum over half of n_ff, and picking whole slots from two half-sums is
+    // neither rank's answer. The two axes cannot be combined without a second
+    // collective that this round does not have.
+    if (a.ep > 0 && a.tp_moe > 0) {
+        std::fprintf(stderr,
+            "%s: --ep 1 and --tp-moe %d are mutually exclusive\n"
+            "  EP needs each rank to hold its own experts whole (the merge picks slots,\n"
+            "  it does not add partial sums), so the n_ff split has to be off.\n",
+            argv[0], a.tp_moe);
+        a.fatal_args = true;
+    }
+    if (a.ep > 0 && !a.tp_shard_experts) {
+        std::fprintf(stderr,
+            "%s: --ep 1 without --tp-shard-experts 1: nothing is sharded, so the merge\n"
+            "  has no owner to pick from and the graph will not insert it.\n", argv[0]);
         a.fatal_args = true;
     }
     return a;
@@ -518,8 +555,29 @@ ggml_comm g_comm;
 // libllama side ignorant of the transport's internals (ADR-0018 §0.5).
 bool g_tp_gather = true;
 
+// R51 v26: the expert-output merge, handed to the graph as a second hook. It cannot
+// ride tp_collective: that signature carries (tensor, tag) and the merge needs the
+// expert ids as well, which the graph already holds. So the graph calls
+// ggml_comm_ep_merge() itself and this is the pointer it calls through.
+ggml_tensor * tp_ep_merge(ggml_context * ctx, ggml_tensor * experts, ggml_tensor * ids,
+                          void * user, const char * tag) {
+    return ggml_comm_ep_merge(ctx, experts, ids, static_cast<ggml_comm *>(user), tag);
+}
+
 ggml_tensor * tp_collective(ggml_context * ctx, ggml_tensor * a, const char * tag, void * user) {
     ggml_comm * comm = static_cast<ggml_comm *>(user);
+    // R51 v26: an `ep.` tag names an expert-output merge, which this hook cannot serve
+    // (no ids tensor here). Falling through to the gather is the failure this guard
+    // exists for: it would concatenate the two ranks' half-blocks into a tensor the
+    // epilogue then sums as if it were whole — silent garbage. Refuse loudly instead;
+    // in the v26 graph the merge never arrives here, because llama-graph.cpp calls
+    // ggml_comm_ep_merge() directly with the ids it already has.
+    if (tag != nullptr && std::strncmp(tag, "ep.", 3) == 0) {
+        std::fprintf(stderr, "runner: EP tag %s reached tp_collective without ids; the graph "
+                             "must call ggml_comm_ep_merge() with the expert ids\n", tag);
+        std::fflush(stderr);
+        std::abort();
+    }
     // The expert FFN split hands back a *partial sum* over its half of n_ff, so the
     // only operation that completes it is addition — a gather under --tp-comm
     // allgather would concatenate two half-sums and produce nonsense. The tag says
@@ -929,6 +987,12 @@ int main(int argc, char ** argv) {
                        a.tp_moe,
                        tp_on ? tp_collective : nullptr,
                        tp_on ? &g_comm : nullptr);
+    // R51 v26: the merge hook. Installed next to the collective hook and before the
+    // first graph, because the graph reads `g_tp.ep` when it builds the expert block.
+    // With --ep 0 the hook is null and every v26 branch in the graph is dead code, so
+    // the single-machine path is the pre-v26 path.
+    llama_tp_ep_configure(a.ep, tp_on ? tp_ep_merge : nullptr, tp_on ? &g_comm : nullptr);
+    std::printf("EP_CFG mode=%d hook=%s\n", a.ep, a.ep != 0 && tp_on ? "set" : "null");
 
     // ── R3: warm-up collective, before the first graph ────────────────────────
     // The first collective of a run pays the peer skew that model loading left
@@ -1286,6 +1350,24 @@ int main(int argc, char ** argv) {
             std::fclose(g_comm.wait_log);
             g_comm.wait_log = nullptr;
         }
+    }
+    // R51 v26: the EP ledger. `mode` is what was asked for, `merge_calls` what the graph
+    // actually inserted and ran, so "EP was on" and "EP did something" cannot be read as
+    // the same fact. `ndiff` counts slots whose ownership the two ranks disagreed on —
+    // 0 in every correct run, because a disagreement aborts instead of picking a side.
+    {
+        uint64_t ep_calls = 0, ep_bytes = 0, ep_ndiff = 0;
+        ggml_comm_ep_stats(&ep_calls, &ep_bytes, &ep_ndiff);
+        std::printf("EP mode=%d merge_calls=%llu merge_bytes=%llu ndiff=%llu\n",
+                    a.ep, (unsigned long long) ep_calls, (unsigned long long) ep_bytes,
+                    (unsigned long long) ep_ndiff);
+        // R51: local-first is a routing claim, so print the split it actually produced.
+        // 1/world is what uniform routing gives; the olMoE router is not uniform.
+        uint64_t ep_own = 0, ep_total = 0;
+        ggml_comm_ep_hit(&ep_own, &ep_total);
+        std::printf("EP_HIT own=%llu total=%llu rate=%.4f world=%d\n",
+                    (unsigned long long) ep_own, (unsigned long long) ep_total,
+                    ep_total > 0 ? (double) ep_own / (double) ep_total : 0.0, a.tp_world);
     }
     std::fflush(stdout);
 
