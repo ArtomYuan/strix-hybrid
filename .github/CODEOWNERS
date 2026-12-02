@@ -4,7 +4,8 @@
 # 要让这份文件变成「闸门」而不只是「索引」，需要两件事：
 #   1) 有第二位人类 owner（或团队）接治理面；
 #   2) ruleset 打开 Require review from Code Owners。
-# 现在两件都不成立，所以它是索引，不是闸门——见 docs/adoption.md「未采用」。
+# 现在两件都不成立（2026-12-02 回读 ruleset：require_code_owner_review: false），
+# 所以它是索引，不是闸门——见 docs/adoption.md「未采用」的 governance/owner 条。
 
 *                  @ArtomYuan
 /AGENTS.md         @ArtomYuan

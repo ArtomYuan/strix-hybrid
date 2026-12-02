@@ -4,13 +4,13 @@
 > 结构照 `agent-ready-repo-spec` 的 `templates/adoption.md.tmpl`；规范只提供选项，**决定与理由记在这里**。
 > 每个"采用"都必须有落点；没有落点的决定等于没采用。
 
-- **specVersion**：3.3.2（57 条判据 / 8 板块，判据零变化）。3.1.0 → 3.3.1 新增两条 `should`（`governance/commit-identity`、`documents/environment-independent`）；3.3.1 → 3.3.2 把「未满足 ≠ 不适用」的二分写进 `adoption/record` 正文、并给模板补了「不适用」节。本记录于 2026-12-02 按 3.3.2 重签。
-- **采用日期**：2026-11-29（初签 3.1.0）；**重签日期**：2026-12-02（3.3.1 → 3.3.2）
+- **specVersion**：5.0.0（57 条判据 / 8 板块）。4.0.0 与 5.0.0 两批把「怎么做」里一直有、判据句却没写的实质约束补进判据句（main-protection 的 ≥1 人工批准、governance/owner 的 Code Owners 评审、pr-template 的五项内容等），判定结果变严。本记录于 2026-12-02 按 5.0.0 重核重签。
+- **采用日期**：2026-11-29（初签 3.1.0）；**重签日期**：2026-12-02（3.3.2 → 5.0.0）
 - **决策人**：@ArtomYuan
 - **目标档位**：L2
 - **复审日期**：2026-03-02
 
-> **符合性声明**：本仓库符合 `agent-ready-repo-spec` **3.3.2**，目标档位 **L2**。
+> **符合性声明**：本仓库符合 `agent-ready-repo-spec` **5.0.0**，目标档位 **L2**。
 >
 > **三处未满足的 `should`**（`settings/ci-exists`、`settings/main-protection` 的必需检查一项、
 > `governance/owner`）见下方「未采用」。
@@ -23,7 +23,7 @@
 | # | 决定 | 选择 | 落点（缺了就不算采用） |
 |:--|:--|:--|:--|
 | 1 | 目标档位 | **L2**（@ArtomYuan 2026-11-29 确认；L1 只差一条偏离但放弃"可追溯"，L3 的"可拒绝"目前只有人工批准） | 本文件 + 按 `spec/rules/README.md` 逐条对表 |
-| 2 | PR 门禁 | 必须 PR；批准数 0（**平台不强制**，流程上由 @ArtomYuan 批准）；只允许 squash | ruleset `protect-master`（id `28331214`） |
+| 2 | PR 门禁 | 必须 PR；批准数 **1**（2026-12-02 回读 ruleset 实测）；只允许 squash | ruleset `protect-master`（id `28331214`） |
 | 3 | 管理员是否可绕过 | 不允许 | 同 ruleset：`bypass_actors: []`、`current_user_can_bypass: never` |
 | 4 | 必需检查 | 无（本库不设 CI，见「未采用」） | ruleset 不含 `required_status_checks` |
 | 5 | 提交规范 | 仅文档约定，无 commitlint | `AGENTS.md` §12 |
@@ -42,14 +42,21 @@
 > 写清「不做」与「为什么」。不写，下一个人会当成漏了，然后顺手补错。
 > **本节每条要么是某个未满足的 `should` 的书面理由（条件 2），要么是明确不采用的 `may`**——后者不影响符合性，保留是为了让人知道那是决定，不是遗漏。
 
-- **CI workflow（`settings/ci-exists`，旧 `R005`）** —— 家族规范 `AGENTS.md` §8「GitHub 不存 workflows」，门禁全部在本地（`make engine-test` / `make security-scan`）。
-  **代价已认**：PR 上没有可拒绝 agent 的机器依据，检查只能靠人在本地跑。
+- **CI workflow（`settings/ci-exists`，旧 `R005`）**
+  **判据句要求**：存在 CI 工作流，且至少跑 lint 与 test。
+  **本库实测**：`git ls-tree -r HEAD .github/workflows` 无输出——一个 workflow 都没有。家族规范 `AGENTS.md` §8 明写「GitHub 不存 workflows」，门禁全在本地（`make engine-test` / `make security-scan`）。
+  **代价**：PR 上没有可拒绝 agent 的机器依据，检查只能靠人在本地跑。
   **恢复路径**：开始接受外部协作、或需要第三方复核时，先立 ADR，再加一个只读、无 secrets、Action 固定到 40 位 SHA 的 workflow。
-- **ruleset 里的必需检查（`settings/main-protection`，旧 `R060` 的「必需检查」一项）** —— 没有 CI 就没有检查名可填。该 ruleset 的其余四项（必须 PR / 禁强推 / 禁删分支 / 线性历史）已生效。
-  **代价已认**：测试红了不会挡住合并。
+- **ruleset 里的必需检查（`settings/main-protection`，旧 `R060` 的「必需检查」一项）**
+  **判据句要求**：必须 PR 且 **≥1 人工批准** + **必需检查** + 禁止删除与强推 + admin 不可绕过。
+  **本库实测**（2026-12-02 回读 ruleset `28331214`）：`required_approving_review_count: 1` ✅、`deletion`/`non_fast_forward` ✅、`bypass_actors: []` 与 `current_user_can_bypass: never` ✅、`allowed_merge_methods: ["squash"]` ✅、`required_linear_history` ✅；**唯一缺项是 `required_status_checks`**——没有 CI 就没有检查名可填。
+  **代价**：测试红了不会挡住合并。
   **恢复路径**：同 R005——先有 workflow，再把 job 名从下拉里选进 `required_status_checks`（顺序：先加 job → 改 ruleset → 下个 PR 删旧 job）。
-- **治理面的独立 owner（`governance/owner`，旧 `R044`）** —— 单人维护：`.github/CODEOWNERS` 四行全部指向 `@ArtomYuan`；`Require review from Code Owners` 未开（单人库会把 bot 提的 PR 永久锁在"缺一次批准"）。
-  **恢复路径**：出现第二位人类维护者时，把 `/AGENTS.md`、`/.github/` 指给第二人并打开该开关。
+- **治理面的独立 owner 与 Code Owners 评审（`governance/owner`，旧 `R044`）**
+  **判据句要求**：治理面有**独立** owner，**且**开启 `Require review from Code Owners`，agent 不能自行修改。
+  **本库实测**（2026-12-02 回读）：`.github/CODEOWNERS` 四行全部指向 `@ArtomYuan`（同一人）；ruleset 的 `require_code_owner_review: false`。两项都不成立。
+  **代价**：`CODEOWNERS` 现在是索引，不是闸门——改了治理面也不会被强制指派评审。
+  **恢复路径**：出现第二位人类维护者时，把 `/AGENTS.md`、`/.github/` 指给第二人并打开该开关；在此之前按条件 2 写成偏离（本节）。
 - **CODE_OF_CONDUCT（`documents/code-of-conduct`，旧 `R021`）** —— 单人维护，不收外部贡献。
 - **commitlint（`governance/commit-lint-carrier`，旧 `R028`）** —— 无自动生成 CHANGELOG 的需求；格式由 `AGENTS.md` §12 约束。
 - **`require_extra_approval_for_unattributed_changes`** —— ruleset 里**显式设为 `false`**（GitHub 默认 `true`；单人库 + bot 代提交会把 PR 永久锁死）。有第二位复核人时再打开。
@@ -83,7 +90,7 @@
 | 设置 | 值 | 谁能改 |
 |:--|:--|:--|
 | 可见性 | public（2026-11-29 恢复，变更前跑过标识扫描与残留探测） | @ArtomYuan |
-| ruleset `protect-master`（id `28331214`） | `deletion` + `non_fast_forward` + `required_linear_history` + `pull_request`（批准 0、squash only、`dismiss_stale_reviews_on_push: true`、`require_last_push_approval: false`）；`bypass_actors: []`、`current_user_can_bypass: never` | @ArtomYuan |
+| ruleset `protect-master`（id `28331214`） | `deletion` + `non_fast_forward` + `required_linear_history` + `pull_request`（**2026-12-02 回读**：`required_approving_review_count: 1`、`require_code_owner_review: false`、`squash` only、`dismiss_stale_reviews_on_push: true`、`require_last_push_approval: true`、`required_review_thread_resolution: true`）；`bypass_actors: []`、`current_user_can_bypass: never`；无 `required_status_checks` | @ArtomYuan |
 | 合并方式 | 只允许 Squash；合并后自动删分支 | @ArtomYuan |
 | Actions 默认权限 | `read`（本轮未回读，沿用 2026-11-29 早先的 API 回读值） | @ArtomYuan |
 | Secret scanning / Push protection | 均 `enabled`（本轮未回读，同上） | @ArtomYuan |
@@ -109,5 +116,10 @@
   3.3.1 只改本地日志落点（`.local/devlog/<YYYY-MM-DD>.md`），判据未变。判据无收紧，档位维持 L2。
 - 2026-12-02 重签到 3.3.2：判据零变化；3.3.2 把「未满足 ≠ 不适用」的二分写进 `adoption/record` 正文
   并给模板补了「不适用」节，本库在上一轮已按同一写法记录，本次仅更新版本锚。
+- 2026-12-02 重签到 4.0.0 与 5.0.0 两批：判据句补上了「怎么做」里一直有的实质约束
+  （主要是 main-protection 的 ≥1 人工批准、governance/owner 的 Code Owners 评审、
+  pr-template 的五项内容）。判据本身未变，是判据句与指导对齐，本库据此重核。
+  本轮按新判据句改掉两处可改项（PR 模板补「影响面」、CHANGELOG 版本节补升号依据），
+  其余仍为三处未满足（R005 / R060 必需检查 / R044）；ruleset 回读把「批准数」从过期的 0 更正为 1。
 - 同日修正：声明把「未满足的 `should`」与「前提不成立的**不适用**项」分开表述——
   `governance/owner` 补入未满足清单，三条前提不成立的判据（`R061`、`R024`、`R026`）移入「不适用」节。
