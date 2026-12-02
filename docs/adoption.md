@@ -4,13 +4,13 @@
 > 结构照 `agent-ready-repo-spec` 的 `templates/adoption.md.tmpl`；规范只提供选项，**决定与理由记在这里**。
 > 每个"采用"都必须有落点；没有落点的决定等于没采用。
 
-- **specVersion**：3.3.1（57 条判据 / 8 板块）。3.1.0 → 3.3.1 新增两条 `should`（`governance/commit-identity`、`documents/environment-independent`），判据无收紧；本记录于 2026-12-02 按 3.3.1 重签。
-- **采用日期**：2026-11-29（初签 3.1.0）；**重签日期**：2026-12-02（3.3.1）
+- **specVersion**：3.3.2（57 条判据 / 8 板块，判据零变化）。3.1.0 → 3.3.1 新增两条 `should`（`governance/commit-identity`、`documents/environment-independent`）；3.3.1 → 3.3.2 把「未满足 ≠ 不适用」的二分写进 `adoption/record` 正文、并给模板补了「不适用」节。本记录于 2026-12-02 按 3.3.2 重签。
+- **采用日期**：2026-11-29（初签 3.1.0）；**重签日期**：2026-12-02（3.3.1 → 3.3.2）
 - **决策人**：@ArtomYuan
 - **目标档位**：L2
 - **复审日期**：2026-03-02
 
-> **符合性声明**：本仓库符合 `agent-ready-repo-spec` **3.3.1**，目标档位 **L2**。
+> **符合性声明**：本仓库符合 `agent-ready-repo-spec` **3.3.2**，目标档位 **L2**。
 >
 > **三处未满足的 `should`**（`settings/ci-exists`、`settings/main-protection` 的必需检查一项、
 > `governance/owner`）见下方「未采用」。
@@ -107,5 +107,7 @@
 - 2026-12-02 由 3.1.0 重签到 3.3.1：新增的 `governance/commit-identity`（3.2.0）与
   `documents/environment-independent`（3.3.0）两条 `should` **均已满足**，落点见决定表第 13、14 行；
   3.3.1 只改本地日志落点（`.local/devlog/<YYYY-MM-DD>.md`），判据未变。判据无收紧，档位维持 L2。
+- 2026-12-02 重签到 3.3.2：判据零变化；3.3.2 把「未满足 ≠ 不适用」的二分写进 `adoption/record` 正文
+  并给模板补了「不适用」节，本库在上一轮已按同一写法记录，本次仅更新版本锚。
 - 同日修正：声明把「未满足的 `should`」与「前提不成立的**不适用**项」分开表述——
   `governance/owner` 补入未满足清单，三条前提不成立的判据（`R061`、`R024`、`R026`）移入「不适用」节。
