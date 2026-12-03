@@ -15,6 +15,8 @@ computable from the same metadata, and only the first one is the model's KV.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -150,11 +152,32 @@ class TestCli(unittest.TestCase):
         import shutil
         shutil.rmtree(self.dir, ignore_errors=True)
 
+    def _run_cli(self, argv):
+        # the CLI prints its table; keep the test output readable
+        with contextlib.redirect_stdout(io.StringIO()):
+            return kv_budget.main(argv)
+
+    def test_cli_reads_gguf_metadata(self):
+        # The --gguf branch is the one that ships to the lab box; exercise it on a
+        # synthetic file written with the same metadata keys as the real checkpoint.
+        from engine.tests import _fixture
+        path = os.path.join(self.dir, "kvmeta.gguf")
+        _fixture.write(path, [("blk.0.attn_q.weight", [32, 32], 0)], QWEN_META)
+        md = os.path.join(self.dir, "gguf.md")
+        rc = self._run_cli(["--gguf", path, "--ctx", "8192,262144", "--vram", "8",
+                            "--indexer-bytes", "512", "--fixed-mib", "112.57",
+                            "--md", md])
+        self.assertEqual(rc, 0)
+        with open(md, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("30.00 KiB", text)
+        self.assertIn("| 262144 | 8171101880 | 7.610 |", text)
+
     def test_cli_writes_markdown_and_json(self):
-        rc = kv_budget.main(["--meta", self.meta, "--ctx", "8192,262144",
-                             "--vram", "8", "--indexer-bytes", "512",
-                             "--fixed-mib", "112.57",
-                             "--md", self.md, "--json", self.js])
+        rc = self._run_cli(["--meta", self.meta, "--ctx", "8192,262144",
+                            "--vram", "8", "--indexer-bytes", "512",
+                            "--fixed-mib", "112.57",
+                            "--md", self.md, "--json", self.js])
         self.assertEqual(rc, 0)
         with open(self.js, "r", encoding="utf-8") as fh:
             payload = json.load(fh)
