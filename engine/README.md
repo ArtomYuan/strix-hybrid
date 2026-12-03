@@ -14,12 +14,14 @@ engine/loader/gsq_rco.py      调度单元：把 bulk 3-D 专家张量按 expert
 engine/loader/slabs.py        mmap 字节段读取器 + 字节不变性断言（E1a）
 engine/core/placement/plan.py 成本模型：hotness/bytes 排序，VRAM → RAM → SSD，记账必须精确
 engine/core/placement/cache.py LRU 字节预算专家缓存 + 命中/未命中/驱逐/提升计数器 + 预算扫描
+engine/core/placement/kv.py   KV 账：按层（全注意力层数、indexer、固定循环状态）算 B/token，再按上下文换算
 engine/backend/trace.py       trace 协议 v0（JSONL）：严格校验、逐层画像、build_hotness（E3-min）
 engine/backend/adapter.py     runner 契约（命令拼装；不声称执行过）
 engine/cli/scan_gguf.py       命令行：跑闸门、出计划、写 json/md
 engine/cli/run_sim.py         命令行：同一模型不同量化的 A/B 预算扫描（`--trace` 合成 / `--trace-jsonl` 实测）
 engine/cli/trace_stats.py     命令行：`trace × model → hot.json + profile.md`（`trace_source` 从这里进下游）
-engine/tests/                 合成 GGUF + 真件断言，共 41 项（16 E0 + 11 E1 + 14 E3 侧：trace 协议 5、分片 checkpoint 5、measured 回放 2、adapter 契约 2；4 项需真件 env）
+engine/cli/kv_budget.py       命令行：上下文扫描下的 KV 字节与「装不装得下」
+engine/tests/                 合成 GGUF + 真件断言（16 E0 + 11 E1 + 14 E3 侧 + 15 KV 侧；4 项需真件 env，项数以 `make engine-test` 输出为准）
 ```
 
 依赖：只用标准库。任何有 `python3` 的机器都能跑（实测 py3.12 与 py3.14）。
@@ -34,6 +36,9 @@ python3 -m engine.cli.run_sim A.gguf B.gguf --trace zipf --budgets 0.25,0.5,1,2 
 #   A/B = 同一模型两种量化；trace 按单元序号生成、种子固定，两个文件吃到完全相同的访问形状
 python3 -m engine.cli.run_sim A.gguf B.gguf --trace-jsonl 真trace.jsonl --budgets 0.125,0.25,0.5,1,2,4 --md ab.md
 python3 -m engine.cli.trace_stats 真trace.jsonl 模型.gguf --json hot.json --md profile.md
+python3 -m engine.cli.kv_budget --gguf 模型.gguf --ctx 8192,32768,131072,262144 --vram 8 --md kv.md
+#   --gguf 读 GGUF 元数据；机器上没文件时用 --meta meta.json（GGUF 键值对象）
+#   --indexer-bytes / --fixed-mib 传实测值（loader 的账），不传会按 head_count×key_length 推并注明
 # 真件测试/扫描要两个 olMoE 量化件：ENGINE_GGUF_MOE=q4_k_m ENGINE_GGUF_MOE_ALT=q2_k
 #   权重不进 git。资产在哪、怎么复现见下面「真件资产」一节。
 ```
@@ -152,6 +157,41 @@ q4_k_m 1,179,648–1,720,320 B（专家总 3.90 GB），q2_k 688,128–901,120 B
 口径：这是 **LRU + 字节预算的 cache 模拟**，不是端到端延迟，也不是"无损"。原始输出
 `e3/trace/olmoe-q4km.sim-ab.md`（measured 版）、整理稿 `e3/artifacts/moe-trace.md` §6，复现命令见该文 §7。
 
+## KV 账（measured，2026-12-03）——按层算，不是按模型算
+
+`engine/core/placement/kv.py` 把 KV 记成「层 × token」，不是「模型 × token」。混合注意力模型里只有一部分层保留
+K/V，其余层留大小固定的循环状态；另有 indexer 的 K-only 缓存。同一份 GGUF 元数据，两种算法差 3.2 倍：
+
+| 口径 | B/token | KiB/token | 说明 |
+|:--|--:|--:|:--|
+| 标量公式（每层都当全注意力、且不含 indexer） | 98,304 | 96.00 | 高估 3.2× |
+| 按层（12/48 层全注意力 K+V + indexer 512 B/层/token） | 30,720 | 30.00 | 与 loader 自报账同值 |
+| 实测（`-c 16384` 与 `-c 32768` 的 GTT used 峰值差 ÷ 16,384） | **30,976** | **30.25** | 与按层预测差 0.83%（判据 ≤3%） |
+
+模型：48 层、`full_attention_interval=4`（层号 3,7,…,47 共 12 层全注意力）、`head_count_kv=2`、
+`key/value_length=256`、K/V 为 f16；indexer 缓存 K-only，实测 512 B/层/token（`head_count×key_length` 推出来是
+1,024 B，对不上，元素布局未定——按实测值喂，别按推导值）。
+
+单机 262,144 上下文（同一台 124 GiB UMA 机器，权重 93,672,359,738 B）：
+
+| 项 | 实测 |
+|:--|:--|
+| 声明上下文 = 可达上限 | **262,144**，9 个测点全 `rc=0`、无 OOM；GTT 峰值 73,736,691,712 B（采样口径：去掉退出前 15 个样本的 `peak_noexit`），余 51.3 GiB |
+| KV 总量 @262,144 | 8,053,063,680 B（**7.50 GiB**）；按实测斜率 7.56 GiB。若按标量公式会误算成 24.0 GiB |
+| 生成 p50 | 24.269 / 22.539 / 20.574 / 16.952 t/s @ 8k/32k/64k/128k |
+| prefill 自报 | 563.1 / 498.1 / 416.7 / 309.3 t/s @ 同上 |
+| 复现 | 同 prompt 两次生成段 284 B 逐字节相同 |
+| 检索 · 易档（8 探针 × 深度 0.10/0.50/0.90） | 24/24 |
+| 检索 · 加难五档（单针 / 近失配 / **两跳** / 计数 / 位置） | **4 PASS / 1 FAIL**：两跳答 `NONE`（判记录不存在），单针、近失配、计数、位置四档精确命中 |
+| KV 落 host（`-nkvo`） | 省 7.50 GiB GTT；生成 13.093 → **2.255 t/s（5.8× 慢）**，prefill 只慢 7.7%，输出不变 |
+
+口径：所有长上下文点填到 `0.90·c`（262,144 处 = 235,937 token），语料是确定性合成填充（`synthetic:filler`）；
+`prompt t/s` 是 CLI 自报**均值**、`gen` 是 62 个解码间隔的中位数取倒数，两种口径分列、不相加；每点 3 腿，
+3+3 的置换检验地板是 `p=0.10`，**只报中位与区间，不声称显著**。检索分两档测：易档（8 条同格式干扰 + ID→码精确匹配）
+24/24，说明这一档难度没打穿；加难后单针、近失配、计数（7 条 `ZX7` 的单元行号逐个报对）、位置（三条倒序）四档过，
+**两跳（记录 A 只说"值在记录 B"）失手，答 `NONE`**——所以 **262k 检索不是无损，破点在间接引用而不是距离**。
+两跳那一档每次只跑一次、语料是合成的，因此否证"无损"是够的，给不出失败率。原始日志与逐闸门文件在内网笔记树，本仓库不含。
+
 ## E3-min 实测（2026-11-30）——两条真路由 trace
 
 补丁只观测（三处一行插入 + 一个头文件，`MOE_TRACE=<file>`）；未设置时不改路由/内核/调度/同步。
@@ -212,10 +252,18 @@ qwen4exp top1 占 0.4–0.9%、90% 覆盖要 **439–444/512**（均匀分别是
 3. **qwen4exp 那条 trace 没做复现件**，也**没有**该模型的量化 A/B（那台机只有一条量化线）。
 4. olMoE 真件放在 `$MODELS/olmoe-e1/`（约 6.8 GB，Apache-2.0）；权重不进 git，复现命令在上面
    「真件资产」一节——这一节就是替代旧文档里"资产在内网某路径"这类失效指针的东西。
+5. **KV 侧只测了 f16、`-c ≤ 262,144`、90% 填充、合成语料**：KV 量化（`-ctk/-ctv`）、更长的外推域、100% 填充、
+   真实语料上的长上下文质量都没测；indexer 缓存的元素布局仍未定（实测 512 B/层/token 与推导的 1,024 B 对不上）。
+   检索的加难五档每档只跑一次，两跳失手是单次观测，给不出失败率；语料是合成的，真实语料不能外推。
 
 ## 下一步
 
-E1/E2/E3-min 的引擎侧已经量完。接下来按 ROADMAP 不是"再多跑一次 A/B"，而是两条互斥的路：
-**容量线**（双机分片把 53.692% 当起点推进，代价已知在加速器的形状上）或**速度线**（已按判据停表，
-重开需要新判据或更多机器）。trace 侧的下一个真实增量是 qwen4exp 的复现件与它的量化 A/B——那要另一台有第二条
-量化线的机器，不需要改代码。
+E1/E2/E3-min 的引擎侧已经量完，KV 轴（2026-12-03）也落成了可复算的模块与一张实测表。接下来不是"再多跑一次 A/B"，
+而是三件互斥的事，按 ROADMAP 的判据走：
+
+- **长上下文线继续**：KV 量化与 KV 分页（把不活跃的 KV 段挪到 host，只在需要时换入）——这一档在 `-nkvo` 上已经
+  量到代价（整份 KV 落 host，生成慢 5.8×），下一步是"按段分页"而不是"整份搬迁"；
+- **容量线**（双机分片把 53.692% 当起点推进，代价已知在加速器的形状上）；
+- **速度线**（已按判据停表，重开需要新判据或更多机器）。
+
+trace 侧的下一个真实增量仍是 qwen4exp 的复现件与它的量化 A/B——那要另一台有第二条量化线的机器，不需要改代码。

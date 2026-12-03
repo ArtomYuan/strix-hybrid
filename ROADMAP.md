@@ -155,17 +155,53 @@ and its logits sit at `rel ≈ 1.0`, i.e. each expert's FFN loses the half nobod
 weighted mixed `ngl` ladders; a byte-level proof for the 2×2 four-rank form; long-generation legs on the
 capacity arm. None of these reopen the speed line.
 
-## E4 — EP with local-first routing
+## E4 — EP with local-first routing — E4-a / E4-b MERGED, the local-first premise did not hold
 
 **Artifacts:** expert shards assigned so that local hits dominate; All-to-All only on a miss.
 
 **Gate:** measured All-to-All traffic per request and the hit rate; the zero-communication baseline from
 E2 must not regress.
 
-**State: not started, and its premise moved.** E2's measured routing is near-uniform on both checkpoints,
-so "local hits dominate" is not available from hotness alone; and E3 shows the two-rank shard's speed cost
-is in the accelerator's response to the shard's shape, not in the collective. Any E4 work starts from the
-capacity ledger above, not from a hit-rate promise.
+**What shipped (both merged):** E4-a (PR #16) exchanges the whole expert block after the FFN and picks by
+slot ownership — `EP mode=1 merge_calls=256 merge_bytes=20709376 ndiff=0`, local hits 0.4877 / 0.5123,
+device 4314.3 → **2454.3 MiB**. E4-b (PR #17) sends only the slots a rank owns — merge traffic
+20,709,376 → **10,100,736 / 10,608,640 B**, `pad_bytes=0`, p50 **7.193 → 6.687 ms/token**. Both are
+zero-float-op merges, so weighting and slot order are identical to one box.
+
+**Known boundary, stated as measured:** EP vs the single-box reference is byte-identical up to a 160-token
+prompt; at 320 tokens a stable small deviation appears (`max|Δlogits| = 0.2186`) because the graph shape
+changes with batch size and so does reduction order. Generated ids stay identical and `ndiff = 0`
+throughout. Not a bug, not located further.
+
+**Why the local-first promise is gone:** E2's measured routing is near-uniform on both checkpoints, so
+"local hits dominate" is not available from hotness alone; and the capacity arithmetic that motivated EP
+does not close — the only checkpoint larger than one box is 265.8 GB (247.57 GiB) against 124 GiB per box
+and 248 GiB for both, so two boxes cannot hold it either. Any further EP work starts from the capacity
+ledger above, not from a hit-rate promise.
+
+## L — single-machine long context — COMPLETE (measured, 2026-12-03)
+
+**Artifacts:** `engine/core/placement/kv.py` (per-layer KV accounting: full-attention layers, K-only
+indexer cache, context-fixed recurrent state) and `engine/cli/kv_budget.py` (context sweep → bytes and
+"does it fit").
+
+**Gate:** at a declared long context, KV bytes per token must be predicted from GGUF metadata and confirmed
+by measurement, and that context must actually run on one box with its cost stated.
+
+**Gate result:** met. **30,976 B/token measured vs 30,720 predicted from metadata (0.83%)**; declared
+context 262,144 is also the reachable ceiling on one 124 GiB UMA box (nine points, no OOM, GTT peak
+73.7 GB of 128.8 GB, 51.3 GiB spare); generation p50 24.269 → 16.952 t/s from 8k → 128k; two runs of the
+same prompt byte-identical; synthetic-haystack retrieval 24/24 on the easy variant, and **four of five
+harder variants — the two-hop one fails, answering `NONE`** (the model treats "the value is in record B"
+as a record without a code, so the break is in indirect reference, not in distance). The scalar formula
+that produced the "96 KiB/token" figure overestimates by **3.2×** because it counts all 48 layers as full
+attention and drops the indexer cache. Numbers, methodology and the list of things not claimed:
+[engine/README.md](engine/README.md) KV section. Raw logs are in the internal notes tree.
+
+**Not claimed:** synthetic filler and 90% fill (this proves "allocates and completes at `n_ctx`", not
+"fills it"), three legs per point (permutation floor `p=0.10`, so medians only), one run per harder
+retrieval variant (the two-hop failure refutes "lossless" but gives no failure rate), no KV quantisation,
+no context beyond 262,144.
 
 ## E5 (open) — dynamic load balancing, finer EP, backends beyond ggml
 
@@ -180,7 +216,7 @@ still bind our design are already restated in ADR 0009-0013 and in `ARCHIVE.md`.
 
 ---
 
-## Status board（2026-12-01，本板的更新规则见 AGENTS.md §1）
+## Status board（2026-12-03，本板的更新规则见 AGENTS.md §1）
 
 | 阶段 | 状态 | done_when 证据 |
 |:--|:--|:--|
@@ -190,10 +226,13 @@ still bind our design are already restated in ADR 0009-0013 and in `ARCHIVE.md`.
 | E2 专家缓存 | COMPLETE（measured） | 同 trace 固定预算：1 GiB 79.20% → 92.89%、2 GiB 98.42% → 98.99%（engine/README E2 节）；负结果：两个模型都近均匀路由 |
 | E3-min 最小前向 + trace 捕获 | COMPLETE | 两条真 trace 严格校验 + 三次逐字节一致 + `build_hotness` 零未知层；ADR-0015 转 accepted |
 | E3 TP=2 双机 | **负结果，速度线停止（`STOP_SPEED_LINE`）** | 八个二进制、最好仍慢 **+19.72%**；集合算子内部只占差距 **11%**；双机价值改写为容量：专家分片 **53.692%**、设备 **2,439.2 MiB** 对单机 **4,299.2 MiB** |
-| E4 EP 本地优先 | NOT STARTED | 前提已变：近均匀路由 ⇒ 没有热专家可抓；E3 证明两 rank 的价在加速器形状上 |
+| E4 EP 本地优先 | **E4-a / E4-b 已合并（PR #16 / #17）；"本地优先"前提不成立** | 合并后：`EP mode=1 merge_calls=256 merge_bytes=20709376 ndiff=0`、设备 4314.3 → 2454.3 MiB；E4-b 带宽 20,709,376 → 10,100,736 / 10,608,640 B、p50 7.193 → 6.687 ms/token。前提：近均匀路由 ⇒ 无热专家可抓；容量算术 265.8 GB（247.57 GiB）> 单机 124 GiB、也 > 双机 248 GiB |
+| L 单机长上下文 | COMPLETE（measured） | KV 30,976 B/token 实测 vs 30,720 按层预测（0.83%）；声明 262,144 = 单机可达上限（9 点无 OOM，GTT 峰值 73.7 GB / 128.8 GB）；gen p50 24.269 → 16.952 t/s @ 8k→128k；两次逐字节相同；检索 24/24（engine/README KV 节） |
 | E5 动态均衡 / 更细 EP | NOT STARTED | — |
 
-**下一条安全动作**：无待开工的手工步骤。E3 的速度线按判据停着（`STOP_SPEED_LINE`，重开需要新的判据或新的机器数），
-容量线的三个入口记录在本地交付笔记里（不入库；依据 agent-ready-repo-spec 3.3.0 的 `documents/environment-independent`）。G12 缺第 6 片是发布侧问题，
-需要人给片源；在此之前不重试加载。
+**下一条安全动作**：L 线已出数（2026-12-03），下一步是三选一，判据与现场记录在内网笔记树
+（不入库；依据 agent-ready-repo-spec 5.0.0 的 `documents/environment-independent`）：
+① KV 按段分页（整份落 host 已量到 5.8× 慢，按段搬是下一档）；② 容量线（双机分片，代价在加速器形状上）；
+③ 专家流式立项（唯一能在单机跑 265.8 GB 件的路，需先立 ADR）。
+E3 的速度线仍按判据停着（`STOP_SPEED_LINE`，重开需要新判据或新机器数）。G12 缺第 6 片是发布侧问题，需要人给片源；在此之前不重试加载。
 禁止重复运行：主库历史上任何 filter-repo / force-push（除非按 AGENTS.md §3.4 重新审批并复走 ADR 0014 闸门）。
