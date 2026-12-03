@@ -191,14 +191,17 @@ by measurement, and that context must actually run on one box with its cost stat
 **Gate result:** met. **30,976 B/token measured vs 30,720 predicted from metadata (0.83%)**; declared
 context 262,144 is also the reachable ceiling on one 124 GiB UMA box (nine points, no OOM, GTT peak
 73.7 GB of 128.8 GB, 51.3 GiB spare); generation p50 24.269 → 16.952 t/s from 8k → 128k; two runs of the
-same prompt byte-identical; synthetic-haystack retrieval 24/24. The scalar formula that produced the
-"96 KiB/token" figure overestimates by **3.2×** because it counts all 48 layers as full attention and
-drops the indexer cache. Numbers, methodology and the list of things not claimed:
+same prompt byte-identical; synthetic-haystack retrieval 24/24 on the easy variant, and **four of five
+harder variants — the two-hop one fails, answering `NONE`** (the model treats "the value is in record B"
+as a record without a code, so the break is in indirect reference, not in distance). The scalar formula
+that produced the "96 KiB/token" figure overestimates by **3.2×** because it counts all 48 layers as full
+attention and drops the indexer cache. Numbers, methodology and the list of things not claimed:
 [engine/README.md](engine/README.md) KV section. Raw logs are in the internal notes tree.
 
 **Not claimed:** synthetic filler and 90% fill (this proves "allocates and completes at `n_ctx`", not
-"fills it"), three legs per point (permutation floor `p=0.10`, so medians only), an easy retrieval task,
-no KV quantisation, no context beyond 262,144.
+"fills it"), three legs per point (permutation floor `p=0.10`, so medians only), one run per harder
+retrieval variant (the two-hop failure refutes "lossless" but gives no failure rate), no KV quantisation,
+no context beyond 262,144.
 
 ## E5 (open) — dynamic load balancing, finer EP, backends beyond ggml
 
