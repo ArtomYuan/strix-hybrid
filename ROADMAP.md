@@ -203,6 +203,36 @@ attention and drops the indexer cache. Numbers, methodology and the list of thin
 retrieval variant (the two-hop failure refutes "lossless" but gives no failure rate), no KV quantisation,
 no context beyond 262,144.
 
+## P — single-machine performance line — P1 measured (2026-12-03)
+
+**Goal:** 在 124 GiB UMA 的单机上把每 token 要搬的字节数往下压，让 256 GB/s 的总线接近吃满。判据、顺序与
+预注册见 [ADR 0019](docs/decisions/0019-performance-line.md)；每条被否的线（TP=2、EP、跨机 PD）都在 E3/E4 段有实测。
+
+**Artifacts:** `engine/core/placement/kv.py` 与 `engine/cli/kv_budget.py` 现在按 K/V **各自的缓存类型**记账
+（块量化：q8_0 是 34 B/32 元素、q4_0 是 18 B/32，行不是整块就报错；indexer 那条 K-only 缓存跟着 K 的类型走）。
+
+| 档 | 做什么 | 判据（不过就停，写负结果） | 状态 |
+|:--|:--|:--|:--|
+| P1 | KV 量化 `-ctk q8_0 -ctv q8_0`（再试 q4_0） | 262k 下 gen p50 **≥1.4×**；GTT 峰值降 **≥4 GB**；固定 prompt 256 token 与 f16 **逐 token id 一致** | **NOT MET**（速度与 id 都不过；内存只 q4_0 过） |
+| P2 | 同 ubatch 内专家 id 去重 + 分组 | 先量去重率；batch 8 下 **≥+15%**；去重率 **<5%** 就放弃，预算给 P3 | NOT STARTED |
+| P3 | CPU 并行：`--n-cpu-moe` 0→99 扫曲线 | 曲线有峰 ⇒ 已并行，只需调比例，判据 **+20%**；单调下降 ⇒ 要改派发顺序，工作量大一档 | NOT STARTED |
+| P4 | 稀疏 KV | 不在本轮，改语义，单独立 ADR | NOT STARTED |
+
+**中短上下文没有收益**（16,384，3 臂各一腿）：f16 23.491 t/s、q8_0 23.142、q4_0 23.497——这一档 KV 只占每步字节的
+一小部分，量化换来的字节减少被注意力内核的解量化开销抵掉（q8_0 甚至慢 1.5%）。当时据此推测"增益要上下文变长才出现"，
+262k 的结果否掉了这个推测：q8_0 越长的上下文越慢，q4_0 一路持平到 128k 才掉 6.6%。
+
+**P1 gate result:** **速度判据不过。** 262k 下 gen p50 对同上下文的 f16 对照臂：q8_0 **0.667×**、q4_0 **0.934×**
+（判据 ≥1.4×）；GTT 峰值降幅 q8_0 **3.20 GB**（不过）、q4_0 **5.22 GB**（过，判据 ≥4 GB）；逐 token id 两条臂
+**都不过**——q8_0 从第 43 个 token 起与 f16 分歧（147/256 个位置不同），q4_0 的第一个采样就是 EOS
+（详见 [ADR 0019](docs/decisions/0019-performance-line.md) 的 id 对照节）。按判据停在 P1，预算转 P2。
+
+**P1 的可用结论**：KV 量化在这台机器 + 这份构建上换到的是**内存**而不是速度——q4_0 在 262k 省 5.22 GB、
+生成掉 6.6%，q8_0 省 3.20 GB 却掉 33%；而且省下来的内存不免费：两种位宽都改变了逐 token 输出。
+中短上下文没有收益（8k/32k 两臂都在 0.97–1.00），越长的上下文 q8_0 越慢；KV 斜率还显示两条量化臂各多出
+1,728 B/token 的上下文相关分配（未定位）。所以"用 KV 量化换更长上下文"这条得先证明解量化开销不随上下文放大、
+且输出能守住，262k 的趋势说明它会放大。
+
 ## E5 (open) — dynamic load balancing, finer EP, backends beyond ggml
 
 Only after E0-E4 gates hold. Nothing here is scheduled; each item needs its own ADR first.
@@ -228,11 +258,11 @@ still bind our design are already restated in ADR 0009-0013 and in `ARCHIVE.md`.
 | E3 TP=2 双机 | **负结果，速度线停止（`STOP_SPEED_LINE`）** | 八个二进制、最好仍慢 **+19.72%**；集合算子内部只占差距 **11%**；双机价值改写为容量：专家分片 **53.692%**、设备 **2,439.2 MiB** 对单机 **4,299.2 MiB** |
 | E4 EP 本地优先 | **E4-a / E4-b 已合并（PR #16 / #17）；"本地优先"前提不成立** | 合并后：`EP mode=1 merge_calls=256 merge_bytes=20709376 ndiff=0`、设备 4314.3 → 2454.3 MiB；E4-b 带宽 20,709,376 → 10,100,736 / 10,608,640 B、p50 7.193 → 6.687 ms/token。前提：近均匀路由 ⇒ 无热专家可抓；容量算术 265.8 GB（247.57 GiB）> 单机 124 GiB、也 > 双机 248 GiB |
 | L 单机长上下文 | COMPLETE（measured） | KV 30,976 B/token 实测 vs 30,720 按层预测（0.83%）；声明 262,144 = 单机可达上限（9 点无 OOM，GTT 峰值 73.7 GB / 128.8 GB）；gen p50 24.269 → 16.952 t/s @ 8k→128k；两次逐字节相同；检索 24/24（engine/README KV 节） |
+| P1 KV 量化 | **NOT MET（速度与 id 都不过）** | 262k gen p50 对 f16：q8_0 **0.667×**、q4_0 **0.934×**（判据 ≥1.4×）；GTT 峰值降 q8_0 3.20 GB、q4_0 **5.22 GB**（判据 ≥4 GB）；id 对照 q8_0 第 43 个 token 起分歧（147/256）、q4_0 首个采样即 EOS，CLI 文本四上下文都与 f16 不同。按判据停，预算转 P2 |
 | E5 动态均衡 / 更细 EP | NOT STARTED | — |
 
-**下一条安全动作**：L 线已出数（2026-12-03），下一步是三选一，判据与现场记录在内网笔记树
-（不入库；依据 agent-ready-repo-spec 5.0.0 的 `documents/environment-independent`）：
-① KV 按段分页（整份落 host 已量到 5.8× 慢，按段搬是下一档）；② 容量线（双机分片，代价在加速器形状上）；
-③ 专家流式立项（唯一能在单机跑 265.8 GB 件的路，需先立 ADR）。
+**下一条安全动作**：P1 已按判据停（速度不过），下一档是 **P2 的同 ubatch 专家 id 去重**：先量去重率，
+<5% 就放弃并转 P3（`--n-cpu-moe` 扫曲线）。P1 留下两件可复用的东西：q4_0 在 262k 省 5.22 GB（换内存不换速度）、
+以及"量化 attention 在这台机器上比 f16 慢"这条负结果——后者是再动 KV 量化前必须先解决的前提。
 E3 的速度线仍按判据停着（`STOP_SPEED_LINE`，重开需要新判据或新机器数）。G12 缺第 6 片是发布侧问题，需要人给片源；在此之前不重试加载。
 禁止重复运行：主库历史上任何 filter-repo / force-push（除非按 AGENTS.md §3.4 重新审批并复走 ADR 0014 闸门）。
