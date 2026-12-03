@@ -16,6 +16,12 @@ So the unit here is a layer, not a model:
     context — that is `fixed_bytes`, passed in by the caller because its layout
     is a loader concern, not arithmetic.
 
+K and V carry their own cache types (`-ctk` / `-ctv` in llama.cpp), and a
+block-quantised cache type is not a per-element size: q8_0 stores 32 elements
+in 34 bytes, q4_0 stores 32 in 18. Treating q8_0 as "1 byte per element" is off
+by 6% and q4_0 by 78%, so the arithmetic here is per block, and a row that does
+not divide into whole blocks is refused rather than rounded.
+
 Everything is integer bytes. No rounding, no "approximately": the placement
 planner's accounting rule (`sum(assigned) == sum(expected)`) applies here too.
 Stdlib only.
@@ -27,9 +33,39 @@ from typing import Dict, Optional, Tuple
 
 GiB = 1 << 30
 
-# dtype name -> bytes per element. Only the element sizes matter here; the
-# container (block-quantised K/V) is a loader detail and is not modelled.
-DTYPE_BYTES = {"f32": 4, "f16": 2, "bf16": 2, "q8_0": 1, "q4_0": 1}
+# cache type -> (elements per block, bytes per block). These are ggml's block
+# layouts: f32/f16/bf16 are 1 element per block, q8_0 32/34, q4_0 32/18. The
+# numbers reproduce what `llama_kv_cache: size = ... K (q8_0): ...` reports.
+CACHE_TYPES = {
+    "f32": (1, 4),
+    "f16": (32, 64),
+    "bf16": (32, 64),
+    "q8_0": (32, 34),
+    "q4_0": (32, 18),
+}
+
+# Kept as the documented list of what the accounting knows how to size.
+
+
+def row_bytes(n_elements: int, cache_type: str = "f16") -> int:
+    """Exact bytes for one row of `n_elements` elements in `cache_type`.
+
+    Block-quantised types need the row to be a whole number of blocks; that is a
+    real constraint of the cache, not a modelling choice, so it raises instead of
+    rounding down.
+    """
+    try:
+        block, size = CACHE_TYPES[cache_type]
+    except KeyError:
+        raise ValueError("unknown cache type %r (known: %s)"
+                         % (cache_type, ", ".join(sorted(CACHE_TYPES))))
+    if not isinstance(n_elements, int) or n_elements < 0:
+        raise ValueError("n_elements must be a non-negative int")
+    if n_elements % block:
+        raise ValueError(
+            "%s row of %d elements is not a whole number of %d-element blocks"
+            % (cache_type, n_elements, block))
+    return (n_elements // block) * size
 
 
 @dataclass(frozen=True)
@@ -41,14 +77,20 @@ class KvSpec:
     n_head_kv: int
     head_dim_k: int
     head_dim_v: int
-    dtype_bytes: int = 2
+    k_type: str = "f16"
+    v_type: str = "f16"
     indexer_bytes_per_layer_token: int = 0
     fixed_bytes: int = 0
     notes: Tuple[str, ...] = field(default=())
 
+    def k_row_bytes(self) -> int:
+        return row_bytes(self.n_head_kv * self.head_dim_k, self.k_type)
+
+    def v_row_bytes(self) -> int:
+        return row_bytes(self.n_head_kv * self.head_dim_v, self.v_type)
+
     def per_full_layer_token(self) -> int:
-        kv = self.n_head_kv * (self.head_dim_k + self.head_dim_v) * self.dtype_bytes
-        return kv + self.indexer_bytes_per_layer_token
+        return self.k_row_bytes() + self.v_row_bytes() + self.indexer_bytes_per_layer_token
 
 
 def _as_int(value) -> Optional[int]:
@@ -63,13 +105,28 @@ def _as_int(value) -> Optional[int]:
 
 def spec_from_metadata(meta: Dict[str, object],
                        indexer_bytes_per_layer_token: Optional[int] = None,
-                       dtype: str = "f16",
+                       dtype: Optional[str] = None,
+                       k_type: Optional[str] = None,
+                       v_type: Optional[str] = None,
+                       indexer_elements_per_layer_token: Optional[int] = None,
                        fixed_bytes: int = 0) -> KvSpec:
     """Build a KvSpec from GGUF metadata keys.
 
     `meta` is a plain dict of GGUF key -> value (e.g. `GGUFFile.kv`). Keys are
     looked up under the file's own `general.architecture` prefix, so the same
     code serves any hybrid-attention checkpoint that follows the convention.
+
+    `dtype` is the old single-type argument and still sets both K and V; pass
+    `k_type` / `v_type` for a mixed cache (`-ctk q8_0 -ctv f16` is allowed by
+    llama.cpp only as K-only quantisation, and the numbers differ).
+
+    The indexer cache follows the K cache type: measured on the lab checkpoint,
+    its allocation is `48.00 MiB` at f16 and `25.50 MiB` at q8_0 for 8192 cells
+    and 12 layers, i.e. 256 elements per layer per token — half of
+    `indexer.head_count x indexer.key_length`. Pass
+    `indexer_elements_per_layer_token=256` to model that; the opaque
+    `indexer_bytes_per_layer_token` path stays for callers that already have a
+    measured number for their own cache type.
     """
     arch = meta.get("general.architecture")
     if not isinstance(arch, str) or not arch:
@@ -87,6 +144,13 @@ def spec_from_metadata(meta: Dict[str, object],
             "%s: need block_count, attention.head_count_kv, attention.key_length, "
             "attention.value_length" % arch)
 
+    kt = k_type or dtype or "f16"
+    vt = v_type or dtype or "f16"
+    for name in (kt, vt):
+        if name not in CACHE_TYPES:
+            raise ValueError("unknown cache type %r (known: %s)"
+                             % (name, ", ".join(sorted(CACHE_TYPES))))
+
     interval = _as_int(get("full_attention_interval")) or 0
     notes = []
     if interval > 1:
@@ -102,17 +166,37 @@ def spec_from_metadata(meta: Dict[str, object],
                 "no full_attention_interval in metadata: every layer treated as full "
                 "attention, which is the scalar formula and overestimates hybrids")
 
-    dtype_bytes = DTYPE_BYTES[dtype]
+    if kt != vt:
+        notes.append(
+            "mixed cache: K (%s) + V (%s); llama.cpp refuses a quantised V without "
+            "flash attention, K-only quantisation is allowed at any setting" % (kt, vt))
+    if kt != "f16" or vt != "f16":
+        notes.append(
+            "block-quantised KV is sized per 32-element block, not per element: "
+            "%s K row %d B, %s V row %d B per layer per token"
+            % (kt, row_bytes(n_head_kv * head_k, kt),
+               vt, row_bytes(n_head_kv * head_v, vt)))
+
     idx = 0
-    if _as_int(get("attention.indexer.head_count")) and _as_int(get("attention.indexer.key_length")):
-        derived = (_as_int(get("attention.indexer.head_count"))
-                   * _as_int(get("attention.indexer.key_length")) * dtype_bytes)
+    hc = _as_int(get("attention.indexer.head_count"))
+    kl = _as_int(get("attention.indexer.key_length"))
+    if indexer_elements_per_layer_token:
+        elements = int(indexer_elements_per_layer_token)
+        idx = row_bytes(elements, kt)
+        derived = row_bytes(hc * kl, kt) if (hc and kl) else None
+        notes.append(
+            "indexer bytes from %d elements at %s = %d B/layer/token%s"
+            % (elements, kt, idx,
+               "" if derived is None else " (head_count x key_length would be %d elements = %d B)"
+               % (hc * kl, derived)))
+    elif hc and kl:
+        derived = row_bytes(hc * kl, kt)
         if indexer_bytes_per_layer_token is None:
             idx = derived
             notes.append(
-                "indexer bytes derived from head_count x key_length = %d B/layer/token; "
-                "the lab checkpoint's loader reports 512 B (half of it) — pass the "
-                "measured value when you have one" % derived)
+                "indexer bytes derived from head_count x key_length = %d B/layer/token "
+                "at %s; the lab checkpoint's loader reports 512 B at f16 (half of it) — "
+                "pass the measured value when you have one" % (derived, kt))
         else:
             idx = int(indexer_bytes_per_layer_token)
             if idx != derived:
@@ -124,7 +208,7 @@ def spec_from_metadata(meta: Dict[str, object],
 
     return KvSpec(n_layer=n_layer, n_full_attention_layers=n_full,
                   n_head_kv=n_head_kv, head_dim_k=head_k, head_dim_v=head_v,
-                  dtype_bytes=dtype_bytes, indexer_bytes_per_layer_token=idx,
+                  k_type=kt, v_type=vt, indexer_bytes_per_layer_token=idx,
                   fixed_bytes=int(fixed_bytes), notes=tuple(notes))
 
 
@@ -143,8 +227,7 @@ def scalar_bytes_per_token(spec: KvSpec) -> int:
     full-attention layer. Kept as a named function so the size of the error is a
     number, not an opinion.
     """
-    kv = spec.n_head_kv * (spec.head_dim_k + spec.head_dim_v) * spec.dtype_bytes
-    return spec.n_layer * kv
+    return spec.n_layer * (spec.k_row_bytes() + spec.v_row_bytes())
 
 
 def kv_total(spec: KvSpec, ctx: int) -> int:
