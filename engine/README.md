@@ -21,7 +21,7 @@ engine/cli/scan_gguf.py       命令行：跑闸门、出计划、写 json/md
 engine/cli/run_sim.py         命令行：同一模型不同量化的 A/B 预算扫描（`--trace` 合成 / `--trace-jsonl` 实测）
 engine/cli/trace_stats.py     命令行：`trace × model → hot.json + profile.md`（`trace_source` 从这里进下游）
 engine/cli/kv_budget.py       命令行：上下文扫描下的 KV 字节与「装不装得下」
-engine/tests/                 合成 GGUF + 真件断言（16 E0 + 11 E1 + 14 E3 侧 + 14 KV 侧；4 项需真件 env，项数以 `make engine-test` 输出为准）
+engine/tests/                 合成 GGUF + 真件断言（16 E0 + 11 E1 + 14 E3 侧 + 15 KV 侧；4 项需真件 env，项数以 `make engine-test` 输出为准）
 ```
 
 依赖：只用标准库。任何有 `python3` 的机器都能跑（实测 py3.12 与 py3.14）。
