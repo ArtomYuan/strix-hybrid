@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+- **P3 measured (2026-12-04): NOT MET.** A 20-point `-ncmoe` 0..16 sweep at prompt lengths 7,300 and 29,400
+  shows **both** pp and tg falling monotonically (7.3k: pp 4004.6 -> 2993.3 t/s, tg 204.1 -> 108.5 at 16 layers;
+  29.4k: 2079.2 -> 1780.1, 204.4 -> 111.8). No point beats N=0, let alone the +20% criterion. The tg dip at
+  `-ncmoe 2` in the single-repetition pass (76 t/s) is 183.8 with three repetitions, so it was noise, not a peak.
+  Memory moves house rather than shrinking: every two layers drop the GTT peak by ~460 MB while host RSS rises by
+  the same amount, leaving the sum unchanged. The verdict therefore lands on the P3 row's "monotone decline ->
+  the dispatch order has to change" branch; the pre-run instrument change and the non-claims are recorded in
+  ADR-0019.
 - P2 closure (2026-12-04, signed by the maintainer): **P2 is closed and the budget moves to P3.** The dedup rate is measurable (B=8: **78.44%** on the number-word prompt, **55.76%** on prose; real 8-token ubatches via `-ub 8` give 79.07% / 55.88%, within 0.03 / 0.01 percentage points of regrouping consecutive positions), so "dedup rate <5% -> drop it" does not fire. **There is no dispatch-side gain, though**: per the HIP sources, the 1,778-token prefill takes the MMQ path where `mm_ids_helper` already sorts ids into a per-expert compact tensor (each expert's weights read once), while a batch of `ne2 <= 8` takes the MMVQ per-slot kernel and this HIP build compiles `ggml_cuda_should_use_mmq_few` down to a stub returning false. The shapes this line runs are prefill 1,778 and decode 1, where dedup buys nothing. Criteria and pre-registration: the 2026-12-04 addendum of ADR-0019.
 - **E2's conclusion is rewritten on valid data**: at 0.125 GiB the q4_k_m byte hit rate is **80.24%** on prose and **95.34%** on the number-word prompt (the old table said **0.85%**), and at 0.25 GiB 95.13% / 95.49%; the routing profile is top-1 **7.6%-12.5%** with 90% of visits needing **33-50 of 64** experts. "Near-uniform routing" is withdrawn and "the expert cache is only worth byte accounting" becomes "a small budget already captures most accesses". ADR-0019's Context and ROADMAP's E4 paragraph are corrected with it (the E4 verdict itself rests on the capacity arithmetic).
 - P3 started (2026-12-04): a `-ncmoe` 0..16 sweep at contexts 8,192 and 32,768, pre-registered at the end of ADR-0019. The mechanism to accept before the first leg: `-ncmoe` is an entry in `params.tensor_buft_overrides` (`common/arg.cpp:2738`), so on a UMA box it changes who computes rather than where the bytes live; every point therefore records the GTT peak and the host RSS peak together.
