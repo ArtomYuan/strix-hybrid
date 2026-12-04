@@ -191,6 +191,10 @@ changes with batch size and so does reduction order. Generated ids stay identica
 throughout. Not a bug, not located further.
 
 **Why the local-first promise is gone:** E2's measured routing is near-uniform on both checkpoints, so
+(2026-12-04: that measurement replayed a trace whose prefill region is 58.2% not router output — ADR-0015
+addendum. On valid captures the top-1 share is 7.6%-12.5% and 90% of visits need 33-50 of 64 experts, so
+"near-uniform" is wrong while "no small hot set" survives; the E4 verdict itself rests on the capacity
+arithmetic below, not on this sentence.)
 "local hits dominate" is not available from hotness alone; and the capacity arithmetic that motivated EP
 does not close — the only checkpoint larger than one box is 265.8 GB (247.57 GiB) against 124 GiB per box
 and 248 GiB for both, so two boxes cannot hold it either. Any further EP work starts from the capacity
