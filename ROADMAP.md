@@ -97,7 +97,11 @@ addendum. Fixed and recaptured once on the same machine and prompt: prefill bloc
 prefill slots (uniform 1.56%). A second valid capture on English prose (same machine, same capture args)
 gives **top-1 7.6%-12.1%** and **90% of visits needing 33-50 of 64 experts**, against the old file's
 3.4%-5.8% and 54/64: "near-uniform" is not reproduced, while "no small hot set" still holds on prose.
-The hit-rate table must be recomputed on a valid trace before it is quoted again; that has not been done. The hit-rate table above is a byte ledger and is not refuted; it just replays a sequence that is
+The hit-rate table has now been recomputed on valid traces: at 0.125 GiB the q4_k_m byte hit rate is
+**80.24%** on prose and **95.34%** on the number-word prompt (the old table said **0.85%**). The replay
+order is the trace's "ubatch -> layer -> token", which is how prefill actually executes, so the high
+numbers are not a replay-order artifact: E2's "no small hot set, the cache is only worth byte
+accounting" has to be rewritten, which belongs to the P2 closure section. The hit-rate table above is a byte ledger and is not refuted; it just replays a sequence that is
 58.2% unusable. New semantic gate: `engine.cli.trace_check`.
 
 ## E3-min — minimal forward slice + real router trace — COMPLETE (2026-11-30)
