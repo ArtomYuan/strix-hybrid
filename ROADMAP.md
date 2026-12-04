@@ -266,11 +266,13 @@ H3（两跳）从 f16 的 FAIL 翻成 PASS，f16 + `-fa on` 对照腿仍是 FAIL
 - 口径：数字词 prompt 退化，路由高度集中（层 0 prefill 最热专家占 1,757/14,224 = **12.4%**，均匀 1.56%）。
   换成英文散文 prompt 再采一条（同机、同参数，`trace_check=ok`）：B=8 去重率 **55.76%**（prefill 55.89%、
   生成段 51.38%），top-1 占 7.6%–12.1%、90% 覆盖 33–50/64 ⇒ **去重率不是那个退化 prompt 的产物**。
-- 派发侧没有杠杆：专家 GEMM 走 `ggml_mul_mat_id(weights, cur, ids)`（fork `llama-graph.cpp:2526/2527`），
-  契约就是按 ids 把行按专家归拢、每个用到的专家算一次，**权重字节已经是每专家读一次**；
-  1,778 token 的 prefill ubatch 去重上限是 `1 − 64/14,224 = 99.55%`（与路由器无关），
-  解码侧 ubatch=1、**不存在 8 个 token 同批**。剩下来能动的只有"每次 GEMM 的行数"
-  （B=8 时 64 槽 / 29.1 个不同专家 ≈ **2.19 行**），那是 kernel 与批次粒度的事。
+- 派发侧：按 HIP 源码核过（`ggml-cuda/`）。专家 GEMM 走 `ggml_mul_mat_id(weights, cur, ids)`；
+  **大批（prefill 的 1,778 token）走 MMQ 那条，`mm_ids_helper` 先把 ids 变成"按专家排序的紧凑 src1"，
+  权重每个不同专家读一次**；小批（`ne2 ≤ MMVQ_MAX_BATCH_SIZE = 8`）走 `mul_mat_vec_q_moe`，按
+  (槽位, token) 逐对取专家、跨 token 重复不合并；本机是 HIP，`ggml_cuda_should_use_mmq_few` 是返回 false 的
+  空实现，所以 ≤8 的批拿不到按专家分组那条路。本线跑过的形状是 prefill 1,778（已分组）与解码 1（没有重复），
+  去重在这两种形状上**没有字节增量**；1,778 token 的 ubatch 去重上限本来也是 `1 − 64/14,224 = 99.55%`。
+  batch 8 的收益要先有 8 路并行解码，并动 MMVQ 的 per-slot 内核，属 kernel 层。
 - **建议：P2 按"测得出、换不到"关闭，预算转 P3。** 若把判据改成"batch 8 下每批专家字节"，
   等于先要求做 8 路并行解码（服务形态），另立阶段。这一条属于判据改动，**要管理员签**
   ADR-0019 的追加节。
