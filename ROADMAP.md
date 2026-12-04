@@ -94,9 +94,10 @@ every block of 8 rows is one token's whole 64-entry argsort. Shape validation an
 reruns all passed it. Cause and gap: [ADR-0015](docs/decisions/0015-e3min-backend-trace.md) 2026-12-04
 addendum. Fixed and recaptured once on the same machine and prompt: prefill block-partition rate
 **0/3458**, generation rows **1008/1008 byte-identical** to the old file, hottest expert **12.4%** of
-prefill slots (uniform 1.56%). So the "near-uniform routing" premise behind E4's local-first promise,
-and E2's "no hot set", both need re-answering on a natural-language prompt — that capture has not been
-made. The hit-rate table above is a byte ledger and is not refuted; it just replays a sequence that is
+prefill slots (uniform 1.56%). A second valid capture on English prose (same machine, same capture args)
+gives **top-1 7.6%-12.1%** and **90% of visits needing 33-50 of 64 experts**, against the old file's
+3.4%-5.8% and 54/64: "near-uniform" is not reproduced, while "no small hot set" still holds on prose.
+The hit-rate table must be recomputed on a valid trace before it is quoted again; that has not been done. The hit-rate table above is a byte ledger and is not refuted; it just replays a sequence that is
 58.2% unusable. New semantic gate: `engine.cli.trace_check`.
 
 ## E3-min — minimal forward slice + real router trace — COMPLETE (2026-11-30)
@@ -258,8 +259,9 @@ H3（两跳）从 f16 的 FAIL 翻成 PASS，f16 + `-fa on` 对照腿仍是 FAIL
   B=16 87.74% / B=32 92.99%；分段 B=8 是 prefill **79.04%**、生成段 **62.57%**，生成段随分块相位落在
   60.68%–62.68%。独立均匀路由的几何下限（64 专家 × top_k 8 × 8 token）是 **34.4%**，
   所以"去重率 <5% 就放弃"这条**发不动**。
-- 口径：prompt 是 1,400 个数字词，路由高度集中（层 0 prefill 最热专家占 1,757/14,224 = **12.4%**，
-  均匀是 1.56%），所以 79% 是**这个退化 prompt 的性质**，不能外推到自然语料。
+- 口径：数字词 prompt 退化，路由高度集中（层 0 prefill 最热专家占 1,757/14,224 = **12.4%**，均匀 1.56%）。
+  换成英文散文 prompt 再采一条（同机、同参数，`trace_check=ok`）：B=8 去重率 **55.76%**（prefill 55.89%、
+  生成段 51.38%），top-1 占 7.6%–12.1%、90% 覆盖 33–50/64 ⇒ **去重率不是那个退化 prompt 的产物**。
 - 派发侧没有杠杆：专家 GEMM 走 `ggml_mul_mat_id(weights, cur, ids)`（fork `llama-graph.cpp:2526/2527`），
   契约就是按 ids 把行按专家归拢、每个用到的专家算一次，**权重字节已经是每专家读一次**；
   1,778 token 的 prefill ubatch 去重上限是 `1 − 64/14,224 = 99.55%`（与路由器无关），
