@@ -36,8 +36,10 @@ Revisit trigger
 | [0016](0016-base-and-quant-lines.md) | Base stays the llama.cpp fork + GGUF quant lines; SGLang and AWQ are not adopted | accepted |
 | [0017](0017-udiq-gsqrco-contract.md) | UD_IQ/GSQ-RCO contract: per-tensor bytes as the only unit, shard completeness by `split.*` arithmetic | accepted |
 | [0018](0018-multirail-roce-transport.md) | Two independent RoCE v2 rails + a self-built multirail transport; no bandwidth-aggregation claim | accepted |
+| [0019](0019-performance-line.md) | Performance line on one box: per-token bytes first, KV quantisation (P1) before expert dedup (P2) and CPU parallelism (P3) | accepted; P1 criteria pre-registered, results in the evidence section |
 
 **Reading order for the first version of the engine:** 0009 → 0010 → 0011 → 0012 → 0013, then 0014 for why
 the history looks the way it does; 0015–0017 are the E3-era records (trace protocol, base/quant re-review,
-quant-checkpoint contract). 0001-0008 are lab-era records kept because their measurements and rejections
+quant-checkpoint contract); 0018 closes the two-machine transport and 0019 opens the single-box performance
+line that the L stage left open. 0001-0008 are lab-era records kept because their measurements and rejections
 still bind what we may re-litigate.

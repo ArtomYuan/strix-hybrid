@@ -4,6 +4,8 @@
     python3 -m engine.cli.kv_budget --meta meta.json --ctx 262144 --vram 120
     python3 -m engine.cli.kv_budget --gguf m.gguf --ctx 262144 --vram 118 \
             --indexer-bytes 512 --fixed-mib 112.57 --md kv.md --json kv.json
+    python3 -m engine.cli.kv_budget --gguf m.gguf --ctx 262144 \
+            --ctk q8_0 --ctv q8_0 --indexer-elements 256 --md kv-q8.md
 
 Two inputs are accepted because the model file usually lives on the lab box
 while the numbers are wanted on a workstation:
@@ -60,9 +62,10 @@ def _md(rows, spec, source, args) -> str:
         "- layers: %d total, **%d full-attention**, %d without per-token KV"
         % (spec.n_layer, spec.n_full_attention_layers,
            spec.n_layer - spec.n_full_attention_layers),
-        "- per full-attention layer, per token: %d B (K+V %d B + indexer %d B)"
-        % (spec.per_full_layer_token(),
-           spec.n_head_kv * (spec.head_dim_k + spec.head_dim_v) * spec.dtype_bytes,
+        "- cache types: K (%s), V (%s)"
+        % (spec.k_type, spec.v_type),
+        "- per full-attention layer, per token: %d B (K %d B + V %d B + indexer %d B)"
+        % (spec.per_full_layer_token(), spec.k_row_bytes(), spec.v_row_bytes(),
            spec.indexer_bytes_per_layer_token),
         "- **per token: %d B (%.2f KiB)**; scalar formula (every layer K+V only) would say %d B (%.2f KiB)"
         % (kv.kv_bytes_per_token(spec), kv.kv_bytes_per_token(spec) / 1024.0,
@@ -93,10 +96,19 @@ def main(argv=None) -> int:
                     help="KV budget on the compute device, GiB (omit to skip placement)")
     ap.add_argument("--ram", type=float, default=None,
                     help="host-memory budget for the spill case, GiB")
-    ap.add_argument("--dtype", default="f16", choices=sorted(kv.DTYPE_BYTES),
-                    help="KV element type (default f16)")
+    ap.add_argument("--ctk", default="f16", choices=sorted(kv.CACHE_TYPES),
+                    help="KV cache type for K (default f16); llama.cpp -ctk")
+    ap.add_argument("--ctv", default="f16", choices=sorted(kv.CACHE_TYPES),
+                    help="KV cache type for V (default f16); a quantised V needs "
+                         "flash attention in llama.cpp")
+    ap.add_argument("--dtype", default=None, choices=sorted(kv.CACHE_TYPES),
+                    help="old single-type switch: sets both K and V, ignored when "
+                         "--ctk/--ctv are given explicitly")
     ap.add_argument("--indexer-bytes", type=int, default=None,
                     help="measured indexer bytes per full-attention layer per token")
+    ap.add_argument("--indexer-elements", type=int, default=None,
+                    help="indexer elements per full-attention layer per token "
+                         "(256 on the lab checkpoint: 512 B at f16, 272 B at q8_0)")
     ap.add_argument("--fixed-mib", type=float, default=0.0,
                     help="context-fixed bytes (recurrent state) in MiB, from the loader")
     ap.add_argument("--json", help="write the sweep as JSON")
@@ -107,6 +119,9 @@ def main(argv=None) -> int:
     spec = kv.spec_from_metadata(meta,
                                  indexer_bytes_per_layer_token=args.indexer_bytes,
                                  dtype=args.dtype,
+                                 k_type=args.ctk,
+                                 v_type=args.ctv,
+                                 indexer_elements_per_layer_token=args.indexer_elements,
                                  fixed_bytes=int(args.fixed_mib * MIB))
     ctxs = _parse_ctx(args.ctx)
 
@@ -138,7 +153,8 @@ def main(argv=None) -> int:
                 "n_head_kv": spec.n_head_kv,
                 "head_dim_k": spec.head_dim_k,
                 "head_dim_v": spec.head_dim_v,
-                "dtype_bytes": spec.dtype_bytes,
+                "k_type": spec.k_type,
+                "v_type": spec.v_type,
                 "indexer_bytes_per_layer_token": spec.indexer_bytes_per_layer_token,
                 "fixed_bytes": spec.fixed_bytes,
                 "notes": list(spec.notes),

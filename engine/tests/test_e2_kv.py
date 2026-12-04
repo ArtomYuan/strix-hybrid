@@ -94,6 +94,78 @@ class TestPerTokenAccounting(unittest.TestCase):
         self.assertTrue(any("512 B" in n for n in spec.notes))
 
 
+class TestBlockQuantisedCache(unittest.TestCase):
+    """`-ctk/-ctv` change the arithmetic from per element to per 32-element block.
+
+    Constants below are the loader's own lines on the lab checkpoint at 8192
+    cells: `K (f16): 96.00 MiB, V (f16): 96.00 MiB` plus an indexer cache of
+    `48.00 MiB`, and with `-ctk q8_0 -ctv q8_0` the same two caches report
+    `51.00 MiB` each and `25.50 MiB` — i.e. the indexer follows the K type.
+    """
+
+    def qwen(self, kt, vt, elements=256):
+        return kv.spec_from_metadata(QWEN_META, k_type=kt, v_type=vt,
+                                     indexer_elements_per_layer_token=elements)
+
+    def test_row_bytes_are_ggml_block_layouts(self):
+        self.assertEqual(kv.row_bytes(512, "f16"), 1024)
+        self.assertEqual(kv.row_bytes(512, "q8_0"), 544)   # 16 blocks x 34 B
+        self.assertEqual(kv.row_bytes(512, "q4_0"), 288)   # 16 blocks x 18 B
+        self.assertEqual(kv.row_bytes(256, "q8_0"), 272)   # indexer, 8 blocks
+        self.assertEqual(kv.row_bytes(256, "q4_0"), 144)
+
+    def test_f16_spec_is_unchanged_by_the_new_fields(self):
+        spec = self.qwen("f16", "f16")
+        self.assertEqual(kv.kv_bytes_per_token(spec), LOADER_PER_TOKEN)
+        self.assertEqual(kv.kv_total(spec, 8192), 251658240)  # 240.00 MiB
+
+    def test_q8_0_matches_the_loader_allocation(self):
+        spec = self.qwen("q8_0", "q8_0")
+        self.assertEqual(spec.per_full_layer_token(), 544 + 544 + 272)
+        self.assertEqual(kv.kv_bytes_per_token(spec), 16320)
+        # 102.00 MiB (K+V) + 25.50 MiB (indexer) = 127.50 MiB
+        self.assertEqual(kv.kv_total(spec, 8192), 133693440)
+
+    def test_q4_0_matches_half_of_q8_0_rounded_to_blocks(self):
+        spec = self.qwen("q4_0", "q4_0")
+        self.assertEqual(kv.kv_bytes_per_token(spec), 8640)
+        self.assertEqual(kv.kv_total(spec, 8192), 70778880)   # 67.50 MiB
+
+    def test_indexer_follows_the_k_type(self):
+        for kt, expect in (("f16", 512), ("q8_0", 272), ("q4_0", 144)):
+            self.assertEqual(self.qwen(kt, kt).indexer_bytes_per_layer_token, expect)
+
+    def test_mixed_cache_sizes_each_side_separately(self):
+        spec = self.qwen("q8_0", "f16")
+        self.assertEqual(spec.per_full_layer_token(), 544 + 1024 + 272)
+        self.assertEqual(kv.kv_bytes_per_token(spec), 22080)
+
+    def test_262k_savings_and_which_arm_can_clear_four_gib(self):
+        base = kv.kv_total(self.qwen("f16", "f16"), 262144)
+        q8 = kv.kv_total(self.qwen("q8_0", "q8_0"), 262144)
+        q4 = kv.kv_total(self.qwen("q4_0", "q4_0"), 262144)
+        self.assertEqual(base, 8053063680)
+        self.assertEqual(q8, 4278190080)
+        self.assertEqual(q4, 2264924160)
+        self.assertEqual(base - q8, 3774873600)
+        self.assertEqual(base - q4, 5788139520)
+        # pre-registered: q8_0 cannot clear a 4 GiB drop, q4_0 can
+        self.assertLess(base - q8, 4 * kv.GiB)
+        self.assertGreater(base - q4, 4 * kv.GiB)
+
+    def test_a_row_that_is_not_whole_blocks_is_refused(self):
+        meta = dict(QWEN_META)
+        meta["qwen4exp.attention.key_length"] = 20   # 2 x 20 = 40, not a multiple of 32
+        with self.assertRaises(ValueError) as ctx:
+            kv.spec_from_metadata(meta, k_type="q8_0", v_type="q8_0",
+                                  indexer_elements_per_layer_token=256)
+        self.assertIn("32-element blocks", str(ctx.exception))
+
+    def test_unknown_cache_type_is_refused(self):
+        with self.assertRaises(ValueError):
+            kv.spec_from_metadata(QWEN_META, k_type="q6_k", v_type="f16")
+
+
 class TestContextTotals(unittest.TestCase):
     def test_fixed_part_does_not_scale_with_context(self):
         spec = qwen_spec()
@@ -190,6 +262,25 @@ class TestCli(unittest.TestCase):
             text = fh.read()
         self.assertIn("30.00 KiB", text)
         self.assertIn("96.00 KiB", text)
+
+    def test_cli_quantized_cache(self):
+        js = os.path.join(self.dir, "kv-q8.json")
+        md = os.path.join(self.dir, "kv-q8.md")
+        rc = self._run_cli(["--meta", self.meta, "--ctx", "8192,262144",
+                            "--ctk", "q8_0", "--ctv", "q8_0",
+                            "--indexer-elements", "256", "--md", md, "--json", js])
+        self.assertEqual(rc, 0)
+        with open(js, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        self.assertEqual(payload["spec"]["k_type"], "q8_0")
+        self.assertEqual(payload["spec"]["v_type"], "q8_0")
+        self.assertEqual(payload["per_token_bytes"], 16320)
+        self.assertEqual(payload["rows"][0]["total_bytes"], 133693440)
+        self.assertEqual(payload["rows"][1]["total_bytes"], 4278190080)
+        with open(md, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("K (q8_0), V (q8_0)", text)
+        self.assertIn("15.94 KiB", text)
 
 
 if __name__ == "__main__":
