@@ -250,7 +250,7 @@ H3（两跳）从 f16 的 FAIL 翻成 PASS，f16 + `-fa on` 对照腿仍是 FAIL
 ### P2 入口实测（2026-12-04，有效复采）——去重率不低，但没有字节杠杆
 
 - 旧 trace 的 prefill 段不可用：58.2% 的行（`token_pos` 0..1777）是回读缺陷的产物，全文件 B=8 去重率
-  **22.72% 作废**。成因、修复与复采见 [ADR-0015](docs/decisions/0015-e3min-backend-trace.md) 的 2026-12-04 追加节。
+  **22.68% 作废**。成因、修复与复采见 [ADR-0015](docs/decisions/0015-e3min-backend-trace.md) 的 2026-12-04 追加节。
 - 修复后在同一台机器、同一 prompt、同一 `-b 2048` 下复采一次（1,778 token prompt + 64 token 生成）：
   `trace_check` 判定 **ok**（块分区 0/3458、零重复 0/3458、distinct 比 0.339）；生成段 **1008/1008 行**
   与旧件逐位相同，说明改的只是多 token ubatch 的回读。
