@@ -266,6 +266,8 @@ H3（两跳）从 f16 的 FAIL 翻成 PASS，f16 + `-fa on` 对照腿仍是 FAIL
 - 口径：数字词 prompt 退化，路由高度集中（层 0 prefill 最热专家占 1,757/14,224 = **12.4%**，均匀 1.56%）。
   换成英文散文 prompt 再采一条（同机、同参数，`trace_check=ok`）：B=8 去重率 **55.76%**（prefill 55.89%、
   生成段 51.38%），top-1 占 7.6%–12.1%、90% 覆盖 33–50/64 ⇒ **去重率不是那个退化 prompt 的产物**。
+  再补一条：同一 prompt 用 `-ub 8` 采一次，prefill 就是 223 个**真的** 8-token ubatch，B=8 去重率 **55.88%**，
+  与按连续 8 位重建的 55.89% 相差 0.01 个百分点（同一对复采里逐 token id 只有 70% 相同，但池化比率不动）。
 - 派发侧：按 HIP 源码核过（`ggml-cuda/`）。专家 GEMM 走 `ggml_mul_mat_id(weights, cur, ids)`；
   **大批（prefill 的 1,778 token）走 MMQ 那条，`mm_ids_helper` 先把 ids 变成"按专家排序的紧凑 src1"，
   权重每个不同专家读一次**；小批（`ne2 ≤ MMVQ_MAX_BATCH_SIZE = 8`）走 `mul_mat_vec_q_moe`，按
