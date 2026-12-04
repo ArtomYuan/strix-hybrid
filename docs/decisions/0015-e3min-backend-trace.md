@@ -116,3 +116,50 @@ llama.cpp 上游提供官方路由导出钩子；或 E4 需要跨机 trace（格
    MoE 的输入会被 `ggml_get_rows(cur, inp_out_ids)` 裁成输出行，按行数推断会静默少一层。
 3. 采样只读、不改语义：未设置开关时补丁不产生任何行为变化；设置时因额外同步，
    该 build 的吞吐不得用于任何性能结论。
+
+## 追加（2026-12-04）：形状校验的缺口——多 token ubatch 的 ids 回读
+
+**发现。** 性能线 P2 入口要量"同 ubatch 内专家 id 去重率"，用 `olmoe-1b-7b-q4km.clean.jsonl.gz`
+一算就看到异常：prefill 段（`token_pos` 0..1777，1,778 行/层，占 45,855 行的 **58.2%**）在层 0–14
+**每一层**都是"每 8 连续行恰好把全部 64 个专家各用一次"，全层槽位计数 **222/223**（均匀期望 222.25，
+真实 top-8 路由在这规模下的标准差是 14.8）。真实路由出这个分布的概率可以当 0；同文件的生成段计数
+1/940、相邻行共享 1–4 个专家，完全正常。
+
+**成因（已定位到源码）。** `ggml_argsort_top_k()` 返回的是完整 argsort 的**视图**：
+
+```c
+result = ggml_argsort(ctx, a, GGML_SORT_ORDER_DESC);                        // [n_expert, n_tokens]
+result = ggml_view_4d(ctx, result, k, ne1, ne2, ne3,
+                      result->nb[1], result->nb[2], result->nb[3], 0);      // ne[0] = k, nb[1] 仍是 n_expert*4
+```
+
+本附件 A 的采集侧按连续字节回读：
+
+```c
+ggml_backend_tensor_get(t, host_sel, 0, n_expert_used * n_tokens * sizeof(int32_t));
+```
+
+ggml 的 `ne[0]` 是最快维，一个 token 的 64 条 rank 因此连续。连续拷贝等于把"每 64 个 int = 一个
+token 的完整 argsort"当成"每 8 个 int = 一个 token"来切：每 8 行恰好用完 64 个 id，每块第 0 行是
+该 token 的真 top-8，其余行是同一个 token 的 rank 8..63 配上别的 token 的权重（权重张量连续，所以
+每行权重看起来都像真的）。**n_tokens = 1 时两者恰好一致**，所以单 token ubatch 一直是好的，
+"行数 == token 数"这一层的校验也一直是绿的。
+
+**这不是新坑。** [ADR-0018](0018-multirail-roce-transport.md) 附录 36/39 在 TP 侧的同族仪器上记过
+同一条（`TP_SHARD_DBG` 的 rows ≥ 1 被读成 token 0 的 argsort 行中段，"row 0 是对的，每个单 token
+ubatch 也是对的"），修法是按行、按张量自己的 stride 读。本附件 A 的采集侧一直没跟上，因为这个缺陷
+只在 `n_tokens > 1` 时显形，而严格校验、三次逐字节一致、`build_hotness` 零未知层**都只验形状**。
+
+**修法与复采（2026-12-04，同一台机器、同一 prompt、同一 `-b 2048`）。** 回读改成逐行、按 `t->nb[1]`
+（fork 侧，keep-out-of-git）；复采一次后 `trace_check` 判定 **ok**（块分区 0/3458、零重复 0/3458、
+`distinct 比 0.339`），生成段 **1008/1008 行与旧件逐位相同**，prefill 段只有 65/26,671 行相同。
+旧件保留，但标记为 **pre-fix：prefill 段不可用于任何路由统计**（去重率、逐层画像、缓存 A/B 回放）。
+
+**闸门补强。** `engine/backend/trace.py` 新增 `routing_sanity()`，`engine/cli/trace_check` 出报告
+（`--strict` 非 ok 退 1），`engine/cli/trace_stats` 判定非 ok 时打一行 WARN。三项信号：块分区率、
+零重复率对独立均匀期望的倍数、`distinct` 比。有 `step` 字段时按 `step` 分组（那才是真正的 ubatch），
+没有才退化成 top_k 连批。硬判据只在 `n_experts ≤ 8·top_k` 时有功效，大专家数模型只报 suspect——
+512 专家那份 trace（qwen4exp）在硬判据上无功效，只由 `distinct 比 1.027` 判为 suspect。
+
+**不声称。** 222 个块里只有前 64 个块的"第 0 行"能与复采件对上（65 行相同），其余块的对应关系
+没有解开；这不影响"旧件 prefill 段整体不可用"这个结论，但也没有解释清楚。

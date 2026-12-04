@@ -87,6 +87,18 @@ respectively (uniform would be 1.56% and 0.20%). "A few hot experts, high hit ra
 does not hold on either model, so the expert cache's value is byte accounting plus eviction policy,
 not capturing a hot set.
 
+**Caveat (2026-12-04): that negative result is not reproduced on valid data.** 58.2% of the 45,855
+decisions (26,671 rows, the `token_pos` 0..1777 prefill region) were not router output: the capture read
+`ggml_argsort_top_k()`'s view with a contiguous copy that ignores `nb[1]`, so in a multi-token ubatch
+every block of 8 rows is one token's whole 64-entry argsort. Shape validation and three byte-identical
+reruns all passed it. Cause and gap: [ADR-0015](docs/decisions/0015-e3min-backend-trace.md) 2026-12-04
+addendum. Fixed and recaptured once on the same machine and prompt: prefill block-partition rate
+**0/3458**, generation rows **1008/1008 byte-identical** to the old file, hottest expert **12.4%** of
+prefill slots (uniform 1.56%). So the "near-uniform routing" premise behind E4's local-first promise,
+and E2's "no hot set", both need re-answering on a natural-language prompt — that capture has not been
+made. The hit-rate table above is a byte ledger and is not refuted; it just replays a sequence that is
+58.2% unusable. New semantic gate: `engine.cli.trace_check`.
+
 ## E3-min — minimal forward slice + real router trace — COMPLETE (2026-11-30)
 
 **Artifacts:** `engine/backend/trace.py` (JSONL protocol v0, strict validation, per-layer profile,
@@ -214,7 +226,7 @@ no context beyond 262,144.
 | 档 | 做什么 | 判据（不过就停，写负结果） | 状态 |
 |:--|:--|:--|:--|
 | P1 | KV 量化 `-ctk q8_0 -ctv q8_0`（再试 q4_0） | 262k 下 gen p50 **≥1.4×**；GTT 峰值降 **≥4 GB**；固定 prompt 256 token 与 f16 **逐 token id 一致** | **NOT MET**（速度与 id 都不过；内存只 q4_0 过） |
-| P2 | 同 ubatch 内专家 id 去重 + 分组 | 先量去重率；batch 8 下 **≥+15%**；去重率 **<5%** 就放弃，预算给 P3 | NOT STARTED |
+| P2 | 同 ubatch 内专家 id 去重 + 分组 | 先量去重率；batch 8 下 **≥+15%**；去重率 **<5%** 就放弃，预算给 P3 | **入口已量、判据待签**：有效复采上 B=8 去重率 **78.43%**（prefill 79.04%、生成段 60.70%，几何下限 34.4%），"<5%" 不触发；但 `ggml_mul_mat_id` 已按专家归拢行，字节侧无杠杆（见下文 §P2） |
 | P3 | CPU 并行：`--n-cpu-moe` 0→99 扫曲线 | 曲线有峰 ⇒ 已并行，只需调比例，判据 **+20%**；单调下降 ⇒ 要改派发顺序，工作量大一档 | NOT STARTED |
 | P4 | 稀疏 KV | 不在本轮，改语义，单独立 ADR | NOT STARTED |
 
@@ -235,8 +247,29 @@ H3（两跳）从 f16 的 FAIL 翻成 PASS，f16 + `-fa on` 对照腿仍是 FAIL
 1,728 B/token 的上下文相关分配（未定位）。所以"用 KV 量化换更长上下文"这条得先证明解量化开销不随上下文放大、
 且输出能守住，262k 的趋势说明它会放大。
 
-## E5 (open) — dynamic load balancing, finer EP, backends beyond ggml
+### P2 入口实测（2026-12-04，有效复采）——去重率不低，但没有字节杠杆
 
+- 旧 trace 的 prefill 段不可用：58.2% 的行（`token_pos` 0..1777）是回读缺陷的产物，全文件 B=8 去重率
+  **22.72% 作废**。成因、修复与复采见 [ADR-0015](docs/decisions/0015-e3min-backend-trace.md) 的 2026-12-04 追加节。
+- 修复后在同一台机器、同一 prompt、同一 `-b 2048` 下复采一次（1,778 token prompt + 64 token 生成）：
+  `trace_check` 判定 **ok**（块分区 0/3458、零重复 0/3458、distinct 比 0.339）；生成段 **1008/1008 行**
+  与旧件逐位相同，说明改的只是多 token ubatch 的回读。
+- 有效去重率（`1 − Σdistinct / Σslots`，池化）：B=2 **35.60%** / B=4 **62.52%** / **B=8 78.43%** /
+  B=16 87.74% / B=32 92.98%；分段 B=8 是 prefill **79.04%**、生成段 **60.70%**，对齐偏移 0..7 之间
+  60.50%–62.82%。独立均匀路由的几何下限（64 专家 × top_k 8 × 8 token）是 **34.4%**，
+  所以"去重率 <5% 就放弃"这条**发不动**。
+- 口径：prompt 是 1,400 个数字词，路由高度集中（层 0 prefill 最热专家占 1,757/14,224 = **12.4%**，
+  均匀是 1.56%），所以 79% 是**这个退化 prompt 的性质**，不能外推到自然语料。
+- 派发侧没有杠杆：专家 GEMM 走 `ggml_mul_mat_id(weights, cur, ids)`（fork `llama-graph.cpp:2526/2527`），
+  契约就是按 ids 把行按专家归拢、每个用到的专家算一次，**权重字节已经是每专家读一次**；
+  1,778 token 的 prefill ubatch 去重上限是 `1 − 64/14,224 = 99.55%`（与路由器无关），
+  解码侧 ubatch=1、**不存在 8 个 token 同批**。剩下来能动的只有"每次 GEMM 的行数"
+  （B=8 时 64 槽 / 29.1 个不同专家 ≈ **2.19 行**），那是 kernel 与批次粒度的事。
+- **建议：P2 按"测得出、换不到"关闭，预算转 P3。** 若把判据改成"batch 8 下每批专家字节"，
+  等于先要求做 8 路并行解码（服务形态），另立阶段。这一条属于判据改动，**要管理员签**
+  ADR-0019 的追加节。
+
+## E5 (open) — dynamic load balancing, finer EP, backends beyond ggml
 Only after E0-E4 gates hold. Nothing here is scheduled; each item needs its own ADR first.
 
 ## Where the 2026-10 lab plan went
@@ -248,23 +281,27 @@ still bind our design are already restated in ADR 0009-0013 and in `ARCHIVE.md`.
 
 ---
 
-## Status board（2026-12-03，本板的更新规则见 AGENTS.md §1）
+## Status board（2026-12-04，本板的更新规则见 AGENTS.md §1）
 
 | 阶段 | 状态 | done_when 证据 |
 |:--|:--|:--|
 | E0 加载器 | COMPLETE | 6 真件 GATE PASS + 16 断言（engine/README 实测表） |
 | E1a 缓存计量 + 字节不变性 | COMPLETE | 3072 单元双计划 sha256 全等；A/B 命中表（engine/README E1 节） |
-| E1b token 级不变 + 真路由 trace | measured 半边 COMPLETE；output-identity 未验 | 真 trace 45,855 条 / 16 层 + 21,277 条 / 48 层；measured A/B 六预算（engine/README E3-min 节）；"输出逐 token 不变"只到 slab 字节级 |
-| E2 专家缓存 | COMPLETE（measured） | 同 trace 固定预算：1 GiB 79.20% → 92.89%、2 GiB 98.42% → 98.99%（engine/README E2 节）；负结果：两个模型都近均匀路由 |
+| E1b token 级不变 + 真路由 trace | measured 半边 COMPLETE；output-identity 未验；**trace 的 prefill 段已判定不可用（2026-12-04）** | 真 trace 45,855 条 / 16 层 + 21,277 条 / 48 层；measured A/B 六预算（engine/README E3-min 节）；"输出逐 token 不变"只到 slab 字节级。其中 26,671 条（58.2%）不是路由器输出（ADR-0015 追加节），复采后已换成有效件 |
+| E2 专家缓存 | COMPLETE（measured）；**"近均匀路由"这条负结果未复现** | 同 trace 固定预算：1 GiB 79.20% → 92.89%、2 GiB 98.42% → 98.99%（engine/README E2 节）；原负结果（两个模型都近均匀路由）由 58.2% 的缺陷行拉出；有效复采上最热专家占 **12.4%**、distinct 比 0.339 ⇒ 自然语料上的路由分布**没有数据** |
 | E3-min 最小前向 + trace 捕获 | COMPLETE | 两条真 trace 严格校验 + 三次逐字节一致 + `build_hotness` 零未知层；ADR-0015 转 accepted |
 | E3 TP=2 双机 | **负结果，速度线停止（`STOP_SPEED_LINE`）** | 八个二进制、最好仍慢 **+19.72%**；集合算子内部只占差距 **11%**；双机价值改写为容量：专家分片 **53.692%**、设备 **2,439.2 MiB** 对单机 **4,299.2 MiB** |
 | E4 EP 本地优先 | **E4-a / E4-b 已合并（PR #16 / #17）；"本地优先"前提不成立** | 合并后：`EP mode=1 merge_calls=256 merge_bytes=20709376 ndiff=0`、设备 4314.3 → 2454.3 MiB；E4-b 带宽 20,709,376 → 10,100,736 / 10,608,640 B、p50 7.193 → 6.687 ms/token。前提：近均匀路由 ⇒ 无热专家可抓；容量算术 265.8 GB（247.57 GiB）> 单机 124 GiB、也 > 双机 248 GiB |
 | L 单机长上下文 | COMPLETE（measured） | KV 30,976 B/token 实测 vs 30,720 按层预测（0.83%）；声明 262,144 = 单机可达上限（9 点无 OOM，GTT 峰值 73.7 GB / 128.8 GB）；gen p50 24.269 → 16.952 t/s @ 8k→128k；两次逐字节相同；检索 24/24（engine/README KV 节） |
 | P1 KV 量化 | **NOT MET（速度与 id 都不过）** | 262k gen p50 对 f16：q8_0 **0.667×**、q4_0 **0.934×**（判据 ≥1.4×）；GTT 峰值降 q8_0 3.20 GB、q4_0 **5.22 GB**（判据 ≥4 GB）；id 对照 q8_0 第 43 个 token 起分歧（147/256）、q4_0 首个采样即 EOS，CLI 文本四上下文都与 f16 不同。按判据停，预算转 P2 |
+| P2 专家 id 去重 | **入口已量（2026-12-04）：去重率 78.43% @ B=8，判据待签** | 有效复采（`trace_check=ok`，块分区 0/3458、生成段 1008/1008 行与旧件逐位相同）：B=8 去重率全文件 **78.43%**、prefill **79.04%**、生成段 **60.70%**，几何下限 34.4% ⇒ "<5%" 不触发；但 `ggml_mul_mat_id` 已按专家归拢行、prefill 上限 99.55%、解码 ubatch=1 ⇒ 字节侧无杠杆。建议关闭转 P3，ADR-0019 追加节待管理员签 |
 | E5 动态均衡 / 更细 EP | NOT STARTED | — |
 
-**下一条安全动作**：P1 已按判据停（速度不过），下一档是 **P2 的同 ubatch 专家 id 去重**：先量去重率，
-<5% 就放弃并转 P3（`--n-cpu-moe` 扫曲线）。P1 留下两件可复用的东西：q4_0 在 262k 省 5.22 GB（换内存不换速度）、
-以及"量化 attention 在这台机器上比 f16 慢"这条负结果——后者是再动 KV 量化前必须先解决的前提。
+**下一条安全动作**：P2 的入口已经量完（去重率 78.43% @ B=8，见上表与 §P2），现在的卡点不是数字而是**判据**：
+"去重率高"换不到字节，因为 `ggml_mul_mat_id` 本来就按专家归拢行。所以下一步是让管理员在
+ADR-0019 的追加节上签字（关闭 P2 转 P3，或者把判据改写为"batch 8 下每批专家字节"并承认要动 kernel 粒度），
+签完再谈 P3 的 `--n-cpu-moe` 扫曲线（需要另立预注册）。
+另一条独立的口径债：E2/E4 的"路由近均匀"前提现在没有有效数据支撑，要回答它得用自然语料重采一次 trace（约 3 分钟机器时间，尚未做）。
+P1 留下的两件可复用东西不变：q4_0 在 262k 省 5.22 GB（换内存不换速度）、"量化 attention 在这台机器上比 f16 慢"。
 E3 的速度线仍按判据停着（`STOP_SPEED_LINE`，重开需要新判据或新机器数）。G12 缺第 6 片是发布侧问题，需要人给片源；在此之前不重试加载。
 禁止重复运行：主库历史上任何 filter-repo / force-push（除非按 AGENTS.md §3.4 重新审批并复走 ADR 0014 闸门）。

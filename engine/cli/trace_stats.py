@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 
-from engine.backend.trace import build_hotness, read_trace, summarize
+from engine.backend.trace import build_hotness, read_trace, routing_sanity, summarize
 
 
 def main(argv=None) -> int:
@@ -23,6 +23,10 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
 
     trace = read_trace(a.trace)
+    sanity = routing_sanity(trace)
+    if sanity["verdict"] != "ok":
+        print("WARN trace_check: verdict=%s -- %s"
+              % (sanity["verdict"], "; ".join(sanity["reasons"]) or "see engine.cli.trace_check"))
     s = summarize(trace)
     hot, hstats = build_hotness(a.trace, a.model)
     print("trace_source=%s  lines=%d  layers=%d" % (hstats["trace_source"], s["lines"], s["layers"]))
