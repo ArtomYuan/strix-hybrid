@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+- **Correction (2026-12-05): the P3-B capacity claim was wrong.** The previous entry said 262k at np=8 needs
+  139 GB; the measurement is **38.94 GB** (8 slots x 32k, 257,416 prompt tokens), a threefold margin. Two
+  mistakes: `-c` is **split across slots** (`n_ctx_slot = c/np`), so total KV is `c x 30,976 B ~ 8.1 GB`
+  regardless of np; and the baseline should not have been llama-cli's 73.7 GB (the server shows 39.2 GB for the
+  same context). The knob still does not get a project, but for a different reason: this tier is not short of
+  memory. Also corrected: concurrency does **not** raise aggregate prefill (np=1 1,676 t/s vs np=8 1,740 t/s);
+  what it costs is per-slot context length.
 - **P3-A / P3-B measured (2026-12-05): both NOT MET.** Line A added an env switch to the fork that forces small
   `MUL_MAT_ID` batches onto the expert-grouped MMQ path (each expert read once): at `-np 8` the median is
   **422.38** against the 424.29 t/s baseline (**-0.45%**), with identical text sha256 across six runs, so expert
