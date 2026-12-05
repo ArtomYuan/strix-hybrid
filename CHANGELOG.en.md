@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+- **Follow-up measurement (2026-12-05): concurrency buys no throughput at long context.** With 32k slots and
+  128 greedy tokens: np=1 gives 21.56 t/s on the single stream, np=2 totals 19.51 and np=8 totals **19.64**
+  (per-stream squeezed to 1.0-7.3). The 2.7x at 4,096 slots only holds at short context, where decode is not
+  KV-bandwidth bound. Serving conclusion: use np=1 for long context.
 - **Correction (2026-12-05): the P3-B capacity claim was wrong.** The previous entry said 262k at np=8 needs
   139 GB; the measurement is **38.94 GB** (8 slots x 32k, 257,416 prompt tokens), a threefold margin. Two
   mistakes: `-c` is **split across slots** (`n_ctx_slot = c/np`), so total KV is `c x 30,976 B ~ 8.1 GB`
