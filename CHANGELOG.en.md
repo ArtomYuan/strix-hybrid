@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+- **P3-A / P3-B measured (2026-12-05): both NOT MET.** Line A added an env switch to the fork that forces small
+  `MUL_MAT_ID` batches onto the expert-grouped MMQ path (each expert read once): at `-np 8` the median is
+  **422.38** against the 424.29 t/s baseline (**-0.45%**), with identical text sha256 across six runs, so expert
+  weight traffic is not the bottleneck at this shape and no new kernel is written. Line B hit a precondition: this
+  build's `llama-server` caps the slot context at `n_ctx_train` (4,096 for OLMoE), so `-c 262144` is ignored; using
+  the L-line KV figure of 30,976 B/token, 262k at np=8 needs about 139 GB against 128.8 GB, while `-ncmoe 16`
+  frees only 3.84 GB -- the knob is too small. Side finding: `-np` parallelism is real, 424 t/s aggregate at np=8
+  against 155.7 at np=1 (2.7x) with 4,096-token slots.
+- The P line closes here: P1 / P2 / P3 / P3-A / P3-B, **five attempts with no lever**, all logged in ADR-0019.
 - **P3 measured (2026-12-04): NOT MET.** A 20-point `-ncmoe` 0..16 sweep at prompt lengths 7,300 and 29,400
   shows **both** pp and tg falling monotonically (7.3k: pp 4004.6 -> 2993.3 t/s, tg 204.1 -> 108.5 at 16 layers;
   29.4k: 2079.2 -> 1780.1, 204.4 -> 111.8). No point beats N=0, let alone the +20% criterion. The tg dip at
