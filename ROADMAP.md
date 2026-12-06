@@ -42,7 +42,7 @@ so far only with a synthetic checkpoint (16 expert units, 2 quant types, 688 128
 expert, 0.328–0.531 B/element). Re-run the gate on a real GSQ-RCO file when one is available; no code
 change is needed for that.
 
-## E1 — Placement Engine on one machine — E1a COMPLETE (2026-11-12), E1b measured half COMPLETE (2026-12-01)
+## E1 — Placement Engine on one machine — E1a COMPLETE (2026-11-12), E1b COMPLETE with a negative output-identity result (2026-12-06)
 
 **Artifacts:** delivered — `engine/core/placement/cache.py` (LRU byte-budget expert cache with hit/miss/
 eviction/promotion counters, budget sweep) and `engine/loader/slabs.py` (mmap slab reader + invariance
@@ -55,14 +55,17 @@ assertion). CLI: `engine/cli/run_sim.py`.
   and loose placement plans for all 3072 units, and the A/B sweep shows fixed-budget hit rate rising when
   expert bytes shrink. Non-uniform expert bytes inside a single real checkpoint: q4_k_m spread 1.458,
   q2_k 1.310. Tables: [engine/README.md](engine/README.md).
-- **E1b — "moving a tensor group lower does not change output token-for-token": the measured half is
-  COMPLETE, the output-identity half is not verified.** The A/B sweep no longer replays a synthetic
-  trace: it replays a **real router trace** captured from the fork (45,855 decisions / 16 layers on
-  olMoE q4_k_m; 21,277 decisions / 48 layers on qwen4exp), and every row carries
-  `trace_source=measured:<file>`. What is *not* shown is the gate's own wording: this repository has no
-  forward path of its own, so "output unchanged" is proven only one level down — expert slab bytes
-  (3072 units) are identical under a tight and a loose plan. Stated here rather than implied.
-  Measured A/B table (six budgets, both quant lines, methodology per row): [engine/README.md](engine/README.md).
+- **E1b — "moving a tensor group lower does not change output token-for-token": measured half COMPLETE;
+  output-identity now verified and the gate's wording does NOT hold.** The A/B sweep no longer replays a
+  synthetic trace: it replays a **real router trace** (`trace_source=measured:<file>`). On the forward path
+  (2026-12-06, `llama-server` sampler ids, 4,096 context, 256 greedy tokens), moving the expert weights of
+  8 / 16 layers from the device buffer to the host buffer changes the sampled sequence: first divergence at
+  token **75** (**175/256** positions differ) and token **44** (**197/256**), reproducible per arm. An arm
+  that names the host buffer directly (`-ot …=ROCm_Host`) lands on the identical buffer, graph splits,
+  ids and speed, so this build has no "weights on host, compute on device" configuration: the tier change
+  and the compute-path change cannot be separated. What survives is E1a's byte invariance — **bytes equal
+  does not imply tokens equal**. [ADR-0020](docs/decisions/0020-e1b-output-identity.md), evidence
+  `e3/p-line/e1b/`, measured A/B table at [engine/README.md](engine/README.md).
 
 ## E2 — MoE expert cache on one machine — COMPLETE (measured, 2026-12-01)
 
@@ -304,7 +307,7 @@ still bind our design are already restated in ADR 0009-0013 and in `ARCHIVE.md`.
 |:--|:--|:--|
 | E0 加载器 | COMPLETE | 6 真件 GATE PASS + 16 断言（engine/README 实测表） |
 | E1a 缓存计量 + 字节不变性 | COMPLETE | 3072 单元双计划 sha256 全等；A/B 命中表（engine/README E1 节） |
-| E1b token 级不变 + 真路由 trace | measured 半边 COMPLETE；output-identity 未验；**trace 的 prefill 段已判定不可用（2026-12-04）** | 真 trace 45,855 条 / 16 层 + 21,277 条 / 48 层；measured A/B 六预算（engine/README E3-min 节）；"输出逐 token 不变"只到 slab 字节级。其中 26,671 条（58.2%）不是路由器输出（ADR-0015 追加节），复采后已换成有效件 |
+| E1b token 级不变 + 真路由 trace | measured 半边 COMPLETE；output-identity **已验，负结果**（2026-12-06）；trace 的 prefill 段已判定不可用（2026-12-04） | 真 trace 45,855 条 / 16 层 + 21,277 条 / 48 层；measured A/B 六预算（engine/README E3-min 节）。output-identity：`llama-server` sampler id、4,096 上下文、256 贪心 token，`-ncmoe 8/16` 首异第 **75 / 44** 个 token（**175 / 197** 个位置不同），同臂两腿逐 id 相同；`-ot …=ROCm_Host` 与 `-ncmoe 8` 在 buffer 账、graph splits、ids、速率四项全同 ⇒ 这个 build 没有「权重在 host、计算在设备」的配置，落点与计算路径不可分。ADR-0020、`e3/p-line/e1b/` |
 | E2 专家缓存 | COMPLETE（measured，**结论已按有效数据重写**） | 命中率表在有效 trace 上重算：q4_k_m 0.125 GiB 散 **80.24%** / 数字词 **95.34%**（旧表 0.85%），0.25 GiB 95.13% / 95.49%；路由画像 top-1 **7.6%–12.5%**、90% 覆盖 **33–50/64** ⇒ "近均匀"撤掉、"没有小热集"在散文上仍成立、"缓存只值字节账目"改为"小预算就能抓住大部分访问"（engine/README E2 节末） |
 | E3-min 最小前向 + trace 捕获 | COMPLETE | 两条真 trace 严格校验 + 三次逐字节一致 + `build_hotness` 零未知层；ADR-0015 转 accepted |
 | E3 TP=2 双机 | **负结果，速度线停止（`STOP_SPEED_LINE`）** | 八个二进制、最好仍慢 **+19.72%**；集合算子内部只占差距 **11%**；双机价值改写为容量：专家分片 **53.692%**、设备 **2,439.2 MiB** 对单机 **4,299.2 MiB** |
@@ -319,5 +322,6 @@ P3（CPU 并行更慢）、P3-A（分组路径 −0.45%）、P3-B（旋钮不够
 `-np` 并行 2.7×、`-ncmoe` 每层 ≈230–240 MB 的 GTT/RSS 对换、q4_0 KV 在 262k 省 5.22 GB。
 要继续往前只有两条路，都要先有消费者与判据：给 server 加 `--override-kv` 解掉 4,096 的槽上下文封顶
 （否则长上下文 × 并发这条路根本没量过）；或者先跑 profile 证明 MoE GEMM 在目标形状里占大头，再谈改内核。
-E1b 的 output-identity 仍未验；E5 未开始。
+E1b 的 output-identity 已在 2026-12-06 验掉：**换 tier 会改采样 token 序列**（ADR-0020），所以任何「把专家搬到
+更低 tier、输出照旧」的推论都不成立。E5 未开始。
 禁止重复运行：主库历史上任何 filter-repo / force-push（除非按 AGENTS.md §3.4 重新审批并复走 ADR 0014 闸门）。

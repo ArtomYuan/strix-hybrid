@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+- **E1b output-identity 实测（2026-12-06）：换专家放置会改采样 token 序列——负结果。** 把 P1 的 KV 臂换成放置臂，
+  复用 `llama-server` 的 `/completion` + `return_tokens`（本构建唯一的 ids 出口），ctx 4,096、同一份 3,625 token
+  确定性 prompt、贪心 256 token，只换放置：`-ncmoe 8` 从第 **75** 个 token 起与 A0 分歧（**175/256** 个位置不同）、
+  `-ncmoe 16` 从第 **44** 个（**197/256**），每个臂两腿逐 id 相同（可复现），`n_ids` 全 256。臂不是空操作：
+  每 2 层 GTT −460 MB / host RSS +480 MB，与 P3 测过的旋钮系数一致（8 层 −1.93 GB / +1.91 GB，
+  16 层 −3.88 / +3.81 GB）。为回答「放置本身」又补了同设备臂：fork 侧 3 行补丁让 `-ot` 能指到设备自己的
+  host buffer（`ROCm_Host`），B8 与 `-ncmoe 8` 在 **buffer 账、graph splits（26/18）、ids、生成速率四项上完全相同**
+  ⇒ 这个 build 里没有「权重在 host、计算仍在设备」的可达配置（CPU 峰值 110% → 1090%、图 2 → 26 段），
+  落点与计算路径不可分。因此 E1a 的「3072 个专家单元 sha256 全等」**不能**升级成「输出逐 token 不变」；
+  新增 [ADR-0020](docs/decisions/0020-e1b-output-identity.md)，ROADMAP 的 E1b 与状态板、engine/README 的缺口段一并改写。
+  不声称：单模型、单构建、单 prompt、256 个贪心 token，只比 id 不比 logits。
 - **补测（2026-12-05）：长上下文下并发换不到吞吐。** 32k 槽、128 token 贪心：np=1 单流 21.56 t/s、
   np=2 合计 19.51、np=8 合计 **19.64**（单流被压到 1.0–7.3）。4,096 槽下的 2.7× 只在短上下文成立，
   长上下文 decode 由 KV 带宽主导、8 条流各读各的。服务形态的结论：长上下文用 np=1。

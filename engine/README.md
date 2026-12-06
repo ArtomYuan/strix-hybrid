@@ -126,6 +126,7 @@ ROADMAP 里的定义：**同一根权重文件，计划表里预测的字节合�
 olMoE 3072 个专家单元的 mmap sha256 逐单元全等——放置决策改变谁常驻，不改变任何字节；
 48 根 bulk 张量的切片首尾相接、总量精确等于张量字节（合成件上同样断言；当时全量 27 项全绿、内网机 5.0 s /
 Windows 0.6 s，现在全量 41 项，项数以 `make engine-test` 输出为准）。
+**字节不变不等于输出不变**：下一节把同一条专家组搬到 host tier 再比采样 id，结论是 token 序列会变。
 
 口径与证据（对账后改写）：这张表是**合成 trace**（`trace_source=synthetic:*`），只证明机制与字节账目。
 它此前指向 `e3/trace/olmoe-q4km.sim-ab.md` 的"合成版"，但那个文件现在是 **measured 版**（就是上面 E2 节那张表），
@@ -134,6 +135,30 @@ Windows 0.6 s，现在全量 41 项，项数以 `make engine-test` 输出为准�
 在第 334 行）找到；**`zipf 0.5 GiB` 与 `zipf 1 GiB` 两行、"字节口径 62.84% → 67.75%"这句，`e3/` 下没有任何
 文件产出它们 ⇒ 证据缺失**，按规矩标出来，不删也不补数字。全量测试的原始输出仍是
 `e3/state/r4-engine-test-B2.txt`。
+
+## E1b output-identity（measured，2026-12-06）——换 tier 会改采样 token 序列
+
+E1a 证的是字节不变；这一节证的是它**不能**推出 token 不变。同一请求（`llama-server` `/completion` +
+`return_tokens`，ctx 4,096、`n_predict 256`、`temp 0`、`top_k 1`、`seed 13`、同一份 3,625 token 的确定性填充
+prompt），只换专家放置：
+
+| 臂 | 参数 | ROCm0 / ROCm_Host 模型 buffer | GTT 峰值 | host RSS 峰值 | 图 splits（pp/tg） | CPU 峰值 | gen t/s | 与 A0 逐 id |
+|:--|:--|:--|--:|--:|:--|--:|--:|:--|
+| A0 | `-ncmoe 0` | 3961.35 / 55.27 MiB | 5,375,946,752 | 582,716 KB | 2 / 2 | 110% | 43.2 | 基线 |
+| A8 | `-ncmoe 8` | 2101.35 / 1915.27 MiB | 3,446,566,912 | 2,489,428 KB | 26 / 18 | 1090% | 39.2 | **否，首异 75（175/256）** |
+| A16 | `-ncmoe 16` | 241.35 / 3775.27 MiB | 1,496,215,552 | 4,394,452 KB | 49 / 34 | – | 37.2 | **否，首异 44（197/256）** |
+| B8 | `-ot …=ROCm_Host`（同 8 层） | 2101.35 / 1915.27 MiB | 3,446,566,912 | 2,489,600 KB | 26 / 18 | – | 39.3 | 否，**与 A8 逐 id 相同** |
+
+读法：① 每臂两腿逐 id 相同（可复现），`n_ids` 全部 256；② 臂不是空操作——每 2 层 GTT −460 MB / host RSS
++480 MB，与 P3 的旋钮系数一致；③ 64 token 的探针腿 A0 与 A8 仍逐 id 相同，分歧是累积到第 64–75 个采样之间
+才翻掉一个贪心选择；④ **B8 在 buffer 账、splits、ids、速率四项上与 A8 全同**：`-ncmoe` override 到 CPU buffer
+后 loader 落到设备自己的 host buffer，直接 `-ot …=ROCm_Host` 落到同一个 buffer，于是同一张图、同一个 CPU 侧
+实现（CPU 峰值 110% → 1090%）。这个 build 没有「权重在 host、计算在设备」的可达配置，所以差异只能记在
+「离开设备 buffer」这一层，不能单独归因到放置。
+
+口径：单模型（olMoE q4_k_m）、单构建、单机（124 GiB UMA）、单 prompt、256 个贪心 token；只比 sampler 的 id
+序列，不比 logits；B8 用 `--load-mode none`（mmap 打开时 loader 会把 host buffer 类型静默改回 CPU buffer）。
+判据与决策表在 [ADR-0020](../docs/decisions/0020-e1b-output-identity.md) 的 §预注册，证据 `e3/p-line/e1b/`。
 
 ## E2 实测（measured，2026-12-01）——真路由 trace 换入后的同一张预算扫描
 
@@ -324,8 +349,12 @@ qwen4exp top1 占 0.4–0.9%、90% 覆盖要 **439–444/512**（均匀分别是
 
 1. **GSQ-RCO 配方的完整件仍然没有**（两台机全盘检索只有 5 片，缺 `split.no=5`）。现象层面（同一 checkpoint 内
    专家字节不均）已在 olMoE 的 K 系混量上实测（spread 1.31–1.46）。片源到位后只需重跑闸门与扫描，代码不用改。
-2. **E1b 的"输出逐 token 不变"仍未验**：真 trace 已经能把 A/B 换成 measured，但"换放置不改输出"要靠前向路径，
-   本仓库自己不做前向；现在的证据只到专家 slab 的字节级（3072 单元 sha256 全等）。
+2. **E1b 的 output-identity 已验，是负结果（2026-12-06）**：把专家权重从设备 buffer 移到 host buffer，
+   采样 token 序列会变——`-ncmoe 8` 首异第 **75** 个 token（175/256 不同）、`-ncmoe 16` 首异第 **44** 个
+   （197/256），同臂两腿逐 id 相同。而且这个 build 里没有「权重在 host、计算仍在设备」的配置：直接
+   `-ot …=ROCm_Host` 与 `-ncmoe 8` 在 buffer 账、graph splits、ids、速率四项全同 ⇒ 落点与计算路径不可分。
+   所以 E1a 的「3072 个专家单元 sha256 全等」**不能**升级成「输出逐 token 不变」。判据、逐腿表与不声称见
+   [ADR-0020](../docs/decisions/0020-e1b-output-identity.md)，证据在 `e3/p-line/e1b/`。
 3. **qwen4exp 那条 trace 没做复现件**，也**没有**该模型的量化 A/B（那台机只有一条量化线）。
 4. olMoE 真件放在 `$MODELS/olmoe-e1/`（约 6.8 GB，Apache-2.0）；权重不进 git，复现命令在上面
    「真件资产」一节——这一节就是替代旧文档里"资产在内网某路径"这类失效指针的东西。

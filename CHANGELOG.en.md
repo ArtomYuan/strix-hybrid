@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+- **E1b output-identity measured (2026-12-06): moving expert weights to the host tier changes the sampled token
+  sequence -- a negative result.** P1's KV arms become placement arms: same `llama-server` `/completion` +
+  `return_tokens` channel (this build's only ids outlet), 4,096 context, one 3,625-token deterministic prompt,
+  256 greedy tokens, only the placement flags changed. `-ncmoe 8` diverges from A0 at token **75**
+  (**175/256** positions differ) and `-ncmoe 16` at token **44** (**197/256**); both arms repeat byte-for-byte
+  across their two legs and every leg returns `n_ids = 256`. The arms are not no-ops: every two layers move
+  GTT -460 MB and host RSS +480 MB, the same coefficient P3 measured (8 layers -1.93 GB / +1.91 GB,
+  16 layers -3.88 / +3.81 GB). A same-device arm was added to answer "placement alone": a 3-line fork patch
+  makes the device host buffer type (`ROCm_Host`) selectable by `-ot`, and that arm matches `-ncmoe 8` on
+  **buffer accounting, graph splits (26/18), ids and generation rate** -- so this build has no reachable
+  "weights on host, compute on device" configuration (CPU peak 110% -> 1090%, graph 2 -> 26 splits) and the
+  tier cannot be separated from the compute path. E1a's "all 3072 expert units share a sha256" therefore does
+  **not** upgrade to "output unchanged token-for-token"; new
+  [ADR-0020](docs/decisions/0020-e1b-output-identity.md), with ROADMAP's E1b row and engine/README's gap
+  section rewritten. Not claimed: one model, one build, one prompt, 256 greedy tokens, ids only (no logits).
 - **Follow-up measurement (2026-12-05): concurrency buys no throughput at long context.** With 32k slots and
   128 greedy tokens: np=1 gives 21.56 t/s on the single stream, np=2 totals 19.51 and np=8 totals **19.64**
   (per-stream squeezed to 1.0-7.3). The 2.7x at 4,096 slots only holds at short context, where decode is not
