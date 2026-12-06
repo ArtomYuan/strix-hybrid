@@ -1,7 +1,7 @@
 # ADR-0020 — E1b 的 output-identity：换专家放置会改采样 token 序列，且与计算路径不可分
 
 **Date:** 2026-12-06
-**Status:** proposed（判据预注册于第一腿启动之前；合并后转 accepted）
+**Status:** accepted（2026-12-06 合并，PR #34；判据预注册于第一腿启动之前，结果见 §实测）
 
 ## Context
 
