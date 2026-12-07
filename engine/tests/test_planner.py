@@ -72,12 +72,16 @@ class PlannerTest(unittest.TestCase):
         self.assertEqual(planner.slot_plan(131_072).slots, 4)
         self.assertEqual(planner.slot_plan(262_144).slots, 2)
         self.assertEqual(planner.slot_plan(8_192).slots, 4)
+        # the pool follows the request: 64K asks for 4x64K, not 4x128K
+        self.assertEqual(planner.slot_plan(65_536).ctx_per_slot, 65_536)
 
-    def test_512k_is_refused_with_the_measured_reason(self):
-        self.assertIsNone(planner.slot_plan(300_000))
-        why = planner.slot_refusal(300_000)
-        self.assertIn("OOM", why)
-        self.assertIn("524288", why)
+    def test_512k_needs_flash_attention_and_says_so(self):
+        plan = planner.slot_plan(300_000)
+        self.assertEqual(plan.slots, 1)
+        self.assertTrue(plan.rope)
+        self.assertEqual(plan.fa, "on")
+        self.assertIn("-fa", plan.flags())
+        self.assertTrue(plan.changes_output())
 
     def test_slot_refusal_is_empty_below_256k(self):
         self.assertIsNone(planner.slot_refusal(131_072))
@@ -86,15 +90,29 @@ class PlannerTest(unittest.TestCase):
         self.assertEqual(planner.slot_plan(262_144).flags(),
                          ["-np", "2", "--kv-unified-per-slot", "262144"])
 
-    def test_cli_mentions_the_refusal_past_256k(self):
+    def test_cli_refuses_512k_without_the_output_change_flag(self):
         err = io.StringIO()
         with redirect_stdout(io.StringIO()), redirect_stderr(err):
             rc = plan_run.main(["--ctx", "300000"])
         self.assertEqual(rc, 2)
-        self.assertIn("OOM", err.getvalue())
+        self.assertIn("changes sampled ids", err.getvalue())
+
+    def test_cli_emits_the_512k_plan_when_allowed(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = plan_run.main(["--ctx", "524288", "--allow-output-change"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("--rope-scale", out)
+        self.assertIn("-fa on", out)
+        self.assertEqual(out.splitlines()[0].count("-fa "), 1)   # slot plan owns it
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+
 
 
 

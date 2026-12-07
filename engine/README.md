@@ -29,7 +29,7 @@ engine/serve/upstream.py      一个 llama-server 后端：/health、/completion
 engine/serve/kvstore.py       文档级 KV 文件索引：键含模型/构建/ctx/KV 类型版本戳，按字节预算淘汰
 engine/serve/router.py         多槽路由：会话粘性 + 槽内前缀亲和 + 短请求优先；每槽一个在飞请求
 engine/cli/serve.py           命令行：读 serve.json 起 HTTP 服务，POST /completion 透传（S1）
-engine/serve/planner.py       配置表与拒绝规则：槽数×上下文（4×128K / 2×256K）+ 批/FA/装载；拒绝 512K（实测 OOM）
+engine/serve/planner.py       配置表与拒绝规则：槽数×上下文（4×64K / 4×128K / 2×256K / 1×512K）+ 批/FA/装载
 engine/cli/plan_run.py        命令行：给定 ctx 输出槽规划 + 行军 flag；`--allow-output-change` 才给会改 id 的选项
 engine/tests/                 合成 GGUF + 真件断言（16 E0 + 11 E1 + 14 E3 侧 + 15 KV 侧 + 12 S1 服务层；4 项需真件 env，项数以 `make engine-test` 输出为准）
 ```
@@ -425,6 +425,19 @@ OOM kill（15.1 GiB KV + 87.2 GiB 权重）。ngram 自投机 0.92×（id 相同
 细节与不声称见 [ADR-0024](../docs/decisions/0024-serving-slots-and-256k.md)，证据 `e3/s-line/s3/`。
 
 
+## S4 跨机与 512K 实测（2026-12-07）
+
+| 项 | 数 |
+|:--|:--|
+| 长预填期间的短请求 | 同机 **43.3 s** → 跨机 **0.060 s** |
+| 512K（RoPE + `-fa on -ub 256`） | 起得来；GTT **81.65 GB**；id 与 256K 不同 |
+| 双机各 58,928 token 并行 | 330 / 318 t/s，墙钟 **187.7 s** 对单机 **182.0 s**（1.03×） |
+
+**槽池按请求大小配**：58,928 token 的预填在池子 262,144 时把两台都弄死，`-c 65536` 通过。
+`plan_run` 的档位因此是 4×64K / 4×128K / 2×256K / 1×512K（FA+RoPE，需 `--allow-output-change`）。
+细节见 [ADR-0025](../docs/decisions/0025-crossbox-fastlane-and-512k.md)，证据 `e3/s-line/s4/`。
+
+
 ## 下一步
 
 E1/E2/E3-min 的引擎侧已经量完，KV 轴（2026-12-03）也落成了可复算的模块与一张实测表。接下来不是"再多跑一次 A/B"，
@@ -436,5 +449,6 @@ E1/E2/E3-min 的引擎侧已经量完，KV 轴（2026-12-03）也落成了可复
 - **速度线**（已按判据停表，重开需要新判据或更多机器）。
 
 trace 侧的下一个真实增量仍是 qwen4exp 的复现件与它的量化 A/B——那要另一台有第二条量化线的机器，不需要改代码。
+
 
 

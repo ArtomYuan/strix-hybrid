@@ -65,30 +65,37 @@ class SlotPlan:
     slots: int
     ctx_per_slot: int
     rope: bool = False
+    fa: str = "off"
 
     def flags(self) -> List[str]:
         out = ["-np", str(self.slots), "--kv-unified-per-slot", str(self.ctx_per_slot)]
         if self.rope:
             out += ["-c", str(self.ctx_per_slot), "--rope-scale", "2",
                     "--yarn-orig-ctx", str(MAX_CTX)]
+        if self.fa != "off":
+            out += ["-fa", self.fa]
         return out
 
     def changes_output(self) -> bool:
-        return self.rope
+        return self.rope or self.fa != "off"
 
 
+# Pools are sized to the request, not to the model's ceiling: S4 measured that a 58,928-
+# token prefill dies on both boxes when the slot pool is 262,144 (4x what it needs) and
+# succeeds when `-c` matches the prompt. The tiers below keep the pool <= 524,288 while
+# giving each request the context it actually asked for.
 SLOT_PLANS: List[SlotPlan] = [
+    SlotPlan(4, 65_536),
     SlotPlan(4, 131_072),
     SlotPlan(2, 262_144),
+    SlotPlan(1, 524_288, rope=True, fa="on"),
 ]
 
-# Attempted and measured, not merely suspected: with RoPE the server accepted
-# n_ctx_seq 524288 > n_ctx_train 262144 and was then SIGKILLed while allocating
-# (2026-12-07; 15.1 GiB of KV on top of 87.2 GiB of weights does not fit in 124 GiB).
-SLOT_REFUSALS: List[Tuple[SlotPlan, str]] = [
-    (SlotPlan(1, 524_288, rope=True),
-     "OOM-killed while allocating: 15.1 GiB KV + 87.2 GiB weights (S3 A4, 2026-12-07)"),
-]
+# 512K: refused while `-fa off` (S3 A4: SIGKILLed while allocating), accepted with
+# `-fa on` (S4 C: came up, 2,186-token request served, GTT peak 81.65 GB). FA is what
+# makes it fit -- it drops the attention buffer -- and it changes the sampled ids, so the
+# plan stays behind --allow-output-change.
+SLOT_REFUSALS: List[Tuple[SlotPlan, str]] = []
 
 
 def slot_plan(ctx: int) -> Optional[SlotPlan]:
@@ -146,6 +153,8 @@ def expected_pp(cfg: RunConfig, ctx: int) -> Optional[float]:
 
 def expected_pp_exact(cfg: RunConfig, ctx: int) -> Optional[float]:
     return TABLE.get(cfg.key(), {}).get(ctx)
+
+
 
 
 
