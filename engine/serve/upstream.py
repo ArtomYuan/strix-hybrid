@@ -9,7 +9,7 @@ import json
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 
 class UpstreamError(RuntimeError):
@@ -22,10 +22,12 @@ class Upstream:
     base_url: str
     save_dir: Optional[str] = None      # llama-server --slot-save-path on that node
     local: bool = False                 # can this process see/delete files in save_dir?
-    slot: int = 0
+    slot: int = 0                       # default slot when the caller does not name one
+    slots: int = 1                      # how many slots this backend was started with (-np)
     health_timeout_s: float = 3.0
     call_timeout_s: float = 1800.0
     pending: int = 0
+    long_pending: int = 0
     fingerprint: Dict[str, Any] = field(default_factory=dict)
 
     # -- plumbing ---------------------------------------------------------
@@ -64,14 +66,24 @@ class Upstream:
             raise UpstreamError("%s: /completion did not return an object" % self.name)
         return out
 
-    def save_slot(self, filename: str) -> Dict[str, Any]:
-        return self._slot("save", filename)
+    def save_slot(self, filename: str, slot: Optional[int] = None) -> Dict[str, Any]:
+        return self._slot("save", filename, slot)
 
-    def restore_slot(self, filename: str) -> Dict[str, Any]:
-        return self._slot("restore", filename)
+    def restore_slot(self, filename: str, slot: Optional[int] = None) -> Dict[str, Any]:
+        return self._slot("restore", filename, slot)
 
-    def _slot(self, action: str, filename: str) -> Dict[str, Any]:
-        out = self._call("/slots/%d?action=%s" % (self.slot, action), {"filename": filename})
+    def slot_state(self) -> List[Dict[str, Any]]:
+        """GET /slots — what each slot is doing. The build we run returns id/is_processing/
+        n_ctx/speculative and no token list, so prefix matching cannot come from here."""
+        out = self._call("/slots", timeout=self.health_timeout_s * 2)
+        if isinstance(out, dict):
+            out = out.get("slots") or []
+        return out if isinstance(out, list) else []
+
+    def _slot(self, action: str, filename: str, slot: Optional[int] = None) -> Dict[str, Any]:
+        idx = self.slot if slot is None else slot
+        out = self._call("/slots/%d?action=%s" % (idx, action), {"filename": filename})
         if not isinstance(out, dict):
             raise UpstreamError("%s: slot %s returned %r" % (self.name, action, type(out).__name__))
         return out
+

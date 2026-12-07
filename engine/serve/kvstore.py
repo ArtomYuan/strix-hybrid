@@ -41,6 +41,7 @@ class Entry:
     node: str
     size_bytes: Optional[int]
     last_used: float
+    slot: int = 0
 
 
 class KvDiskStore:
@@ -81,7 +82,7 @@ class KvDiskStore:
         return True
 
     def remember(self, key: str, filename: str, doc_id: str, fp: Fingerprint,
-                 n_tokens: Optional[int] = None) -> Entry:
+                 n_tokens: Optional[int] = None, slot: int = 0) -> Entry:
         size = None
         if self.local:
             try:
@@ -92,7 +93,7 @@ class KvDiskStore:
             size = int(n_tokens) * self.kv_bytes_per_token
         e = Entry(key=key, filename=filename, doc_id=doc_id,
                   fingerprint=fp.as_dict(), node=self.node, size_bytes=size,
-                  last_used=time.time())
+                  last_used=time.time(), slot=slot)
         self._entries[key] = e
         self._save()
         return e
@@ -136,6 +137,7 @@ class KvDiskStore:
             "bytes": self.total_bytes(),
             "budget_bytes": self.budget_bytes,
             "local": self.local,
+            "slots_used": sorted({e.slot for e in self._entries.values()}),
         }
 
     # -- persistence ------------------------------------------------------
@@ -168,3 +170,4 @@ class KvDiskStore:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(raw, fh, indent=1, sort_keys=True)
         os.replace(tmp, self.state_path)
+

@@ -27,10 +27,10 @@ engine/cli/trace_stats.py     命令行：`trace × model → hot.json + profile
 engine/cli/kv_budget.py       命令行：上下文扫描下的 KV 字节与「装不装得下」
 engine/serve/upstream.py      一个 llama-server 后端：/health、/completion、/slots 的 save/restore
 engine/serve/kvstore.py       文档级 KV 文件索引：键含模型/构建/ctx/KV 类型版本戳，按字节预算淘汰
-engine/serve/router.py         两个后端的选择：会话粘性 + least-pending；每后端一个在飞请求
+engine/serve/router.py         多槽路由：会话粘性 + 槽内前缀亲和 + 短请求优先；每槽一个在飞请求
 engine/cli/serve.py           命令行：读 serve.json 起 HTTP 服务，POST /completion 透传（S1）
-engine/serve/planner.py       S2 的配置表与拒绝规则：ctx + 旋钮 → 能不能跑、预期 pp（拒绝 `-ub 2048`、`-lm none` @128k）
-engine/cli/plan_run.py        命令行：给定 ctx 输出行军 flag；`--allow-output-change` 才给 `-fa on`（会改 id）
+engine/serve/planner.py       配置表与拒绝规则：槽数×上下文（4×128K / 2×256K）+ 批/FA/装载；拒绝 512K（实测 OOM）
+engine/cli/plan_run.py        命令行：给定 ctx 输出槽规划 + 行军 flag；`--allow-output-change` 才给会改 id 的选项
 engine/tests/                 合成 GGUF + 真件断言（16 E0 + 11 E1 + 14 E3 侧 + 15 KV 侧 + 12 S1 服务层；4 项需真件 env，项数以 `make engine-test` 输出为准）
 ```
 
@@ -407,6 +407,24 @@ qwen4exp top1 占 0.4–0.9%、90% 覆盖要 **439–444/512**（均匀分别是
 批不是杠杆（±1.5%），这条也一并划掉了。
 
 
+## S3 多槽与 256K/512K 实测（2026-12-07）
+
+一台机、一个 2 槽后端（`-np 2 --kv-unified-per-slot 262144`）。同一批 2 条 × 64 token：
+
+| 形状 | 每流 decode | 合计 |
+|:--|--:|--:|
+| `-np 1`（排队） | 22.6 / 22.7 t/s | 9.53 t/s |
+| `-np 2`（并行） | 17.4 / 17.9 t/s | 10.14 t/s（**1.064×**） |
+| `-np 4`（128K 槽） | 6.4–12.8 t/s | 12.05 t/s（1.26×） |
+
+**多槽买的是容量，不是吞吐**：每流 0.77×（2 槽）到 0.3–0.6×（4 槽）。512K **起不来**——接受 RoPE 之后被内核
+OOM kill（15.1 GiB KV + 87.2 GiB 权重）。ngram 自投机 0.92×（id 相同但没收益）。
+
+真 router + 双槽：前缀命中 `prompt_n 2175 → 11`、墙钟 4.39 → 0.54 s；但**同机空槽不是隔离**——
+长预填期间短请求要 43.3 s，所以快车道改成"优先选没有长预填的后端"，即跨机。
+细节与不声称见 [ADR-0024](../docs/decisions/0024-serving-slots-and-256k.md)，证据 `e3/s-line/s3/`。
+
+
 ## 下一步
 
 E1/E2/E3-min 的引擎侧已经量完，KV 轴（2026-12-03）也落成了可复算的模块与一张实测表。接下来不是"再多跑一次 A/B"，
@@ -418,4 +436,5 @@ E1/E2/E3-min 的引擎侧已经量完，KV 轴（2026-12-03）也落成了可复
 - **速度线**（已按判据停表，重开需要新判据或更多机器）。
 
 trace 侧的下一个真实增量仍是 qwen4exp 的复现件与它的量化 A/B——那要另一台有第二条量化线的机器，不需要改代码。
+
 
