@@ -11,8 +11,8 @@ router's cache state directory:
       "fingerprint": {"model_sha256": "...", "build_id": "...", "ctx": 262144, "kv_type": "f16"},
       "cache": {"state_path": "/tmp/engine-serve/index.json", "budget_bytes": 42949672960},
       "upstreams": [
-        {"name": "host-a", "url": "http://127.0.0.1:28471", "save_dir": "/tmp/slots", "local": true},
-        {"name": "host-b", "url": "http://10.0.0.2:28471", "save_dir": "/tmp/slots", "local": false}
+        {"name": "host-a", "url": "http://127.0.0.1:28471", "save_dir": "/tmp/slots", "local": true, "slots": 2},
+        {"name": "host-b", "url": "http://10.0.0.2:28471", "save_dir": "/tmp/slots", "local": false, "slots": 2}
       ]
     }
 
@@ -44,7 +44,7 @@ def build_router(cfg: dict) -> Router:
     state_path = cache.get("state_path") or "engine-serve-index.json"
     budget = int(cache.get("budget_bytes") or 0)
     ups = [Upstream(name=u["name"], base_url=u["url"], save_dir=u.get("save_dir"),
-                    local=bool(u.get("local", False)))
+                    local=bool(u.get("local", False)), slots=int(u.get("slots", 1)))
            for u in cfg["upstreams"]]
     stores = {}
     for u in ups:
@@ -124,4 +124,5 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
 

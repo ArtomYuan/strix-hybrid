@@ -56,15 +56,67 @@ class RunConfig:
     def changes_output(self) -> bool:
         return self.fa == "on"
 
+# --- slots (S3) -------------------------------------------------------------
+# Measured feasible on one box (host-a, 2026-12-07): 2 slots x 256K ran two concurrent
+# requests with GTT peak 95.27 GB; 4 slots x 128K and 1 slot x 512K are the other two
+# ways to spend the same ~30 GiB of KV headroom. 512K needs RoPE and changes the output.
+@dataclass(frozen=True)
+class SlotPlan:
+    slots: int
+    ctx_per_slot: int
+    rope: bool = False
+
+    def flags(self) -> List[str]:
+        out = ["-np", str(self.slots), "--kv-unified-per-slot", str(self.ctx_per_slot)]
+        if self.rope:
+            out += ["-c", str(self.ctx_per_slot), "--rope-scale", "2",
+                    "--yarn-orig-ctx", str(MAX_CTX)]
+        return out
+
+    def changes_output(self) -> bool:
+        return self.rope
+
+
+SLOT_PLANS: List[SlotPlan] = [
+    SlotPlan(4, 131_072),
+    SlotPlan(2, 262_144),
+]
+
+# Attempted and measured, not merely suspected: with RoPE the server accepted
+# n_ctx_seq 524288 > n_ctx_train 262144 and was then SIGKILLed while allocating
+# (2026-12-07; 15.1 GiB of KV on top of 87.2 GiB of weights does not fit in 124 GiB).
+SLOT_REFUSALS: List[Tuple[SlotPlan, str]] = [
+    (SlotPlan(1, 524_288, rope=True),
+     "OOM-killed while allocating: 15.1 GiB KV + 87.2 GiB weights (S3 A4, 2026-12-07)"),
+]
+
+
+def slot_plan(ctx: int) -> Optional[SlotPlan]:
+    """The most concurrent plan that still fits `ctx` per request."""
+    for p in SLOT_PLANS:
+        if p.ctx_per_slot >= ctx:
+            return p
+    return None
+
+
+def slot_refusal(ctx: int) -> Optional[str]:
+    """Why a bigger plan does not exist -- only when `ctx` actually needed one."""
+    feasible_max = max(p.ctx_per_slot for p in SLOT_PLANS)
+    if ctx <= feasible_max:
+        return None
+    for p, why in SLOT_REFUSALS:
+        if p.ctx_per_slot >= ctx:
+            return "%d slots x %d: %s" % (p.slots, p.ctx_per_slot, why)
+    return None
 
 SAFE = RunConfig()
 
 
-def problems(cfg: RunConfig, ctx: int) -> List[str]:
+def problems(cfg: RunConfig, ctx: int, rope: bool = False) -> List[str]:
     """Why this config must not be used at this context (empty list = fine)."""
     out: List[str] = []
-    if ctx > MAX_CTX:
-        out.append("ctx %d exceeds the model's %d" % (ctx, MAX_CTX))
+    if ctx > MAX_CTX and not rope:
+        out.append("ctx %d exceeds the model's %d without RoPE" % (ctx, MAX_CTX))
     for rule, at_ctx, why in REFUSALS:
         name, value = rule.split("=", 1)
         actual = {"ubatch": str(cfg.ubatch), "load_mode": cfg.load_mode}.get(name)
@@ -94,3 +146,6 @@ def expected_pp(cfg: RunConfig, ctx: int) -> Optional[float]:
 
 def expected_pp_exact(cfg: RunConfig, ctx: int) -> Optional[float]:
     return TABLE.get(cfg.key(), {}).get(ctx)
+
+
+

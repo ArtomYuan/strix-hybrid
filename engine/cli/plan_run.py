@@ -1,11 +1,16 @@
 """engine-plan-run: which llama-server flags to use at a given context.
 
     python3 -m engine.cli.plan_run --ctx 131072
-    python3 -m engine.cli.plan_run --ctx 131072 --allow-output-change --json
+    python3 -m engine.cli.plan_run --ctx 262144 --json
+    python3 -m engine.cli.plan_run --ctx 524288 --allow-output-change
 
-The table behind it is S2's measurement (ADR-0023, evidence `e3/s-line/s2/`): prefill was
-swept over batch, load mode and FA at 7,300 and 117,914 tokens on one gfx1151. Anything the
-sweep found to abort is refused here rather than left to be rediscovered at 128k.
+Two layers, both measured:
+
+* slots (S3, ADR-0024): how many slots to start and how much context each gets. 4 x 128K,
+  2 x 256K and 1 x 512K all spend the same ~30 GiB of KV headroom; the first two keep the
+  sampled ids, the 512K one needs RoPE and does not.
+* run knobs (S2, ADR-0023): batch, load mode, FA. `-ub 2048` and `-lm none` abort at
+  117,914 tokens, so they are refused there.
 """
 from __future__ import annotations
 
@@ -18,30 +23,48 @@ from engine.serve import planner
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ctx", type=int, required=True, help="context tokens the run will need")
+    ap.add_argument("--ctx", type=int, required=True, help="context tokens one request needs")
     ap.add_argument("--allow-output-change", action="store_true",
-                    help="permit -fa on, which is faster but changes sampled ids")
+                    help="permit RoPE (>256K) and -fa on, both of which change sampled ids")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
+    slots = planner.slot_plan(a.ctx)
+    if slots is None:
+        msg = "no slot plan fits %d tokens" % a.ctx
+        why = planner.slot_refusal(a.ctx)
+        if why:
+            msg += "; the larger plan was measured and refused -> " + why
+        print(msg, file=sys.stderr if not a.json else sys.stdout)
+        return 2
+    if slots.rope and not a.allow_output_change:
+        msg = ("%d tokens needs RoPE (>%d) and changes sampled ids; pass --allow-output-change"
+               % (a.ctx, planner.MAX_CTX))
+        print(msg, file=sys.stderr if not a.json else sys.stdout)
+        return 2
+
     cfg = planner.recommend(a.ctx, allow_output_change=a.allow_output_change)
+    flags = slots.flags() + cfg.flags()
     out = {
         "profile": planner.PROFILE_NAME,
         "ctx": a.ctx,
-        "flags": cfg.flags(),
+        "slots": slots.slots,
+        "ctx_per_slot": slots.ctx_per_slot,
+        "flags": flags,
         "expected_pp_tps": planner.expected_pp(cfg, a.ctx),
-        "output_identical": not cfg.changes_output(),
-        "problems": planner.problems(cfg, a.ctx),
+        "output_identical": not (cfg.changes_output() or slots.changes_output()),
+        "problems": planner.problems(cfg, a.ctx, rope=slots.rope),
         "refusals": [{"rule": r, "ctx_from": c, "why": w} for r, c, w in planner.REFUSALS],
     }
     if a.json:
         print(json.dumps(out, indent=1, sort_keys=True))
     else:
-        print(" ".join(cfg.flags()))
+        print(" ".join(flags))
+        print("# %d slot(s) x %d tokens" % (slots.slots, slots.ctx_per_slot))
         if out["expected_pp_tps"]:
             print("# measured prefill at the nearest swept context: %.1f t/s" % out["expected_pp_tps"])
-        if cfg.changes_output():
-            print("# -fa on changes sampled ids (S2: first divergence at token 9-10 of 64)")
+        if not out["output_identical"]:
+            print("# changes sampled ids: RoPE beyond 256K and/or -fa on (S2/S3)")
         for r, c, w in planner.REFUSALS:
             print("# refused at ctx>=%d: %s (%s)" % (c, r, w))
     return 0 if not out["problems"] else 2
@@ -49,3 +72,5 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+

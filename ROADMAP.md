@@ -354,6 +354,27 @@ CLI 复核：`-fa on` 在 128k 是 **1.579×**（198.2 → 313.0 t/s），但生
 `engine/cli/plan_run.py` 给 ctx 出行军 flag。顺带拆掉一个旧猜想——**批不是杠杆**（±1.5%），
 P3 与 L4 的差距是模型不同，不是批。
 
+### S3 — 多槽、前缀亲和、256K/512K — 4 条判据 3 过 3 负（2026-12-07）
+
+目标是双机双副本下的高并发：256K 起步、512K 最好（[ADR-0024](docs/decisions/0024-serving-slots-and-256k.md)，
+证据 `e3/s-line/s3/`）。
+
+| 腿 | 结果 |
+|:--|:--|
+| 2 槽 × 256K | **PASS**：起得来，2 条并发完成，GTT 峰值 **95.27 GB** |
+| 4 槽 × 128K | **PASS**：4 条并发完成，GTT 88.8 GB |
+| 512K（RoPE） | **FAIL**：接受 `n_ctx_seq 524288 > n_ctx_train 262144` 后被内核 SIGKILL（OOM） |
+| ngram 自投机 | **FAIL**：decode 0.92×（id 64/64 相同，机制安全但无收益） |
+| 同机快车道 | **FAIL**：长预填期间短请求 43.3 s（拿到空槽也没用，GPU 被占） |
+
+并发速度：`np=2` 每流 decode 是单槽的 **0.77×**、合计 **1.064×**；`np=4` 每流 0.3–0.6×、合计 1.26×。
+**多槽买的是容量，不是吞吐。**
+
+因此 router 改成按槽记账（`SlotPool` + `id_slot` 透传 + 按槽 restore/save），前缀复用在槽内做
+（A7：`prompt_n 2175 → 11`，墙钟 4.39 → 0.54 s），快车道改成**跨机**优先（优先选没有长预填的后端）。
+512K 从 planner 里显式拒绝，理由带实测。
+
+
 ## Where the 2026-10 lab plan went
 
 The experiment-era roadmap (P0-P5, with the constraint measurements: NPU INT8 GEMM 7.72 TFLOPS vs GPU
@@ -380,6 +401,7 @@ still bind our design are already restated in ADR 0009-0013 and in `ARCHIVE.md`.
 | E5 动态均衡 / 更细 EP | **E5-1 动态均衡 NOT MET（2026-12-07，算术收口）**；E5-2 / E5-3 未立项 | E5-1：全动态 487.5 MB/token（14.1× 单机一步）对 E4-b 实测 39.5 KB/token；两 rank 48.77/51.23；命中率 80.24%/95.34% ⇒ ADR-0012 的 trigger 不成立。ADR-0021、`e3/p-line/e5/` |
 | S1 双副本路由 + 文档级 KV 盘缓存 | **COMPLETE（2026-12-07）** | 双副本 **140.066 vs 70.195 t/s = 1.995×**；同文档二次 `prompt_n` 3,635→8、`prompt_ms` 1,250.5→27.1（1/46）；缓存与冷重算 id **16/16**；负载 p50 9.14 vs 16.41 s。长上下文双副本**未测**（两台只有 olMoE，n_ctx_train 4,096）。ADR-0022、`e3/s-line/s1/` |
 | S2 配置扫描（批 / 装载 / FA） | **NOT MET（2026-12-07）** | 只改 `-b/-ub`、`-lm`、`-fa`：批 ±1.5%、`-ub 2048` 与 `-lm none` 在 128k **ROCm OOM**、`-fa on` 在 128k **1.579×**（198.2→313.0 t/s）但 id 从第 9 个 token 分叉（8k 第 10 个）。拒绝规则与行军 flag 进了 `engine/serve/planner.py` + `engine/cli/plan_run.py`。ADR-0023、`e3/s-line/s2/` |
+| S3 多槽 / 前缀亲和 / 256K/512K | **4 条判据 3 过 3 负（2026-12-07）** | 2 槽 ×256K **PASS**（GTT 95.27 GB）、4 槽 ×128K **PASS**、512K **OOM 起不来**、ngram 投机 0.92×、同机快车道 43.3 s。`np=2` 每流 decode **0.77×**、合计 **1.064×**：多槽买容量不买吞吐。router 改按槽记账 + 跨机快车道。ADR-0024、`e3/s-line/s3/` |
 
 **下一条安全动作**：P 线到此收口，**五条都没有杠杆**——P1（KV 量化换不到速度）、P2（去重换不到字节）、
 P3（CPU 并行更慢）、P3-A（分组路径 −0.45%）、P3-B（旋钮不够大）。留下三条既有事实：
@@ -389,9 +411,12 @@ P3（CPU 并行更慢）、P3-A（分组路径 −0.45%）、P3-B（旋钮不够
 E1b 的 output-identity 已在 2026-12-06 验掉：**换 tier 会改采样 token 序列**（ADR-0020），所以任何「把专家搬到
 更低 tier、输出照旧」的推论都不成立。E5-1 动态均衡已在 2026-12-07 用既有实测算完（ADR-0021）：**不立项**；
 E5-2 / E5-3 缺消费者，仍不立项。S1 已在 2026-12-07 落地：双副本 **1.995×**、同文档重问的 prefill **1/46**（ADR-0022）；S2 同一天扫完
-（ADR-0023）：**批不是杠杆**，`-fa on` 在 128k 快 **1.579×** 但改 id ⇒ NOT MET。下一格是「长上下文双副本」
-（要有第二份 IQ4_XS），或 S3 的 block 粒度缓存。
+（ADR-0023）：**批不是杠杆**，`-fa on` 在 128k 快 **1.579×** 但改 id ⇒ NOT MET。S3 同一天量完（ADR-0024）：
+**2 槽 × 256K 可用、512K 起不来、多槽买容量不买吞吐**。下一格是跨机快车道与长上下文双副本——都要
+先有第二份 IQ4_XS（host-b 现在只有 olMoE）。
 禁止重复运行：主库历史上任何 filter-repo / force-push（除非按 AGENTS.md §3.4 重新审批并复走 ADR 0014 闸门）。
+
+
 
 
 

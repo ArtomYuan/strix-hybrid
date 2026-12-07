@@ -130,8 +130,9 @@ class ServeTest(unittest.TestCase):
         self.fakes.append(f)
         return f
 
-    def router(self, fakes, budget=1 << 30, fp=FP, local=True):
-        ups = [Upstream(name="n%d" % i, base_url=f.url, save_dir=self.saves, local=local)
+    def router(self, fakes, budget=1 << 30, fp=FP, local=True, slots=1):
+        ups = [Upstream(name="n%d" % i, base_url=f.url, save_dir=self.saves, local=local,
+                        slots=slots)
                for i, f in enumerate(fakes)]
         stores = {u.name: KvDiskStore(u.name, self.saves, self.state, budget, local=local)
                   for u in ups}
@@ -248,7 +249,88 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(st["documents"], 1)
         self.assertTrue(st["upstreams"][0]["alive"])
 
+    # -- S3: slots ---------------------------------------------------------
+    def test_two_slots_serve_two_requests_at_once(self):
+        f = self.fake(work_s=0.25)
+        r = self.router([f], slots=2)
+        threads = [threading.Thread(target=r.handle_completion, kwargs={"payload": {"prompt": "x"}})
+                   for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(f.max_inflight, 2)
+
+    def test_slot_preference_follows_the_shared_prefix(self):
+        f = self.fake()
+        r = self.router([f], slots=2)
+        head = "A" * 200
+        r.handle_completion({"prompt": head})
+        resp = r.handle_completion({"prompt": head + "B"})
+        self.assertEqual(resp["engine_cache"]["slot"], 0)
+        body = [p for a, p in f.calls if a == "completion"][-1]
+        self.assertEqual(body["id_slot"], 0)
+
+    def test_second_slot_is_used_when_the_first_holds_another_prefix(self):
+        f = self.fake()
+        r = self.router([f], slots=2)
+        r.handle_completion({"prompt": "A" * 200})
+        resp = r.handle_completion({"prompt": "B" * 200})
+        self.assertEqual(resp["engine_cache"]["slot"], 1)
+        self.assertIsNone(r.prefer_slot(r.upstreams[0], "C" * 10))
+
+    def test_short_request_overtakes_a_waiting_long_one(self):
+        f = self.fake(work_s=0.2)
+        r = self.router([f], slots=1)
+        order = []
+        lock = threading.Lock()
+
+        def run(tag, payload):
+            r.handle_completion(payload)
+            with lock:
+                order.append(tag)
+
+        t1 = threading.Thread(target=run, args=("long0", {"prompt": "A" * 40_000}))
+        t1.start()
+        time.sleep(0.05)
+        t2 = threading.Thread(target=run, args=("long1", {"prompt": "B" * 40_000}))
+        t2.start()
+        time.sleep(0.05)
+        t3 = threading.Thread(target=run, args=("short", {"prompt": "C"}))
+        t3.start()
+        for t in (t1, t2, t3):
+            t.join()
+        self.assertEqual(order[0], "long0")
+        self.assertEqual(order[1], "short")
+
+    def test_stats_report_slot_state(self):
+        f = self.fake()
+        r = self.router([f], slots=2)
+        r.handle_completion({"prompt": "hello"})
+        up = r.stats()["upstreams"][0]
+        self.assertEqual(up["slots"], 2)
+        self.assertEqual(up["busy"], 0)
+        self.assertEqual(up["slot_prompt_chars"], [5, 0])
+
+    def test_restore_lands_in_the_chosen_slot(self):
+        f = self.fake()
+        r = self.router([f], slots=2)
+        r.handle_completion({"prompt": "x"}, doc_id="doc-1")
+        r.handle_completion({"prompt": "y"}, doc_id="doc-2")
+        r.handle_completion({"prompt": "x2"}, doc_id="doc-1")
+        self.assertIn("restore", f.actions())
+
+    def test_short_request_prefers_the_box_without_a_long_prefill(self):
+        f0, f1 = self.fake(), self.fake()
+        r = self.router([f0, f1])
+        r.upstreams[0].pending, r.upstreams[0].long_pending = 1, 1
+        r.upstreams[1].pending, r.upstreams[1].long_pending = 2, 0
+        self.assertEqual(r.pick(short=True).name, "n1")
+        self.assertEqual(r.pick(short=False).name, "n0")
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
 

@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+- **S3 slots and 256K/512K (2026-12-07): two 256K slots work, 512K does not start.** One box, one
+  2-slot backend (`-np 2 --kv-unified-per-slot 262144`): two concurrent requests completed, GTT peak
+  95.27 GB; four 128K slots also started. Concurrency costs per-stream speed: at `np=2` each stream
+  decodes at **0.77x** the single-slot rate while the aggregate is only **1.064x** (at `np=4` per-stream
+  is 0.3-0.6x) -- **slots buy capacity, not throughput**. 512K was **OOM-killed** after RoPE was accepted;
+  ngram self-speculation was 0.92x with identical ids; and **a free slot on the same box is not
+  isolation** (a short request took 43.3 s behind a long prefill), so the fast lane became cross-box.
+  The router now accounts per slot (`SlotPool`, `id_slot` passthrough, prefix affinity measured at
+  `prompt_n 2175 -> 11`), and the planner refuses 512K with the measured reason.
+  [ADR-0024](docs/decisions/0024-serving-slots-and-256k.md), evidence in `e3/s-line/s3/`.
+
 - **S2 config sweep (2026-12-07): what batch, load mode and FA are worth -- NOT MET.** One model, only the knobs
   changed, swept at 7,300 and 117,914 tokens: `-b 512` against `-b 2048` was -1.4% / +1.5%, so **batch is not the
   lever** (the P3-vs-L4 gap is a different model); `-ub 2048` and `-lm none` both **abort with ROCm OOM** at 128k,

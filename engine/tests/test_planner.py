@@ -4,7 +4,7 @@ from __future__ import annotations
 import io
 import json
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 from engine.cli import plan_run
 from engine.serve import planner
@@ -51,7 +51,8 @@ class PlannerTest(unittest.TestCase):
         with redirect_stdout(buf):
             rc = plan_run.main(["--ctx", "131072"])
         self.assertEqual(rc, 0)
-        self.assertTrue(buf.getvalue().startswith("-b 2048 -ub 512 -fa off -lm mmap"))
+        self.assertTrue(buf.getvalue().startswith(
+            "-np 4 --kv-unified-per-slot 131072 -b 2048 -ub 512 -fa off -lm mmap"))
 
     def test_cli_json_reports_refusals(self):
         buf = io.StringIO()
@@ -66,6 +67,35 @@ class PlannerTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(plan_run.main(["--ctx", "300000"]), 2)
 
+    # -- S3: slot plans ----------------------------------------------------
+    def test_slot_plans_maximise_concurrency(self):
+        self.assertEqual(planner.slot_plan(131_072).slots, 4)
+        self.assertEqual(planner.slot_plan(262_144).slots, 2)
+        self.assertEqual(planner.slot_plan(8_192).slots, 4)
+
+    def test_512k_is_refused_with_the_measured_reason(self):
+        self.assertIsNone(planner.slot_plan(300_000))
+        why = planner.slot_refusal(300_000)
+        self.assertIn("OOM", why)
+        self.assertIn("524288", why)
+
+    def test_slot_refusal_is_empty_below_256k(self):
+        self.assertIsNone(planner.slot_refusal(131_072))
+
+    def test_slot_plan_flags_use_kv_unified_per_slot(self):
+        self.assertEqual(planner.slot_plan(262_144).flags(),
+                         ["-np", "2", "--kv-unified-per-slot", "262144"])
+
+    def test_cli_mentions_the_refusal_past_256k(self):
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            rc = plan_run.main(["--ctx", "300000"])
+        self.assertEqual(rc, 2)
+        self.assertIn("OOM", err.getvalue())
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+

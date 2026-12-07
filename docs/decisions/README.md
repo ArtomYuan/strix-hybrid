@@ -41,6 +41,7 @@ Revisit trigger
 | [0021](0021-e5-dynamic-balancing-break-even.md) | E5-1 dynamic balancing: the break-even computed from recorded E2/E3/E4 numbers leaves no lever | proposed |
 | [0022](0022-serving-router-kvdisk.md) | S1 serving layer: two-replica router with document affinity and a document-keyed KV cache on disk | proposed |
 | [0023](0023-s2-config-sweep.md) | S2 config sweep: batch, load mode and FA measured at 8k and 128k; FA is faster but changes ids | accepted |
+| [0024](0024-serving-slots-and-256k.md) | S3 slots: two 256K slots per box work, 512K does not start, slots buy capacity rather than throughput | accepted |
 
 **Reading order for the first version of the engine:** 0009 → 0010 → 0011 → 0012 → 0013, then 0014 for why
 the history looks the way it does; 0015–0017 are the E3-era records (trace protocol, base/quant re-review,
@@ -48,6 +49,7 @@ quant-checkpoint contract); 0018 closes the two-machine transport, 0019 opens th
 line that the L stage left open, 0020 closes E1b's open question with a negative result, and 0021 closes
 E5-1 the same way (break-even from recorded numbers, no new legs). 0001-0008 are lab-era records kept
 because their measurements and rejections still bind what we may re-litigate.
+
 
 
 
