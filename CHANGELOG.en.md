@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+- **S2 config sweep (2026-12-07): what batch, load mode and FA are worth -- NOT MET.** One model, only the knobs
+  changed, swept at 7,300 and 117,914 tokens: `-b 512` against `-b 2048` was -1.4% / +1.5%, so **batch is not the
+  lever** (the P3-vs-L4 gap is a different model); `-ub 2048` and `-lm none` both **abort with ROCm OOM** at 128k,
+  and those two are now refusal rules in `engine/serve/planner.py`; `-fa on` is **1.579x** at 128k (198.2 -> 313.0
+  t/s, confirmed through the CLI) but the sampled ids diverge from token **9** (token 10 at 8k), so it stays an
+  explicit throughput-only option. New `engine/cli/plan_run.py` plus 10 unit tests.
+  [ADR-0023](docs/decisions/0023-s2-config-sweep.md), evidence in `e3/s-line/s2/`.
+
 - **S1 serving layer (2026-12-07): two-replica routing 1.995x, and a repeated document question prefills 1/46 as much.**
   The engine now has a component on the real execution path: `engine/serve/` (router + document-keyed KV cache on
   disk) and `engine/cli/serve.py`, with 12 unit tests. One `llama-server -np 1` per box, 8 concurrent requests x
