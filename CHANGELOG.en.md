@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+- **S4 cross-box fast lane / 512K / slot-pool sizing (2026-12-07)**: a short request behind a long prefill
+  takes **43.3 s** on the same box and **0.060 s** across boxes; 512K **starts** with `-fa on` (GTT 81.65 GB,
+  ids differ from 256K, still behind `--allow-output-change`); two boxes prefilling 58,928 tokens in parallel
+  sustain 330 / 318 t/s with a wall of **187.7 s against 182.0 s single-box = 1.03x**; and **the slot pool must
+  be sized to the request** -- a 58,928-token prefill killed both boxes at a 262,144 pool and passed with
+  `-c 65536`, so the planner tiers are now 4x64K / 4x128K / 2x256K / 1x512K. The 235K dual run never finished
+  (three attempts), so what shipped is the 59K result -- a downgraded criterion, not a met one.
+  [ADR-0025](docs/decisions/0025-crossbox-fastlane-and-512k.md), evidence in `e3/s-line/s4/`.
+
 - **S3 slots and 256K/512K (2026-12-07): two 256K slots work, 512K does not start.** One box, one
   2-slot backend (`-np 2 --kv-unified-per-slot 262144`): two concurrent requests completed, GTT peak
   95.27 GB; four 128K slots also started. Concurrency costs per-stream speed: at `np=2` each stream

@@ -44,7 +44,12 @@ def main(argv=None) -> int:
         return 2
 
     cfg = planner.recommend(a.ctx, allow_output_change=a.allow_output_change)
-    flags = slots.flags() + cfg.flags()
+    run_flags = cfg.flags()
+    if slots.fa != "off":
+        # the slot plan owns -fa for this context; do not emit it twice
+        run_flags = [f for i, f in enumerate(run_flags)
+                     if not (f == "-fa" or (i and run_flags[i - 1] == "-fa"))]
+    flags = slots.flags() + run_flags
     out = {
         "profile": planner.PROFILE_NAME,
         "ctx": a.ctx,
@@ -72,5 +77,7 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
 
 
