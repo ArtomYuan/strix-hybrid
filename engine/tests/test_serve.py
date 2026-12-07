@@ -1,0 +1,254 @@
+"""S1 serving layer: routing rules, cache decisions, serialization, eviction.
+
+Everything is exercised against an in-process fake llama-server (stdlib
+`http.server`), so these tests need no model and no network. Temp dirs go through
+`tempfile` and are removed in `tearDown` (on this Windows box `gettempdir()` resolves
+to the working directory, so an un-cleaned test would leave `serve-*` behind).
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from engine.serve.kvstore import Fingerprint, KvDiskStore
+from engine.serve.router import Router
+from engine.serve.upstream import Upstream
+
+FP = Fingerprint(model_sha256="m" * 64, build_id="b1-79c69f4", ctx=262144, kv_type="f16")
+
+
+class FakeLlama:
+    """Minimal llama-server: /health, /completion, /slots/0?action=save|restore."""
+
+    def __init__(self, save_dir: str, restore_fails: bool = False, work_s: float = 0.0):
+        self.save_dir = save_dir
+        self.restore_fails = restore_fails
+        self.work_s = work_s
+        self.calls = []
+        self.restored = False
+        self.inflight = 0
+        self.max_inflight = 0
+        self._lock = threading.Lock()
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, code, payload):
+                body = json.dumps(payload).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path.startswith("/health"):
+                    return self._send(200, {"status": "ok"})
+                if self.path.startswith("/props"):
+                    return self._send(200, {"build": "test"})
+                return self._send(404, {})
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n) if n else b"{}"
+                payload = json.loads(raw.decode() or "{}")
+                name = os.path.basename(self.path.split("?")[0])
+                if self.path.startswith("/slots/"):
+                    action = "restore" if "action=restore" in self.path else "save"
+                    with fake._lock:
+                        fake.calls.append((action, payload.get("filename")))
+                    path = os.path.join(fake.save_dir, payload.get("filename") or "x")
+                    if action == "save":
+                        os.makedirs(fake.save_dir, exist_ok=True)
+                        with open(path, "wb") as fh:
+                            fh.write(b"kv" * 1024)
+                        return self._send(200, {"filename": payload.get("filename")})
+                    if fake.restore_fails or not os.path.exists(path):
+                        return self._send(400, {"error": "no such slot"})
+                    fake.restored = True
+                    return self._send(200, {"filename": payload.get("filename")})
+                if self.path.startswith("/completion"):
+                    with fake._lock:
+                        fake.inflight += 1
+                        fake.max_inflight = max(fake.max_inflight, fake.inflight)
+                        fake.calls.append(("completion", payload))
+                    try:
+                        if fake.work_s:
+                            time.sleep(fake.work_s)
+                        with fake._lock:
+                            prompt_n = 4 if fake.restored else 7316
+                            fake.restored = False
+                        return self._send(200, {"content": "ok", "tokens": [1, 2, 3],
+                                                "timings": {"prompt_n": prompt_n,
+                                                            "predicted_n": 16,
+                                                            "prompt_ms": 10.0 * prompt_n}})
+                    finally:
+                        with fake._lock:
+                            fake.inflight -= 1
+                return self._send(404, {})
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    @property
+    def url(self) -> str:
+        return "http://127.0.0.1:%d" % self.port
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def actions(self):
+        return [a for a, _ in self.calls]
+
+
+class ServeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="serve-")
+        self.state = os.path.join(self.tmp, "index.json")
+        self.saves = os.path.join(self.tmp, "slots")
+        os.makedirs(self.saves, exist_ok=True)
+        self.fakes = []
+
+    def tearDown(self):
+        for f in self.fakes:
+            f.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # -- helpers ----------------------------------------------------------
+    def fake(self, **kw):
+        f = FakeLlama(self.saves, **kw)
+        self.fakes.append(f)
+        return f
+
+    def router(self, fakes, budget=1 << 30, fp=FP, local=True):
+        ups = [Upstream(name="n%d" % i, base_url=f.url, save_dir=self.saves, local=local)
+               for i, f in enumerate(fakes)]
+        stores = {u.name: KvDiskStore(u.name, self.saves, self.state, budget, local=local)
+                  for u in ups}
+        return Router(upstreams=ups, fingerprint=fp, stores=stores, health_ttl_s=0.0)
+
+    # -- tests ------------------------------------------------------------
+    def test_key_depends_on_document_and_fingerprint(self):
+        a = KvDiskStore.key(FP, "doc-1")
+        b = KvDiskStore.key(FP, "doc-2")
+        c = KvDiskStore.key(Fingerprint(FP.model_sha256, FP.build_id, FP.ctx, "q8_0"), "doc-1")
+        self.assertNotEqual(a, b)
+        self.assertNotEqual(a, c)
+        self.assertEqual(len(a), 64)
+
+    def test_least_pending_picks_the_idle_backend(self):
+        f0, f1 = self.fake(), self.fake()
+        r = self.router([f0, f1])
+        r.upstreams[0].pending = 3
+        self.assertEqual(r.pick().name, "n1")
+
+    def test_document_sticks_to_one_backend(self):
+        f0, f1 = self.fake(), self.fake()
+        r = self.router([f0, f1])
+        first = r.pick("doc-a").name
+        for _ in range(5):
+            self.assertEqual(r.pick("doc-a").name, first)
+
+    def test_first_request_saves_and_reports_miss(self):
+        f = self.fake()
+        r = self.router([f])
+        resp = r.handle_completion({"prompt": "x", "n_predict": 16}, doc_id="doc-1")
+        self.assertFalse(resp["engine_cache"]["hit"])
+        self.assertTrue(resp["engine_cache"]["saved"])
+        self.assertIn("save", f.actions())
+        self.assertNotIn("restore", f.actions())
+
+    def test_second_request_restores_and_skips_save(self):
+        f = self.fake()
+        r = self.router([f])
+        r.handle_completion({"prompt": "x", "n_predict": 16}, doc_id="doc-1")
+        resp = r.handle_completion({"prompt": "x+q2", "n_predict": 16}, doc_id="doc-1")
+        self.assertTrue(resp["engine_cache"]["hit"])
+        self.assertNotIn("saved", resp["engine_cache"])
+        self.assertEqual(resp["timings"]["prompt_n"], 4)      # only the new tail
+        self.assertEqual(f.actions().count("restore"), 1)
+
+    def test_broken_cache_file_falls_back_to_a_miss(self):
+        f = self.fake()
+        r = self.router([f])
+        r.handle_completion({"prompt": "x"}, doc_id="doc-1")
+        f.restore_fails = True
+        resp = r.handle_completion({"prompt": "x+q2"}, doc_id="doc-1")
+        self.assertFalse(resp["engine_cache"]["hit"])
+        self.assertTrue(resp["engine_cache"]["saved"])
+
+    def test_fingerprint_change_invalidates(self):
+        f = self.fake()
+        r = self.router([f])
+        r.handle_completion({"prompt": "x"}, doc_id="doc-1")
+        r.fingerprint = Fingerprint(FP.model_sha256, "other-build", FP.ctx, FP.kv_type)
+        resp = r.handle_completion({"prompt": "x+q2"}, doc_id="doc-1")
+        self.assertFalse(resp["engine_cache"]["hit"])
+
+    def test_one_inflight_request_per_backend(self):
+        f = self.fake(work_s=0.2)
+        r = self.router([f])
+        threads = [threading.Thread(target=r.handle_completion, kwargs={"payload": {"prompt": "x"}})
+                   for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(f.max_inflight, 1)
+
+    def test_payload_is_forwarded_with_cache_prompt_forced(self):
+        f = self.fake()
+        r = self.router([f])
+        r.handle_completion({"prompt": "x", "temperature": 0, "cache_prompt": False,
+                             "n_predict": 8}, doc_id="doc-1")
+        body = [p for a, p in f.calls if a == "completion"][0]
+        self.assertTrue(body["cache_prompt"])
+        self.assertEqual(body["temperature"], 0)
+        self.assertEqual(body["n_predict"], 8)
+        self.assertEqual(body["prompt"], "x")
+
+    def test_no_doc_id_never_touches_the_cache(self):
+        f = self.fake()
+        r = self.router([f])
+        resp = r.handle_completion({"prompt": "x"})
+        self.assertFalse(resp["engine_cache"]["hit"])
+        self.assertNotIn("save", f.actions())
+        self.assertNotIn("restore", f.actions())
+
+    def test_budget_evicts_the_oldest_entry_and_its_file(self):
+        store = KvDiskStore("n0", self.saves, self.state, budget_bytes=2048, local=True)
+        for doc in ("d1", "d2", "d3"):
+            key = store.key(FP, doc)
+            with open(store.path(key), "wb") as fh:
+                fh.write(b"x" * 1024)
+            store.remember(key, store.filename(key), doc, FP)
+            store.touch(key)
+            time.sleep(0.01)
+        removed = store.evict()
+        self.assertTrue(removed)
+        self.assertLessEqual(store.total_bytes(), 2048)
+        self.assertFalse(os.path.exists(store.path(removed[0])))
+
+    def test_stats_report_each_node(self):
+        f = self.fake()
+        r = self.router([f])
+        r.handle_completion({"prompt": "x"}, doc_id="doc-1")
+        st = r.stats()
+        self.assertEqual(st["cache"]["n0"]["entries"], 1)
+        self.assertEqual(st["documents"], 1)
+        self.assertTrue(st["upstreams"][0]["alive"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+

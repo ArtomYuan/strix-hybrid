@@ -1,4 +1,8 @@
-# engine/ — 已落地的部分（E0 · E1 · E2 · E3-min）
+# engine/ — 已落地的部分（E0 · E1 · E2 · E3-min · S1 服务层）
+
+trace 侧的下一个真实增量仍是 qwen4exp 的复现件与它的量化 A/B——那要另一台有第二条量化线的机器，不需要改代码。
+python3 -m engine.cli.serve --config serve.json        # S1：两台 llama-server 后面的一层（见下）
+# engine/ — 已落地的部分（E0 · E1 · E2 · E3-min · S1 服务层）
 
 ROADMAP 见根目录 [ROADMAP.md](../ROADMAP.md)。这里放**有实测证据**的引擎部分：**GGUF/GSQ-RCO 逐张量加载**、
 **Placement 规划与专家缓存**、**真路由 trace 的消费端**。
@@ -21,7 +25,11 @@ engine/cli/scan_gguf.py       命令行：跑闸门、出计划、写 json/md
 engine/cli/run_sim.py         命令行：同一模型不同量化的 A/B 预算扫描（`--trace` 合成 / `--trace-jsonl` 实测）
 engine/cli/trace_stats.py     命令行：`trace × model → hot.json + profile.md`（`trace_source` 从这里进下游）
 engine/cli/kv_budget.py       命令行：上下文扫描下的 KV 字节与「装不装得下」
-engine/tests/                 合成 GGUF + 真件断言（16 E0 + 11 E1 + 14 E3 侧 + 15 KV 侧；4 项需真件 env，项数以 `make engine-test` 输出为准）
+engine/serve/upstream.py      一个 llama-server 后端：/health、/completion、/slots 的 save/restore
+engine/serve/kvstore.py       文档级 KV 文件索引：键含模型/构建/ctx/KV 类型版本戳，按字节预算淘汰
+engine/serve/router.py         两个后端的选择：会话粘性 + least-pending；每后端一个在飞请求
+engine/cli/serve.py           命令行：读 serve.json 起 HTTP 服务，POST /completion 透传（S1）
+engine/tests/                 合成 GGUF + 真件断言（16 E0 + 11 E1 + 14 E3 侧 + 15 KV 侧 + 12 S1 服务层；4 项需真件 env，项数以 `make engine-test` 输出为准）
 ```
 
 依赖：只用标准库。任何有 `python3` 的机器都能跑（实测 py3.12 与 py3.14）。
@@ -36,7 +44,7 @@ python3 -m engine.cli.run_sim A.gguf B.gguf --trace zipf --budgets 0.25,0.5,1,2 
 #   A/B = 同一模型两种量化；trace 按单元序号生成、种子固定，两个文件吃到完全相同的访问形状
 python3 -m engine.cli.run_sim A.gguf B.gguf --trace-jsonl 真trace.jsonl --budgets 0.125,0.25,0.5,1,2,4 --md ab.md
 python3 -m engine.cli.trace_stats 真trace.jsonl 模型.gguf --json hot.json --md profile.md
-python3 -m engine.cli.kv_budget --gguf 模型.gguf --ctx 8192,32768,131072,262144 --vram 8 --md kv.md
+python3 -m engine.cli.kv_budget --gguf 模型.gguf --ctx 8192,32768,131072,262144 --vram 8 --md kv.md`r`npython3 -m engine.cli.serve --config serve.json        # S1：两台 llama-server 后面的一层（见下）
 #   --gguf 读 GGUF 元数据；机器上没文件时用 --meta meta.json（GGUF 键值对象）
 #   --indexer-bytes / --fixed-mib 传实测值（loader 的账），不传会按 head_count×key_length 推并注明
 # 真件测试/扫描要两个 olMoE 量化件：ENGINE_GGUF_MOE=q4_k_m ENGINE_GGUF_MOE_ALT=q2_k
@@ -364,6 +372,21 @@ qwen4exp top1 占 0.4–0.9%、90% 覆盖要 **439–444/512**（均匀分别是
    而 `head_count × key_length` 是 512 个元素，差一半。KV 斜率里那条与位宽无关的 1,728 B/token 分配**未定位**。
    检索的加难五档每档只跑一次，两跳失手是单次观测，给不出失败率；语料是合成的，真实语料不能外推。
 
+## S1 服务层实测（2026-12-07）
+
+两台各一个 `llama-server -np 1`，前面是 `engine/cli/serve.py`。两个数：
+
+| 目标 | 实测 |
+|:--|:--|
+| 双副本聚合吞吐 | 8 请求 × 256 token 并发：**140.066 vs 70.195 t/s = 1.995×**（两台各 1024 token） |
+| 同文档重问不重算 | `prompt_n` **3,635 → 8**、`prompt_ms` **1,250.5 → 27.1**（1/46），缓存路径与冷重算 **id 16/16 相同** |
+| 单请求不回归 | 负载 p50 **9.14 s** 对单机 **16.41 s**；单条服务本身 **0.374 s** |
+
+口径：olMoE q4_k_m（两台都有），ctx 4,096（模型 `n_ctx_train` 的上限）。**长上下文双副本没有测**——IQ4_XS 只在 host-a。
+缓存键 = 模型 sha + 构建 + ctx + KV 类型 + 文档 id；任一变化即失效。细节与不声称见 [ADR-0022](../docs/decisions/0022-serving-router-kvdisk.md)，
+证据 `e3/s-line/s1/`。
+
+
 ## 下一步
 
 E1/E2/E3-min 的引擎侧已经量完，KV 轴（2026-12-03）也落成了可复算的模块与一张实测表。接下来不是"再多跑一次 A/B"，
@@ -375,3 +398,4 @@ E1/E2/E3-min 的引擎侧已经量完，KV 轴（2026-12-03）也落成了可复
 - **速度线**（已按判据停表，重开需要新判据或更多机器）。
 
 trace 侧的下一个真实增量仍是 qwen4exp 的复现件与它的量化 A/B——那要另一台有第二条量化线的机器，不需要改代码。
+

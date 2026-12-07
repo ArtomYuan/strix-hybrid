@@ -1,0 +1,170 @@
+"""Index + budget for document-keyed KV slot files.
+
+The slot file itself is written by llama-server into its own `--slot-save-path`;
+this module only remembers *which document owns which file, under which model
+fingerprint*, and enforces a byte budget. The index lives next to the router (not
+on the model node), so it survives a router restart but never guesses about files
+it cannot see.
+
+Fingerprint: the four things that make a saved KV unusable if they change --
+model bytes, build, context length, KV cache type. L7 measured the mechanism;
+the "KV format is not guaranteed across builds" caveat is why the fingerprint is
+part of the key instead of a comment.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from dataclasses import dataclass, asdict
+from typing import Any, Dict, List, Optional
+
+
+@dataclass(frozen=True)
+class Fingerprint:
+    model_sha256: str
+    build_id: str
+    ctx: int
+    kv_type: str = "f16"
+
+    def as_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class Entry:
+    key: str
+    filename: str
+    doc_id: str
+    fingerprint: Dict[str, Any]
+    node: str
+    size_bytes: Optional[int]
+    last_used: float
+
+
+class KvDiskStore:
+    """Per-node view of the KV files that node has written."""
+
+    def __init__(self, node: str, save_dir: str, state_path: str,
+                 budget_bytes: int, local: bool = False, kv_bytes_per_token: int = 30_976):
+        self.node = node
+        self.save_dir = save_dir
+        self.state_path = state_path
+        self.budget_bytes = budget_bytes
+        self.local = local
+        self.kv_bytes_per_token = kv_bytes_per_token
+        self._entries: Dict[str, Entry] = {}
+        self._load()
+
+    # -- key / naming -----------------------------------------------------
+    @staticmethod
+    def key(fp: Fingerprint, doc_id: str) -> str:
+        raw = "|".join([fp.model_sha256, fp.build_id, str(fp.ctx), fp.kv_type, doc_id])
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def filename(self, key: str) -> str:
+        return "engine-%s.bin" % key[:32]
+
+    def path(self, key: str) -> str:
+        return os.path.join(self.save_dir, self.filename(key))
+
+    # -- lookups ----------------------------------------------------------
+    def lookup(self, key: str, fp: Fingerprint) -> bool:
+        e = self._entries.get(key)
+        if e is None or e.fingerprint != fp.as_dict():
+            return False
+        if self.local and not os.path.exists(self.path(key)):
+            self._entries.pop(key, None)
+            self._save()
+            return False
+        return True
+
+    def remember(self, key: str, filename: str, doc_id: str, fp: Fingerprint,
+                 n_tokens: Optional[int] = None) -> Entry:
+        size = None
+        if self.local:
+            try:
+                size = os.path.getsize(self.path(key))
+            except OSError:
+                size = None
+        if size is None and n_tokens:
+            size = int(n_tokens) * self.kv_bytes_per_token
+        e = Entry(key=key, filename=filename, doc_id=doc_id,
+                  fingerprint=fp.as_dict(), node=self.node, size_bytes=size,
+                  last_used=time.time())
+        self._entries[key] = e
+        self._save()
+        return e
+
+    def touch(self, key: str) -> None:
+        if key in self._entries:
+            self._entries[key].last_used = time.time()
+            self._save()
+
+    def forget(self, key: str) -> bool:
+        existed = self._entries.pop(key, None) is not None
+        if existed:
+            self._save()
+        return existed
+
+    # -- budget -----------------------------------------------------------
+    def total_bytes(self) -> int:
+        return sum(e.size_bytes or 0 for e in self._entries.values())
+
+    def evict(self) -> List[str]:
+        """Drop oldest entries until the budget holds; delete files we can see."""
+        removed: List[str] = []
+        while self.total_bytes() > self.budget_bytes and self._entries:
+            oldest = min(self._entries.values(), key=lambda e: e.last_used)
+            p = self.path(oldest.key)
+            if self.local:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            self._entries.pop(oldest.key, None)
+            removed.append(oldest.key)
+        if removed:
+            self._save()
+        return removed
+
+    def stats(self) -> Dict[str, Any]:
+        return {
+            "node": self.node,
+            "entries": len(self._entries),
+            "bytes": self.total_bytes(),
+            "budget_bytes": self.budget_bytes,
+            "local": self.local,
+        }
+
+    # -- persistence ------------------------------------------------------
+    def _load(self) -> None:
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError):
+            return
+        for node, entries in (raw.get("nodes") or {}).items():
+            if node != self.node:
+                continue
+            for key, e in entries.items():
+                try:
+                    self._entries[key] = Entry(**e)
+                except TypeError:
+                    continue
+
+    def _save(self) -> None:
+        os.makedirs(os.path.dirname(self.state_path) or ".", exist_ok=True)
+        raw: Dict[str, Any] = {"nodes": {}}
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError):
+            pass
+        raw.setdefault("nodes", {})[self.node] = {
+            k: asdict(v) for k, v in self._entries.items()}
+        tmp = self.state_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(raw, fh, indent=1, sort_keys=True)
+        os.replace(tmp, self.state_path)
