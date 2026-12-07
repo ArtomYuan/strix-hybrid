@@ -38,9 +38,11 @@ Revisit trigger
 | [0018](0018-multirail-roce-transport.md) | Two independent RoCE v2 rails + a self-built multirail transport; no bandwidth-aggregation claim | accepted |
 | [0019](0019-performance-line.md) | Performance line on one box: per-token bytes first, KV quantisation (P1) before expert dedup (P2) and CPU parallelism (P3) | accepted; P1 criteria pre-registered, results in the evidence section |
 | [0020](0020-e1b-output-identity.md) | E1b output identity: moving expert weights off the device buffer changes the sampled token sequence, and the build cannot separate the tier from the compute path | accepted |
+| [0021](0021-e5-dynamic-balancing-break-even.md) | E5-1 dynamic balancing: the break-even computed from recorded E2/E3/E4 numbers leaves no lever | proposed |
 
 **Reading order for the first version of the engine:** 0009 → 0010 → 0011 → 0012 → 0013, then 0014 for why
 the history looks the way it does; 0015–0017 are the E3-era records (trace protocol, base/quant re-review,
 quant-checkpoint contract); 0018 closes the two-machine transport, 0019 opens the single-box performance
-line that the L stage left open, and 0020 closes E1b's open question with a negative result. 0001-0008 are
-lab-era records kept because their measurements and rejections still bind what we may re-litigate.
+line that the L stage left open, 0020 closes E1b's open question with a negative result, and 0021 closes
+E5-1 the same way (break-even from recorded numbers, no new legs). 0001-0008 are lab-era records kept
+because their measurements and rejections still bind what we may re-litigate.

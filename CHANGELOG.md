@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+- **E5-1 动态均衡（2026-12-07）：用既有实测算完 break-even，不立项。** ADR-0012 把动态重排推到 E5，并留了触发条件
+  （命中率低于 All-to-All 与驱逐成本的交叉点）——那是**比较**，不是新实验，所以直接用已入库的 E2/E3/E4 数算
+  （`e3/p-line/e5/break_even.py`）：全动态 EP 每 token 要搬 **487.5 MB**（两轨 **70.2 ms**，是单机一步 4.975 ms 的
+  **14.1×**、单轨 28.2×），而 E4-b 实测每 token 只搬 **39.5 KB**（两者差 **12,356×**）；两 rank 的本地命中份额
+  **48.77 / 51.23**（可均衡余量 1.23 个百分点）对双机亏损 **+19.7%…+34.4%**；0.125 GiB 下命中率 **80.24% / 95.34%**
+  ⇒ 触发条件不成立；容量侧 247.57 GiB 的权重放进 248 GiB 的双机只剩 0.43 GiB，而 262k 处 KV+compute 实测要 39.1 GiB。
+  新增 [ADR-0021](docs/decisions/0021-e5-dynamic-balancing-break-even.md)；ROADMAP 的 E5 段与状态板一并改写，
+  E4 段那句「247.57 GiB > 248 GiB」的不等式更正为「少 0.43 GiB，余量不够 KV+compute」（结论不变）。
+  E5-2（更细 EP）与 E5-3（换后端）仍不立项：缺消费者与判据。
 - **E1b output-identity 实测（2026-12-06）：换专家放置会改采样 token 序列——负结果。** 把 P1 的 KV 臂换成放置臂，
   复用 `llama-server` 的 `/completion` + `return_tokens`（本构建唯一的 ids 出口），ctx 4,096、同一份 3,625 token
   确定性 prompt、贪心 256 token，只换放置：`-ncmoe 8` 从第 **75** 个 token 起与 A0 分歧（**175/256** 个位置不同）、
