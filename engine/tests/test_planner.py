@@ -1,0 +1,71 @@
+"""S2 planner: the measured table, the refusals it implies, and the CLI on top of it."""
+from __future__ import annotations
+
+import io
+import json
+import unittest
+from contextlib import redirect_stdout
+
+from engine.cli import plan_run
+from engine.serve import planner
+
+
+class PlannerTest(unittest.TestCase):
+    def test_default_is_the_safe_profile(self):
+        cfg = planner.recommend(8192)
+        self.assertEqual(cfg.flags(), ["-b", "2048", "-ub", "512", "-fa", "off", "-lm", "mmap"])
+        self.assertFalse(cfg.changes_output())
+
+    def test_fa_only_when_explicitly_allowed(self):
+        self.assertEqual(planner.recommend(131072).fa, "off")
+        self.assertEqual(planner.recommend(131072, allow_output_change=True).fa, "on")
+
+    def test_ubatch_2048_is_refused_at_128k_but_fine_at_8k(self):
+        big = planner.RunConfig(ubatch=2048)
+        self.assertEqual(planner.problems(big, 8192), [])
+        why = planner.problems(big, 131072)
+        self.assertEqual(len(why), 1)
+        self.assertIn("OOM", why[0])
+
+    def test_load_mode_none_is_refused_at_128k(self):
+        cfg = planner.RunConfig(load_mode="none")
+        self.assertEqual(planner.problems(cfg, 8192), [])
+        self.assertTrue(planner.problems(cfg, 131072))
+
+    def test_beyond_the_model_context_is_a_problem(self):
+        why = planner.problems(planner.SAFE, 300000)
+        self.assertEqual(len(why), 1)
+        self.assertIn("exceeds", why[0])
+
+    def test_expected_pp_uses_the_nearest_swept_context(self):
+        self.assertEqual(planner.expected_pp(planner.SAFE, 7000), 585.2)
+        self.assertEqual(planner.expected_pp(planner.SAFE, 100000), 220.3)
+        self.assertIsNone(planner.expected_pp(planner.RunConfig(batch=4096), 8192))
+
+    def test_table_matches_the_recorded_sweep(self):
+        self.assertEqual(planner.TABLE[(2048, 512, "on", "mmap")][117_914], 316.4)
+        self.assertNotIn(117_914, planner.TABLE[(2048, 512, "off", "none")])  # aborted
+
+    def test_cli_prints_flags_and_exits_zero(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = plan_run.main(["--ctx", "131072"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(buf.getvalue().startswith("-b 2048 -ub 512 -fa off -lm mmap"))
+
+    def test_cli_json_reports_refusals(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = plan_run.main(["--ctx", "131072", "--json"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["expected_pp_tps"], 220.3)
+        self.assertEqual(len(payload["refusals"]), 2)
+
+    def test_cli_exits_nonzero_past_the_model_limit(self):
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(plan_run.main(["--ctx", "300000"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

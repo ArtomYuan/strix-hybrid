@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+- **S2 配置扫描（2026-12-07）：批 / 装载模式 / FA 各值多少——NOT MET。** 同一模型只改旋钮，在 7,300 与
+  117,914 token 上各扫一遍：`-b 512` 对 `-b 2048` 是 −1.4% / +1.5%，**批不是杠杆**（P3 与 L4 的差距是模型不同）；
+  `-ub 2048` 与 `-lm none` 在 128k 都**abort（ROCm OOM）**，这两条进了 `engine/serve/planner.py` 当拒绝规则；
+  `-fa on` 在 128k 是 **1.579×**（198.2 → 313.0 t/s，CLI 复核），但生成 id 从第 **9** 个 token 起分叉（8k 第 10 个），
+  ⇒ 只当"吞吐优先"的显式选项。新增 `engine/cli/plan_run.py` 与 10 条单测。
+  [ADR-0023](docs/decisions/0023-s2-config-sweep.md)，证据 `e3/s-line/s2/`。
+
 - **S1 服务形态落地（2026-12-07）：双副本路由 1.995×，同文档重问的 prefill 1/46。** 引擎第一次有组件进入真实
   执行路径：新增 `engine/serve/`（router + 文档级 KV 盘缓存）与 `engine/cli/serve.py`，12 条单元测试。
   host-a/host-b 各一个 `llama-server -np 1`：8 个请求 × 256 token 并发，聚合 **140.066 vs 70.195 t/s = 1.995×**，

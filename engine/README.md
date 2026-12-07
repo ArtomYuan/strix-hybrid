@@ -29,6 +29,8 @@ engine/serve/upstream.py      一个 llama-server 后端：/health、/completion
 engine/serve/kvstore.py       文档级 KV 文件索引：键含模型/构建/ctx/KV 类型版本戳，按字节预算淘汰
 engine/serve/router.py         两个后端的选择：会话粘性 + least-pending；每后端一个在飞请求
 engine/cli/serve.py           命令行：读 serve.json 起 HTTP 服务，POST /completion 透传（S1）
+engine/serve/planner.py       S2 的配置表与拒绝规则：ctx + 旋钮 → 能不能跑、预期 pp（拒绝 `-ub 2048`、`-lm none` @128k）
+engine/cli/plan_run.py        命令行：给定 ctx 输出行军 flag；`--allow-output-change` 才给 `-fa on`（会改 id）
 engine/tests/                 合成 GGUF + 真件断言（16 E0 + 11 E1 + 14 E3 侧 + 15 KV 侧 + 12 S1 服务层；4 项需真件 env，项数以 `make engine-test` 输出为准）
 ```
 
@@ -385,6 +387,24 @@ qwen4exp top1 占 0.4–0.9%、90% 覆盖要 **439–444/512**（均匀分别是
 口径：olMoE q4_k_m（两台都有），ctx 4,096（模型 `n_ctx_train` 的上限）。**长上下文双副本没有测**——IQ4_XS 只在 host-a。
 缓存键 = 模型 sha + 构建 + ctx + KV 类型 + 文档 id；任一变化即失效。细节与不声称见 [ADR-0022](../docs/decisions/0022-serving-router-kvdisk.md)，
 证据 `e3/s-line/s1/`。
+
+
+## S2 配置扫描实测（2026-12-07）
+
+同一模型（IQ4_XS）只改旋钮，在 7,300 与 117,914 token 上各扫一遍（ADR-0023，证据 `e3/s-line/s2/`）：
+
+| 臂 | 8k | 128k |
+|:--|--:|--:|
+| `-b 2048 -ub 512 -fa off -lm mmap`（默认） | 585.2 | 220.3 |
+| `-b 512` | 577.1（−1.4%） | 223.5（+1.5%） |
+| `-ub 2048` | 569.0（−2.8%） | **ROCm OOM** |
+| `-lm none` | 571.6（−2.3%） | **ROCm OOM** |
+| `-fa on` | 611.8（+4.5%） | **316.4（+43.6%）** |
+
+`-fa on` 在 128k 上 CLI 复核是 **1.579×**（198.2 → 313.0 t/s），但生成 id 从第 9 个 token 起分叉（8k 第 10 个）——
+所以它只是"吞吐优先"的显式选项，默认不给。两条会 abort 的组合（`-ub 2048`、`-lm none` @128k）写进了
+`engine/serve/planner.py`，用 `python3 -m engine.cli.plan_run --ctx 131072` 取行军 flag。
+批不是杠杆（±1.5%），这条也一并划掉了。
 
 
 ## 下一步
