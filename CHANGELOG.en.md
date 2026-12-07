@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+- **S1 serving layer (2026-12-07): two-replica routing 1.995x, and a repeated document question prefills 1/46 as much.**
+  The engine now has a component on the real execution path: `engine/serve/` (router + document-keyed KV cache on
+  disk) and `engine/cli/serve.py`, with 12 unit tests. One `llama-server -np 1` per box, 8 concurrent requests x
+  256 tokens: aggregate **140.066 vs 70.195 t/s = 1.995x**, split 1024/1024 tokens across host-a and host-b. A second
+  request for the same document: `prompt_n` **3,635 -> 8**, `prompt_ms` **1,250.5 -> 27.1** (1/46), and the cached path
+  produces **16/16 identical ids** against a cold recompute; p50 under load **9.14 s** against 16.41 s on one box.
+  The cache key carries a model/build/ctx/KV-type fingerprint, so a rebuild invalidates it. **Not measured**: two
+  replicas at long context -- both boxes only have olMoE (`n_ctx_train` 4,096) and IQ4_XS exists on host-a alone.
+  New [ADR-0022](docs/decisions/0022-serving-router-kvdisk.md), evidence in `e3/s-line/s1/`.
+
+
 - **E5-1 dynamic balancing (2026-12-07): the break-even is computed from recorded measurements, no project.**
   ADR-0012 deferred dynamic rebalancing to E5 and left a trigger (local hit rate below the point where
   All-to-All costs less than the eviction it avoids) -- that is a *comparison*, not a new experiment, so it is
