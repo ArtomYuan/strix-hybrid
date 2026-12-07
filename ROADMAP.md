@@ -200,8 +200,10 @@ addendum. On valid captures the top-1 share is 7.6%-12.5% and 90% of visits need
 arithmetic below, not on this sentence.)
 "local hits dominate" is not available from hotness alone; and the capacity arithmetic that motivated EP
 does not close — the only checkpoint larger than one box is 265.8 GB (247.57 GiB) against 124 GiB per box
-and 248 GiB for both, so two boxes cannot hold it either. Any further EP work starts from the capacity
-ledger above, not from a hit-rate promise.
+and 248 GiB for both, so two boxes cannot hold it either
+（更正 2026-12-07：247.57 GiB 比 248 GiB 少 **0.43 GiB**，原文的不等式写反了；装不下的理由换成「这点余量
+远不够 KV+compute —— 262k 处实测 39.1 GiB」，见 [ADR-0021](docs/decisions/0021-e5-dynamic-balancing-break-even.md)）。
+Any further EP work starts from the capacity ledger above, not from a hit-rate promise.
 
 ## L — single-machine long context — COMPLETE (measured, 2026-12-03)
 
@@ -290,7 +292,27 @@ H3（两跳）从 f16 的 FAIL 翻成 PASS，f16 + `-fa on` 对照腿仍是 FAIL
   ADR-0019 的追加节。
 
 ## E5 (open) — dynamic load balancing, finer EP, backends beyond ggml
+
 Only after E0-E4 gates hold. Nothing here is scheduled; each item needs its own ADR first.
+
+### E5-1 动态均衡 — NOT MET（2026-12-07，用既有实测算完 break-even，没起腿）
+
+ADR-0012 的 revisit trigger 要的是「All-to-All 成本 < 它避免的驱逐成本」，那是比较、不是新实验，所以先用
+已入库的 E2/E3/E4 数把它算完（[ADR-0021](docs/decisions/0021-e5-dynamic-balancing-break-even.md)，
+证据 `e3/p-line/e5/`）。五条判据全部不过：
+
+| 判据 | 数 | 读法 |
+|:--|--:|:--|
+| 全动态 EP 每 token 要搬 | **487.5 MB**（两轨 **70.2 ms**，单机一步的 **14.1×**） | 教科书形态出局 |
+| E4-b 实测每 token 流量 | **39.5 KB** | 两者差 **12,356×** |
+| 两 rank 本地命中份额 | **48.77 / 51.23**（偏差 1.23 pp） | 没有可均衡的余量 |
+| 双机对单机 | **+34.4%**（E4-b p50）/ **+19.7%**（E3 最好臂） | 均衡补不上亏损 |
+| 命中率 @0.125 GiB | **80.24% / 95.34%** | revisit trigger 不成立 |
+| 最大 checkpoint vs 双机 | 247.57 GiB vs 248 GiB（余量 0.43 GiB，262k 要 39.1 GiB） | 容量侧也没有消费者 |
+
+**E5-2（更细 EP）与 E5-3（换后端）仍不立项**：前者把四 rank 两轴组合修好也没有能装下的模型可跑
+（`twoaxis` 的 logits `rel ≈ 1.0` 先留着），后者与 ADR-0016「base 留在 llama.cpp fork」冲突。
+两条都要先有消费者与判据。
 
 ## Where the 2026-10 lab plan went
 
@@ -315,7 +337,7 @@ still bind our design are already restated in ADR 0009-0013 and in `ARCHIVE.md`.
 | L 单机长上下文 | COMPLETE（measured） | KV 30,976 B/token 实测 vs 30,720 按层预测（0.83%）；声明 262,144 = 单机可达上限（9 点无 OOM，GTT 峰值 73.7 GB / 128.8 GB）；gen p50 24.269 → 16.952 t/s @ 8k→128k；两次逐字节相同；检索 24/24（engine/README KV 节） |
 | P1 KV 量化 | **NOT MET（速度与 id 都不过）** | 262k gen p50 对 f16：q8_0 **0.667×**、q4_0 **0.934×**（判据 ≥1.4×）；GTT 峰值降 q8_0 3.20 GB、q4_0 **5.22 GB**（判据 ≥4 GB）；id 对照 q8_0 第 43 个 token 起分歧（147/256）、q4_0 首个采样即 EOS，CLI 文本四上下文都与 f16 不同。按判据停，预算转 P2 |
 | P2 专家 id 去重 | **入口已量（2026-12-04）：去重率 78.44% @ B=8，判据待签** | 有效复采（`trace_check=ok`，块分区 0/3458、生成段 1008/1008 行与旧件逐位相同）：B=8 去重率全文件 **78.44%**、prefill **79.04%**、生成段 **62.57%**，几何下限 34.4% ⇒ "<5%" 不触发；但 `ggml_mul_mat_id` 已按专家归拢行、prefill 上限 99.55%、解码 ubatch=1 ⇒ 字节侧无杠杆。建议关闭转 P3，ADR-0019 追加节待管理员签 |
-| E5 动态均衡 / 更细 EP | NOT STARTED | — |
+| E5 动态均衡 / 更细 EP | **E5-1 动态均衡 NOT MET（2026-12-07，算术收口）**；E5-2 / E5-3 未立项 | E5-1：全动态 487.5 MB/token（14.1× 单机一步）对 E4-b 实测 39.5 KB/token；两 rank 48.77/51.23；命中率 80.24%/95.34% ⇒ ADR-0012 的 trigger 不成立。ADR-0021、`e3/p-line/e5/` |
 
 **下一条安全动作**：P 线到此收口，**五条都没有杠杆**——P1（KV 量化换不到速度）、P2（去重换不到字节）、
 P3（CPU 并行更慢）、P3-A（分组路径 −0.45%）、P3-B（旋钮不够大）。留下三条既有事实：
@@ -323,5 +345,6 @@ P3（CPU 并行更慢）、P3-A（分组路径 −0.45%）、P3-B（旋钮不够
 要继续往前只有两条路，都要先有消费者与判据：给 server 加 `--override-kv` 解掉 4,096 的槽上下文封顶
 （否则长上下文 × 并发这条路根本没量过）；或者先跑 profile 证明 MoE GEMM 在目标形状里占大头，再谈改内核。
 E1b 的 output-identity 已在 2026-12-06 验掉：**换 tier 会改采样 token 序列**（ADR-0020），所以任何「把专家搬到
-更低 tier、输出照旧」的推论都不成立。E5 未开始。
+更低 tier、输出照旧」的推论都不成立。E5-1 动态均衡已在 2026-12-07 用既有实测算完（ADR-0021）：**不立项**；
+E5-2 / E5-3 缺消费者，仍不立项。
 禁止重复运行：主库历史上任何 filter-repo / force-push（除非按 AGENTS.md §3.4 重新审批并复走 ADR 0014 闸门）。

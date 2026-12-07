@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+- **E5-1 dynamic balancing (2026-12-07): the break-even is computed from recorded measurements, no project.**
+  ADR-0012 deferred dynamic rebalancing to E5 and left a trigger (local hit rate below the point where
+  All-to-All costs less than the eviction it avoids) -- that is a *comparison*, not a new experiment, so it is
+  computed from the E2/E3/E4 numbers already in the tree (`e3/p-line/e5/break_even.py`): full dynamic EP moves
+  **487.5 MB per token** (**70.2 ms** over both rails, **14.1x** the 4.975 ms single-box step, 28.2x over one
+  rail), while E4-b's measured traffic is **39.5 KB per token** (**12,356x** apart); the two ranks already take
+  **48.77 / 51.23** of the local work (1.23 percentage points of headroom to balance) against a two-box deficit
+  of **+19.7%...+34.4%**; the hit rate at 0.125 GiB is **80.24% / 95.34%**, so the trigger does not fire; and on
+  capacity, 247.57 GiB of weights into 248 GiB of two boxes leaves 0.43 GiB while KV+compute at 262k measures
+  39.1 GiB. New [ADR-0021](docs/decisions/0021-e5-dynamic-balancing-break-even.md); ROADMAP's E5 section and
+  status board are rewritten with it, and E4's "247.57 GiB > 248 GiB" inequality is corrected to "0.43 GiB short
+  of headroom, not enough for KV+compute" (the conclusion is unchanged). E5-2 (finer EP) and E5-3 (a different
+  backend) still have no consumer and no criterion, so neither gets a project.
 - **E1b output-identity measured (2026-12-06): moving expert weights to the host tier changes the sampled token
   sequence -- a negative result.** P1's KV arms become placement arms: same `llama-server` `/completion` +
   `return_tokens` channel (this build's only ids outlet), 4,096 context, one 3,625-token deterministic prompt,
