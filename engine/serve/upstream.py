@@ -24,6 +24,7 @@ class Upstream:
     local: bool = False                 # can this process see/delete files in save_dir?
     slot: int = 0                       # default slot when the caller does not name one
     slots: int = 1                      # how many slots this backend was started with (-np)
+    plan: Optional[Dict[str, Any]] = None  # the plan it was started from, if the config gave one
     health_timeout_s: float = 3.0
     call_timeout_s: float = 1800.0
     pending: int = 0

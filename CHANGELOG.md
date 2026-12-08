@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+- **部署配置由计划驱动（2026-12-08）——启动时向后端核对，不一致就拒绝启动。** `planner` 给的是一份计划
+  （几个槽、每槽多少上下文、要不要 FA），`router` 吃的却是 `serve.json` 里一个整数 `slots`，两者没有引用
+  关系。这个漂移已经发生过一次（ADR-0022 写「每后端一个在飞请求」，而 `serve.json` 示例写 `"slots": 2`），
+  代价不对称：写大了会把请求塞进后端不存在的槽。现在上游块可以写 `"plan": {slots, ctx_per_slot, fa}`
+  （覆盖裸 `slots`），`router` 启动时读后端自己的 `/props` 核对 `total_slots` 与每槽 `n_ctx`，不一致就
+  **拒绝启动**并逐个报「哪个后端、计划说什么、后端报什么」；后端只是不可达则**警告后继续**——router 要能
+  绕开掉线的机器（S4 A4）。`fa` 不核对（`/props` 不报它）。`plan_run --json` 增加 `fa` 字段，于是它的
+  `{slots, ctx_per_slot, fa}` 可以直接粘进 `serve.json`。`router.stats()` 每个上游多一个 `plan` 字段。
+  [ADR-0028](docs/decisions/0028-plan-driven-deployment.md)；4 槽经 router 已实测通过（`e3/router4/`）。
+
 - **planner 档位按请求配（2026-12-08）——「池按请求大小配」补完，默认一条请求一个槽。** ADR-0025 §Decision 3
   定了这条规则，但 `slot_plan` 的实现取的是「最并发」：档位表按 `ctx_per_slot` 升序取第一个装得下的，槽数是
   顺带得到的，不是有人挑的。实例就在 S4 自己的数据里——58,928 token 的请求改前拿到 `4 × 65_536`（池 262,144），

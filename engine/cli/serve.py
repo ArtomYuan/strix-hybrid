@@ -12,9 +12,18 @@ router's cache state directory:
       "cache": {"state_path": "/tmp/engine-serve/index.json", "budget_bytes": 42949672960},
       "upstreams": [
         {"name": "host-a", "url": "http://127.0.0.1:28471", "save_dir": "/tmp/slots", "local": true, "slots": 2},
-        {"name": "host-b", "url": "http://10.0.0.2:28471", "save_dir": "/tmp/slots", "local": false, "slots": 2}
+        {"name": "host-b", "url": "http://10.0.0.2:28471", "save_dir": "/tmp/slots", "local": false,
+         "plan": {"slots": 1, "ctx_per_slot": 262144, "fa": "on"}}
       ]
     }
+
+An upstream may carry either a bare `slots` integer or a `plan` (which also states how much
+context each slot got, and whether FA was on). A plan overrides `slots` and is **verified
+against the backend's own `/props` at startup**: if the backend reports a different slot
+count or a different `n_ctx`, the router refuses to start instead of sending requests into
+slots that do not exist. A backend that is merely down is a warning, not a refusal -- the
+router is built to route around one (S4 A4). `fa` is not observable from `/props`, so it is
+recorded but not verified.
 
 `local` means *this* process can see that directory (so it can delete evicted files and
 check sizes). A remote node's files are still restorable; only eviction is skipped there,
@@ -32,10 +41,30 @@ import os
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import List, Optional, Tuple
 
 from engine.serve.kvstore import Fingerprint, KvDiskStore
 from engine.serve.router import Router
 from engine.serve.upstream import Upstream, UpstreamError
+
+
+def _plan_of(u: dict) -> Optional[dict]:
+    """Validate one upstream's `plan` block; None when the config gave a bare `slots`."""
+    plan = u.get("plan")
+    if plan is None:
+        return None
+    name = u.get("name")
+    extra = set(plan) - {"slots", "ctx_per_slot", "fa"}
+    if extra:
+        raise ValueError("upstream %r: unknown plan keys %s" % (name, sorted(extra)))
+    slots = int(plan.get("slots") or 0)
+    ctx = int(plan.get("ctx_per_slot") or 0)
+    if slots < 1 or ctx < 1:
+        raise ValueError("upstream %r: plan needs slots >= 1 and ctx_per_slot >= 1" % name)
+    fa = plan.get("fa", "off")
+    if fa not in ("on", "off"):
+        raise ValueError("upstream %r: plan fa must be 'on' or 'off', got %r" % (name, fa))
+    return {"slots": slots, "ctx_per_slot": ctx, "fa": fa}
 
 
 def build_router(cfg: dict) -> Router:
@@ -43,15 +72,54 @@ def build_router(cfg: dict) -> Router:
     cache = cfg.get("cache") or {}
     state_path = cache.get("state_path") or "engine-serve-index.json"
     budget = int(cache.get("budget_bytes") or 0)
-    ups = [Upstream(name=u["name"], base_url=u["url"], save_dir=u.get("save_dir"),
-                    local=bool(u.get("local", False)), slots=int(u.get("slots", 1)))
-           for u in cfg["upstreams"]]
+    ups = []
+    for u in cfg["upstreams"]:
+        plan = _plan_of(u)
+        ups.append(Upstream(name=u["name"], base_url=u["url"], save_dir=u.get("save_dir"),
+                            local=bool(u.get("local", False)),
+                            slots=plan["slots"] if plan else int(u.get("slots", 1)),
+                            plan=plan))
     stores = {}
     for u in ups:
         if budget and u.save_dir:
             stores[u.name] = KvDiskStore(node=u.name, save_dir=u.save_dir, state_path=state_path,
                                          budget_bytes=budget, local=u.local)
     return Router(upstreams=ups, fingerprint=fp, stores=stores)
+
+
+def check_plans(router: Router) -> Tuple[List[str], List[str]]:
+    """Compare each plan with what the backend reports about itself: (mismatches, unreachable).
+
+    A mismatch is a configuration error -- the backend was started with something other
+    than the plan says -- and the caller refuses to start, because a plan sized for four
+    slots against a two-slot backend sends requests into slots that are not there. An
+    unreachable backend is an outage, and the router is built to route around one (S4 A4),
+    so it is a warning. Everything comes from the backend's own `/props`; the plan is never
+    taken on trust.
+    """
+    mismatches: List[str] = []
+    unreachable: List[str] = []
+    for u in router.upstreams:
+        if not u.plan:
+            continue
+        props = u.props()
+        if not props:
+            unreachable.append("%s: /props did not answer, plan not verified" % u.name)
+            continue
+        n_slots = props.get("total_slots")
+        n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx")
+        if n_slots is None:
+            unreachable.append("%s: /props reports no total_slots, slot count not verified"
+                               % u.name)
+        elif n_slots != u.plan["slots"]:
+            mismatches.append("%s: plan says %d slots, backend reports %s"
+                              % (u.name, u.plan["slots"], n_slots))
+        if n_ctx is None:
+            unreachable.append("%s: /props reports no n_ctx, context not verified" % u.name)
+        elif n_ctx != u.plan["ctx_per_slot"]:
+            mismatches.append("%s: plan says %d tokens per slot, backend reports %s"
+                              % (u.name, u.plan["ctx_per_slot"], n_ctx))
+    return mismatches, unreachable
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -104,8 +172,22 @@ def main(argv=None) -> int:
 
     with open(a.config, "r", encoding="utf-8") as fh:
         cfg = json.load(fh)
-    router = build_router(cfg)
+    try:
+        router = build_router(cfg)
+    except (KeyError, ValueError) as exc:
+        print("serve: bad config: %s" % exc, file=sys.stderr)
+        return 2
     Handler.router = router
+
+    mismatches, unreachable = check_plans(router)
+    for w in unreachable:
+        print("serve: warning: %s" % w, file=sys.stderr)
+    if mismatches:
+        for m in mismatches:
+            print("serve: plan mismatch: %s" % m, file=sys.stderr)
+        print("serve: refusing to start -- restart the backend with the plan's flags, or fix "
+              "the plan", file=sys.stderr)
+        return 2
 
     listen = cfg.get("listen") or {}
     host = a.host or listen.get("host", "127.0.0.1")

@@ -62,6 +62,7 @@ def main(argv=None) -> int:
         "ctx": a.ctx,
         "slots": slots.slots,
         "ctx_per_slot": slots.ctx_per_slot,
+        "fa": slots.fa,
         "flags": flags,
         "expected_pp_tps": planner.expected_pp(cfg, a.ctx),
         "output_identical": not (cfg.changes_output() or slots.changes_output()),

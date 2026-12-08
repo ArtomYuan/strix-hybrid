@@ -388,6 +388,11 @@ qwen4exp top1 占 0.4–0.9%、90% 覆盖要 **439–444/512**（均匀分别是
 缓存键 = 模型 sha + 构建 + ctx + KV 类型 + 文档 id；任一变化即失效。细节与不声称见 [ADR-0022](../docs/decisions/0022-serving-router-kvdisk.md)，
 证据 `e3/s-line/s1/`。
 
+**部署配置现在可以由计划驱动**（[ADR-0028](../docs/decisions/0028-plan-driven-deployment.md)）：`serve.json` 的上游块
+可以写 `"plan": {"slots": 4, "ctx_per_slot": 262144, "fa": "on"}`，启动时拿后端自己的 `/props` 对一遍
+`total_slots` 与每槽 `n_ctx`，不一致就**拒绝启动**并指名道姓；后端只是不可达则警告后继续（router 要能绕开掉线的机器）。
+`fa` 不可观测，只记录不核对。`plan_run --json` 现在带 `fa`，它的 `{slots, ctx_per_slot, fa}` 可以直接粘进 `serve.json`。
+
 
 ## S2 配置扫描实测（2026-12-07）
 

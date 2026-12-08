@@ -8,14 +8,17 @@ to the working directory, so an un-cleaned test would leave `serve-*` behind).
 from __future__ import annotations
 
 import json
+import io
 import os
 import shutil
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from engine.cli import serve as serve_cli
 from engine.serve.kvstore import Fingerprint, KvDiskStore
 from engine.serve.router import Router
 from engine.serve.upstream import Upstream
@@ -26,10 +29,13 @@ FP = Fingerprint(model_sha256="m" * 64, build_id="b1-79c69f4", ctx=262144, kv_ty
 class FakeLlama:
     """Minimal llama-server: /health, /completion, /slots/0?action=save|restore."""
 
-    def __init__(self, save_dir: str, restore_fails: bool = False, work_s: float = 0.0):
+    def __init__(self, save_dir: str, restore_fails: bool = False, work_s: float = 0.0,
+                 total_slots: int = 1, n_ctx: int = 262144):
         self.save_dir = save_dir
         self.restore_fails = restore_fails
         self.work_s = work_s
+        self.total_slots = total_slots
+        self.n_ctx = n_ctx
         self.calls = []
         self.restored = False
         self.inflight = 0
@@ -53,7 +59,9 @@ class FakeLlama:
                 if self.path.startswith("/health"):
                     return self._send(200, {"status": "ok"})
                 if self.path.startswith("/props"):
-                    return self._send(200, {"build": "test"})
+                    return self._send(200, {"build": "test", "total_slots": fake.total_slots,
+                                            "default_generation_settings":
+                                                {"n_ctx": fake.n_ctx}})
                 return self._send(404, {})
 
             def do_POST(self):
@@ -327,6 +335,98 @@ class ServeTest(unittest.TestCase):
         r.upstreams[1].pending, r.upstreams[1].long_pending = 2, 0
         self.assertEqual(r.pick(short=True).name, "n1")
         self.assertEqual(r.pick(short=False).name, "n0")
+
+
+class PlanSeamTest(unittest.TestCase):
+    """serve.json carries a plan, and the backend is asked to confirm it before serving."""
+
+    def setUp(self):
+        self.fakes = []
+
+    def tearDown(self):
+        for f in self.fakes:
+            f.close()
+
+    def fake(self, **kw):
+        f = FakeLlama(tempfile.mkdtemp(prefix="plan-"), **kw)
+        self.fakes.append(f)
+        return f
+
+    def cfg(self, url, **upstream):
+        ups = {"name": "host-a", "url": url}
+        ups.update(upstream)
+        return {"fingerprint": {"model_sha256": "m" * 64, "build_id": "b1-79c69f4",
+                                "ctx": 262144, "kv_type": "f16"},
+                "cache": {}, "upstreams": [ups]}
+
+    def test_plan_drives_the_slot_pool_and_shows_in_stats(self):
+        f = self.fake(total_slots=4, n_ctx=262144)
+        r = serve_cli.build_router(self.cfg(f.url, plan={"slots": 4, "ctx_per_slot": 262144,
+                                                        "fa": "on"}))
+        self.assertEqual(r.upstreams[0].slots, 4)
+        stats = r.stats()["upstreams"][0]
+        self.assertEqual(stats["plan"], {"slots": 4, "ctx_per_slot": 262144, "fa": "on"})
+        self.assertEqual(serve_cli.check_plans(r), ([], []))
+
+    def test_plan_is_refused_when_the_backend_disagrees(self):
+        f = self.fake(total_slots=2, n_ctx=131072)
+        r = serve_cli.build_router(self.cfg(f.url, plan={"slots": 4, "ctx_per_slot": 262144,
+                                                        "fa": "on"}))
+        mismatches, unreachable = serve_cli.check_plans(r)
+        self.assertEqual(unreachable, [])
+        self.assertEqual(len(mismatches), 2)          # slot count and per-slot context
+        self.assertIn("4 slots", mismatches[0])
+        self.assertIn("262144", mismatches[1])
+
+    def test_a_down_backend_is_a_warning_not_a_refusal(self):
+        # S4 A4: the router is meant to route around a dead box, so an unreachable backend
+        # must not stop the process -- only an answering-but-different one does.
+        r = serve_cli.build_router(self.cfg("http://127.0.0.1:1",
+                                           plan={"slots": 1, "ctx_per_slot": 262144}))
+        mismatches, unreachable = serve_cli.check_plans(r)
+        self.assertEqual(mismatches, [])
+        self.assertEqual(len(unreachable), 1)
+        self.assertIn("not verified", unreachable[0])
+
+    def test_a_bare_slots_integer_is_still_accepted(self):
+        f = self.fake(total_slots=2)
+        r = serve_cli.build_router(self.cfg(f.url, slots=2))
+        self.assertEqual(r.upstreams[0].slots, 2)
+        self.assertIsNone(r.upstreams[0].plan)
+        self.assertEqual(serve_cli.check_plans(r), ([], []))   # nothing to verify
+
+    def test_a_malformed_plan_is_a_config_error(self):
+        with self.assertRaises(ValueError):
+            serve_cli.build_router(self.cfg("http://127.0.0.1:1",
+                                            plan={"slots": 4, "n_ctx": 262144}))
+        with self.assertRaises(ValueError):
+            serve_cli.build_router(self.cfg("http://127.0.0.1:1",
+                                            plan={"slots": 0, "ctx_per_slot": 262144}))
+        with self.assertRaises(ValueError):
+            serve_cli.build_router(self.cfg("http://127.0.0.1:1",
+                                            plan={"slots": 1, "ctx_per_slot": 262144,
+                                                  "fa": "maybe"}))
+
+    def test_props_without_the_fields_is_unverified_not_a_mismatch(self):
+        # An older build that does not report total_slots must not look like a wrong plan.
+        f = self.fake(total_slots=None, n_ctx=None)
+        r = serve_cli.build_router(self.cfg(f.url, plan={"slots": 4, "ctx_per_slot": 262144}))
+        mismatches, unreachable = serve_cli.check_plans(r)
+        self.assertEqual(mismatches, [])
+        self.assertEqual(len(unreachable), 2)
+        self.assertTrue(any("total_slots" in w for w in unreachable))
+        self.assertTrue(any("n_ctx" in w for w in unreachable))
+
+    def test_main_exits_nonzero_before_listening_on_a_mismatch(self):
+        f = self.fake(total_slots=2)
+        path = os.path.join(tempfile.mkdtemp(prefix="plan-cfg-"), "serve.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(self.cfg(f.url, plan={"slots": 4, "ctx_per_slot": 262144}), fh)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = serve_cli.main(["--config", path])
+        self.assertEqual(rc, 2)              # refuses, and never binds a port
+        self.assertIn("plan mismatch", err.getvalue())
 
 if __name__ == "__main__":
     unittest.main()

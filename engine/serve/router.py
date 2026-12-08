@@ -218,6 +218,7 @@ class Router:
             "upstreams": [{
                 "name": u.name,
                 "slots": u.slots,
+                "plan": u.plan,
                 "busy": self._pools[u.name].busy(),
                 "waiting": self._pools[u.name].waiting(),
                 "pending": u.pending,

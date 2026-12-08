@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+- **Deployment config can carry the planner's plan (2026-12-08), and the backend is asked to confirm it
+  at startup.** `planner` emits a plan (how many slots, how much context each, whether FA is on) while
+  `router` read one integer `slots` out of `serve.json`; nothing tied the two together. That drift has
+  already happened once -- ADR-0022 states "one in-flight request per backend" while the `serve.json`
+  example carries `"slots": 2` -- and the cost is asymmetric: writing too many sends `id_slot` past the
+  slots the backend actually has. An upstream block may now carry `"plan": {slots, ctx_per_slot, fa}`
+  (which overrides a bare `slots`), and the router reads the backend's own `/props` at startup, comparing
+  `total_slots` and each slot's `n_ctx`. A disagreement **refuses to start** and names the upstream, what
+  the plan said and what the backend reported; a backend that is merely unreachable is a **warning**, not
+  a refusal, because the router is built to route around a dead box (S4 A4). `fa` is recorded but not
+  verified -- `/props` does not report it. `plan_run --json` gains an `fa` field, so its
+  `{slots, ctx_per_slot, fa}` can be pasted straight into `serve.json`, and `router.stats()` reports the
+  plan per upstream. [ADR-0028](docs/decisions/0028-plan-driven-deployment.md); four slots behind the
+  router were measured to work (`e3/router4/`).
+
 - **Slot pools follow the request (2026-12-08) -- ADR-0025 section 3, finished in code; one request
   now gets one slot by default.** The rule was decided, but `slot_plan` implemented "as concurrent as
   possible": the tier table was walked in ascending `ctx_per_slot` and the slot count fell out of it
