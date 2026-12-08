@@ -107,6 +107,47 @@ class PlannerTest(unittest.TestCase):
         self.assertIn("-fa on", out)
         self.assertEqual(out.splitlines()[0].count("-fa "), 1)   # slot plan owns it
 
+    # -- C: four 256K slots (ADR-0027) -------------------------------------
+    def test_four_slots_at_256k_are_behind_the_output_change_flag(self):
+        self.assertEqual(planner.slot_plan(262_144).slots, 2)          # default stays
+        plan = planner.slot_plan(262_144, allow_output_change=True)
+        self.assertEqual(plan.slots, 4)
+        self.assertEqual(plan.ctx_per_slot, 262_144)
+        self.assertEqual(plan.fa, "on")
+        self.assertTrue(plan.changes_output())
+
+    def test_four_slots_at_256k_flags(self):
+        plan = planner.slot_plan(262_144, allow_output_change=True)
+        self.assertEqual(plan.flags(),
+                         ["-np", "4", "--kv-unified-per-slot", "262144", "-fa", "on"])
+
+    def test_no_id_preserving_four_slot_plan_at_256k(self):
+        # C1 measured this exact shape dying while allocating the pp compute buffer.
+        for p in planner.SLOT_PLANS:
+            self.assertFalse(p.slots == 4 and p.ctx_per_slot == 262_144 and p.fa == "off")
+
+    def test_pool_still_follows_the_request_when_allowed(self):
+        self.assertEqual(planner.slot_plan(65_536, allow_output_change=True).ctx_per_slot,
+                         65_536)
+
+    def test_cli_keeps_two_slots_without_the_flag(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = plan_run.main(["--ctx", "262144", "--json"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual((payload["slots"], payload["output_identical"]), (2, True))
+
+    def test_cli_offers_four_slots_with_the_flag(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = plan_run.main(["--ctx", "262144", "--allow-output-change", "--json"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["slots"], 4)
+        self.assertFalse(payload["output_identical"])
+        self.assertIn("-fa", payload["flags"])
+
 if __name__ == "__main__":
     unittest.main()
 

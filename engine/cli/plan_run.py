@@ -6,9 +6,10 @@
 
 Two layers, both measured:
 
-* slots (S3, ADR-0024): how many slots to start and how much context each gets. 4 x 128K,
-  2 x 256K and 1 x 512K all spend the same ~30 GiB of KV headroom; the first two keep the
-  sampled ids, the 512K one needs RoPE and does not.
+* slots (S3, ADR-0024 / C, ADR-0027): how many slots to start and how much context each
+  gets. 4 x 128K and 2 x 256K keep the sampled ids; 4 x 256K and 1 x 512K do not -- the
+  first needs FA to fit at all, the second needs RoPE -- so both sit behind
+  `--allow-output-change`. Asking for 262,144 tokens without the flag still gets 2 slots.
 * run knobs (S2, ADR-0023): batch, load mode, FA. `-ub 2048` and `-lm none` abort at
   117,914 tokens, so they are refused there.
 """
@@ -29,7 +30,7 @@ def main(argv=None) -> int:
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
-    slots = planner.slot_plan(a.ctx)
+    slots = planner.slot_plan(a.ctx, allow_output_change=a.allow_output_change)
     if slots is None:
         msg = "no slot plan fits %d tokens" % a.ctx
         why = planner.slot_refusal(a.ctx)
