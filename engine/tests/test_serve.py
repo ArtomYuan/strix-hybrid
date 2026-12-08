@@ -407,6 +407,16 @@ class PlanSeamTest(unittest.TestCase):
                                             plan={"slots": 1, "ctx_per_slot": 262144,
                                                   "fa": "maybe"}))
 
+    def test_props_without_the_fields_is_unverified_not_a_mismatch(self):
+        # An older build that does not report total_slots must not look like a wrong plan.
+        f = self.fake(total_slots=None, n_ctx=None)
+        r = serve_cli.build_router(self.cfg(f.url, plan={"slots": 4, "ctx_per_slot": 262144}))
+        mismatches, unreachable = serve_cli.check_plans(r)
+        self.assertEqual(mismatches, [])
+        self.assertEqual(len(unreachable), 2)
+        self.assertTrue(any("total_slots" in w for w in unreachable))
+        self.assertTrue(any("n_ctx" in w for w in unreachable))
+
     def test_main_exits_nonzero_before_listening_on_a_mismatch(self):
         f = self.fake(total_slots=2)
         path = os.path.join(tempfile.mkdtemp(prefix="plan-cfg-"), "serve.json")

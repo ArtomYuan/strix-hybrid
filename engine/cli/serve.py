@@ -108,10 +108,15 @@ def check_plans(router: Router) -> Tuple[List[str], List[str]]:
             continue
         n_slots = props.get("total_slots")
         n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx")
-        if n_slots != u.plan["slots"]:
+        if n_slots is None:
+            unreachable.append("%s: /props reports no total_slots, slot count not verified"
+                               % u.name)
+        elif n_slots != u.plan["slots"]:
             mismatches.append("%s: plan says %d slots, backend reports %s"
                               % (u.name, u.plan["slots"], n_slots))
-        if n_ctx != u.plan["ctx_per_slot"]:
+        if n_ctx is None:
+            unreachable.append("%s: /props reports no n_ctx, context not verified" % u.name)
+        elif n_ctx != u.plan["ctx_per_slot"]:
             mismatches.append("%s: plan says %d tokens per slot, backend reports %s"
                               % (u.name, u.plan["ctx_per_slot"], n_ctx))
     return mismatches, unreachable
