@@ -1,7 +1,7 @@
 # ADR-0027 — C 线：4 槽 × 256K 只有 FA 生效才装得下
 
 **Date:** 2026-12-08
-**Status:** proposed（判据写于起腿之前，见 `e3/c-line/preregistration.md`；结果见 §实测）
+**Status:** accepted（PR #42 已合并；判据写于起腿之前，见 `e3/c-line/preregistration.md`，结果见 §实测）
 
 ## Context
 

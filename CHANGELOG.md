@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+- **B 线：235K 双机补测（2026-12-08）——S4 的「判据降级」补上了。** 两台机各发一条 235,885 token 请求、同时发：
+  host-a **1286.8 s = 1.020×**、host-b **1224.4 s = 0.971×**，各自对同 instrument 的单机基线（1261.3 s），
+  GTT 峰值三腿都是 **73.73 GB**（天花板 128.85 GB）⇒ 判据「每台 ≤1.15×」**满足**，两台互不拖累。
+  一个必须连同结果写的前提：**必须 `-fa on`**——`-fa off` 三次尝试全被内核 `global_oom` 杀掉
+  （`llama-server` 把预填跑完后死在出第一个 token 时，峰值 108.92 GB；`llama-cli` 571.9 s 被杀，峰值 111.05 GB），
+  而 managed 内存只有 122.9 GB、`Swap: 0`。`-fa on` 的同一条腿只要 73.73 GB。
+  [ADR-0025](docs/decisions/0025-crossbox-fastlane-and-512k.md) 追加节，证据 `e3/b-line/`；
+  顺带把 ADR-0027 的状态转 accepted。
+
 - **C 线容量（2026-12-08）：4 槽 × 256K 只有 FA 生效才装得下。** 三条 fit 腿在 host-a 上各测一遍
   （`-np 4 --kv-unified-per-slot 262144`，KV 池 1,048,576 token，天花板 128.85 GB）：f16 + `-fa off`
   **起不来**——KV 池装进去了，2 min 18 s 时 13,817.34 MiB 的 pp compute buffer `cudaMalloc failed`；

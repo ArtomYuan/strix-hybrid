@@ -44,7 +44,7 @@ Revisit trigger
 | [0024](0024-serving-slots-and-256k.md) | S3 slots: two 256K slots per box work, 512K does not start, slots buy capacity rather than throughput | accepted |
 | [0025](0025-crossbox-fastlane-and-512k.md) | S4: cross-box fast lane (0.060 s vs 43.3 s), 512K starts with FA, and slot pools sized to the request | accepted |
 | [0026](0026-q-line-quality.md) | Q line: the five-level retrieval verdict for `-fa on` and KV q8_0 on one build, with a same-build baseline | accepted |
-| [0027](0027-four-slots-at-256k.md) | C line: four 256K slots fit only with FA on (f16 without it dies allocating the pp compute buffer), so the tier sits behind `--allow-output-change` | proposed |
+| [0027](0027-four-slots-at-256k.md) | C line: four 256K slots fit only with FA on (f16 without it dies allocating the pp compute buffer), so the tier sits behind `--allow-output-change` | accepted |
 
 **Reading order for the first version of the engine:** 0009 → 0010 → 0011 → 0012 → 0013, then 0014 for why
 the history looks the way it does; 0015–0017 are the E3-era records (trace protocol, base/quant re-review,
