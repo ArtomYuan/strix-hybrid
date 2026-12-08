@@ -39,6 +39,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import List, Optional, Tuple
@@ -122,8 +123,58 @@ def check_plans(router: Router) -> Tuple[List[str], List[str]]:
     return mismatches, unreachable
 
 
+def _log_request(rec: dict) -> None:
+    """One JSON line per request: enough to compute latency, rates and cache behaviour."""
+    sys.stderr.write("req " + json.dumps(rec, sort_keys=True, ensure_ascii=False) + "\n")
+
+
+class _Beat:
+    """Keep a silent SSE stream alive with a comment frame every `every` seconds.
+
+    A 235K prefill says nothing for 19.2 minutes, and clients give up on a request that has
+    been silent (a desktop webview drops it at 60 s). SSE comments are ignored by every
+    conforming client, so they cost the client nothing -- unlike a data frame, which every
+    client would have to know to skip.
+    """
+
+    def __init__(self, write, every: float):
+        self._write = write
+        self._every = every
+        self._last = time.time()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self.on_gone = None       # set by _stream: aborts the upstream when a beat fails
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._every):
+            if time.time() - self._last < self._every:
+                continue
+            try:
+                self._write(b": beat\n\n")
+            except Exception:  # noqa: BLE001 - the client left with nothing else to write
+                if self.on_gone is not None:
+                    self.on_gone()      # a silent prefill would otherwise run to completion
+                return
+            self._last = time.time()
+
+    def touch(self) -> None:
+        self._last = time.time()
+
+    def start(self) -> None:
+        if self._every > 0:
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+
 class Handler(BaseHTTPRequestHandler):
     router: Router = None  # set by main()
+    beat_s: float = 5.0    # SSE comment interval while the backend is quiet; also bounds
+                           # how late a vanished client is noticed (ADR-0029)
+    protocol_version = "HTTP/1.1"   # needed for a response without Content-Length
     server_version = "engine-serve/0.1"
 
     def log_message(self, fmt, *args):  # noqa: D401 - quieter than the default
@@ -154,6 +205,8 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self._send(400, {"error": "body is not JSON"})
         doc_id = self.headers.get("X-Doc-Id") or None
+        if payload.get("stream") is True:
+            return self._stream(payload, doc_id)
         try:
             resp = self.router.handle_completion(payload, doc_id=doc_id)
         except UpstreamError as exc:
@@ -161,6 +214,45 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             return self._send(500, {"error": "%s: %s" % (type(exc).__name__, exc)})
         return self._send(200, resp)
+
+    def _stream(self, payload: dict, doc_id) -> None:
+        """Forward SSE. No Content-Length and no chunked framing: the body ends when the
+        connection closes, which keeps one hand-rolled protocol detail out of the path."""
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        lock = threading.Lock()
+
+        def write_out(data: bytes) -> None:
+            with lock:
+                self.wfile.write(data)
+                self.wfile.flush()
+
+        beat = _Beat(write_out, self.beat_s)
+        beat.start()
+        gen = self.router.stream_completion(
+            payload, doc_id=doc_id, on_upstream=lambda s: setattr(beat, "on_gone", s.abort))
+        try:
+            for chunk in gen:
+                beat.touch()
+                write_out(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass                      # the client left; closing `gen` cancels upstream
+        except OSError as exc:
+            sys.stderr.write("serve: stream failed: %s\n" % exc)
+        except Exception as exc:  # noqa: BLE001 - headers are out, so this is a truncation
+            sys.stderr.write("serve: stream failed: %s: %s\n" % (type(exc).__name__, exc))
+        finally:
+            try:
+                gen.close()           # GeneratorExit -> upstream closed, slot released
+            except Exception:  # noqa: BLE001 - the request is already over
+                pass
+            beat.stop()
 
 
 def main(argv=None) -> int:
@@ -178,6 +270,8 @@ def main(argv=None) -> int:
         print("serve: bad config: %s" % exc, file=sys.stderr)
         return 2
     Handler.router = router
+    Handler.beat_s = float((cfg.get("stream") or {}).get("beat_s", 5.0))
+    router.log_request = _log_request
 
     mismatches, unreachable = check_plans(router)
     for w in unreachable:

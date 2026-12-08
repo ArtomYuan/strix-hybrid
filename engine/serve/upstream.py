@@ -8,12 +8,45 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 
 class UpstreamError(RuntimeError):
     """The backend answered, but not with what the API promises."""
+
+
+class UpstreamStream:
+    """An unread streaming response, plus the one operation a router needs on cancel.
+
+    Closing the client connection does nothing to the backend on its own: llama-server
+    notices a dead client only when it reaches the socket, and during a 19-minute prefill it
+    never does. Shutting the upstream socket down is what actually stops it -- measured at
+    3.3 s (e3/stream/probe_cancel.py).
+    """
+
+    def __init__(self, resp: Any):
+        self.resp = resp
+        self.aborted = False
+
+    def __iter__(self):
+        return iter(self.resp)
+
+    def abort(self) -> None:
+        self.aborted = True
+        sock = getattr(getattr(getattr(self.resp, "fp", None), "raw", None), "_sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(2)          # SHUT_RDWR: unblock the reader, tell the peer
+            except OSError:
+                pass
+        closer = getattr(self.resp, "close", None)
+        if closer is not None:
+            try:
+                closer()
+            except Exception:  # noqa: BLE001 - aborting a dead stream is not an error
+                pass
 
 
 @dataclass
@@ -66,6 +99,29 @@ class Upstream:
         if not isinstance(out, dict):
             raise UpstreamError("%s: /completion did not return an object" % self.name)
         return out
+
+    @contextmanager
+    def open_stream(self, payload: Dict[str, Any], timeout: Optional[float] = None):
+        """POST /completion with `stream: true` and hand back the *unread* response.
+
+        The caller iterates lines as they arrive. Leaving the block closes the connection;
+        `UpstreamStream.abort()` is the other exit, and the one a cancelled request needs.
+        This build ends a stream with a final `"stop": true` frame, not `data: [DONE]`.
+        """
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(self._url("/completion"), data=data, method="POST")
+        req.add_header("Content-Type", "application/json")
+        resp = urllib.request.urlopen(req, timeout=timeout or self.call_timeout_s)
+        stream = UpstreamStream(resp)
+        try:
+            yield stream
+        finally:
+            closer = getattr(resp, "close", None)
+            if closer is not None:
+                try:
+                    closer()
+                except Exception:  # noqa: BLE001 - closing a dead stream is not an error
+                    pass
 
     def save_slot(self, filename: str, slot: Optional[int] = None) -> Dict[str, Any]:
         return self._slot("save", filename, slot)

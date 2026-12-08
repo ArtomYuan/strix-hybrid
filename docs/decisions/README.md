@@ -46,6 +46,7 @@ Revisit trigger
 | [0026](0026-q-line-quality.md) | Q line: the five-level retrieval verdict for `-fa on` and KV q8_0 on one build, with a same-build baseline | accepted |
 | [0027](0027-four-slots-at-256k.md) | C line: four 256K slots fit only with FA on (f16 without it dies allocating the pp compute buffer), so the tier sits behind `--slots 4 --allow-output-change` | accepted |
 | [0028](0028-plan-driven-deployment.md) | Deployment config carries the planner's plan, and the backend is asked to confirm it (`/props`) before the router serves | accepted |
+| [0029](0029-streaming-and-runtime-boundary.md) | Streaming: SSE over one thread per connection, 5 s beats, and cancel that actually reaches the backend — plus the runtime boundary (when this layer would stop being Python) | proposed |
 
 **Reading order for the first version of the engine:** 0009 → 0010 → 0011 → 0012 → 0013, then 0014 for why
 the history looks the way it does; 0015–0017 are the E3-era records (trace protocol, base/quant re-review,

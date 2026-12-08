@@ -17,6 +17,7 @@ import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.request
 
 from engine.cli import plan_run
 from engine.cli import serve as serve_cli
@@ -31,12 +32,21 @@ class FakeLlama:
     """Minimal llama-server: /health, /completion, /slots/0?action=save|restore."""
 
     def __init__(self, save_dir: str, restore_fails: bool = False, work_s: float = 0.0,
-                 total_slots: int = 1, n_ctx: int = 262144):
+                 total_slots: int = 1, n_ctx: int = 262144, stream_n: int = 4,
+                 stream_timings: bool = True, stream_stall_s: float = 0.0,
+                 stream_drop_after: int = -1, stream_gap_s: float = 0.0):
         self.save_dir = save_dir
         self.restore_fails = restore_fails
         self.work_s = work_s
         self.total_slots = total_slots
         self.n_ctx = n_ctx
+        self.stream_n = stream_n
+        self.stream_timings = stream_timings
+        self.stream_stall_s = stream_stall_s
+        self.stream_drop_after = stream_drop_after
+        self.stream_gap_s = stream_gap_s
+        self.stream_opens = 0
+        self.stream_cut = False          # the client closed while we were still writing
         self.calls = []
         self.restored = False
         self.inflight = 0
@@ -65,6 +75,38 @@ class FakeLlama:
                                                 {"n_ctx": fake.n_ctx}})
                 return self._send(404, {})
 
+            def _stream(self):
+                """SSE like the real build: `data: {...}\\n\\n` frames, last one `stop: true`."""
+                with fake._lock:
+                    fake.stream_opens += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()            # no Content-Length: the body ends on close
+                if fake.stream_stall_s:
+                    time.sleep(fake.stream_stall_s)     # quiet, like a long prefill
+                try:
+                    for i in range(fake.stream_n):
+                        if fake.stream_drop_after == i:
+                            return                    # upstream died mid-stream
+                        frame = {"index": 0, "content": "tok%d" % i, "stop": False,
+                                 "id_slot": -1, "tokens_predicted": i + 1,
+                                 "tokens_evaluated": 7316}
+                        self.wfile.write(("data: %s\n\n" % json.dumps(frame)).encode())
+                        self.wfile.flush()
+                        if fake.stream_gap_s:
+                            time.sleep(fake.stream_gap_s)
+                    last = {"index": 0, "content": "", "stop": True, "id_slot": 0,
+                            "tokens_predicted": fake.stream_n, "tokens_evaluated": 7316}
+                    if fake.stream_timings:
+                        last["timings"] = {"prompt_n": 7316, "predicted_n": fake.stream_n,
+                                           "prompt_ms": 10.0 * 7316,
+                                           "predicted_ms": 100.0 * fake.stream_n}
+                    self.wfile.write(("data: %s\n\n" % json.dumps(last)).encode())
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    with fake._lock:
+                        fake.stream_cut = True
+
             def do_POST(self):
                 n = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(n) if n else b"{}"
@@ -85,6 +127,8 @@ class FakeLlama:
                     fake.restored = True
                     return self._send(200, {"filename": payload.get("filename")})
                 if self.path.startswith("/completion"):
+                    if payload.get("stream") is True:
+                        return self._stream()
                     with fake._lock:
                         fake.inflight += 1
                         fake.max_inflight = max(fake.max_inflight, fake.inflight)
@@ -533,9 +577,152 @@ class PlanSeamTest(unittest.TestCase):
             plan_run.main(["--ctx", "131072", "--base", base])
         self.assertFalse(os.path.exists(out))
 
+class StreamTest(unittest.TestCase):
+    """SSE forwarding: bytes out unchanged, slot released, cancel reaches the backend."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="stream-")
+        self.state = os.path.join(self.tmp, "index.json")
+        self.saves = os.path.join(self.tmp, "slots")
+        os.makedirs(self.saves, exist_ok=True)
+        self.fakes = []
+        self.servers = []
+        self._beat = serve_cli.Handler.beat_s
+        serve_cli.Handler.beat_s = 15.0
+
+    def tearDown(self):
+        serve_cli.Handler.beat_s = self._beat
+        for s in self.servers:
+            s.shutdown()
+            s.server_close()
+        for f in self.fakes:
+            f.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # -- helpers ----------------------------------------------------------
+    def fake(self, **kw):
+        f = FakeLlama(self.saves, **kw)
+        self.fakes.append(f)
+        return f
+
+    def router(self, fakes, budget=1 << 30, local=True, slots=1):
+        ups = [Upstream(name="n%d" % i, base_url=f.url, save_dir=self.saves,
+                        local=local, slots=slots) for i, f in enumerate(fakes)]
+        stores = {u.name: KvDiskStore(u.name, self.saves, self.state, budget, local=local)
+                  for u in ups}
+        return Router(upstreams=ups, fingerprint=FP, stores=stores, health_ttl_s=0.0)
+
+    def serve(self, router, beat_s=15.0):
+        serve_cli.Handler.router = router
+        serve_cli.Handler.beat_s = beat_s
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), serve_cli.Handler)
+        self.servers.append(httpd)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd.server_address[1]
+
+    def post_stream(self, port, timeout=30):
+        body = json.dumps({"prompt": "x", "stream": True}).encode()
+        req = urllib.request.Request("http://127.0.0.1:%d/completion" % port, data=body,
+                                     method="POST",
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.headers.get("content-type"), resp.read()
+
+    # -- tests ------------------------------------------------------------
+    def test_frames_are_forwarded_unchanged_and_the_slot_is_released(self):
+        f = self.fake(stream_n=3)
+        r = self.router([f])
+        out = b"".join(r.stream_completion({"prompt": "x", "stream": True}))
+        self.assertEqual(out.count(b"data: "), 4)          # 3 tokens + the final frame
+        self.assertIn(b'"stop": true', out)
+        st = r.stats()
+        self.assertEqual(st["upstreams"][0]["busy"], 0)    # slot released
+        self.assertEqual(st["counters"]["streams"], 1)
+        self.assertEqual(st["counters"]["requests"], 1)
+
+    def test_cancel_closes_the_upstream_and_releases_the_slot(self):
+        f = self.fake(stream_n=5, stream_gap_s=0.2)
+        r = self.router([f])
+        gen = r.stream_completion({"prompt": "x", "stream": True})
+        next(gen)                       # one frame, the fake is still writing the rest
+        gen.close()                     # client hung up
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not f.stream_cut:
+            time.sleep(0.05)
+        self.assertTrue(f.stream_cut)   # the upstream saw the connection close
+        st = r.stats()
+        self.assertEqual(st["upstreams"][0]["busy"], 0)
+        self.assertEqual(st["counters"]["aborted"], 1)
+
+    def test_stream_saves_the_slot_after_the_final_frame(self):
+        f = self.fake(stream_n=2)
+        r = self.router([f])
+        b"".join(r.stream_completion({"prompt": "x", "stream": True}, doc_id="doc-1"))
+        self.assertIn("save", f.actions())
+        st = r.stats()
+        self.assertEqual(st["cache"]["n0"]["entries"], 1)
+        self.assertEqual(st["counters"]["cache_saved"], 1)
+
+    def test_stream_without_timings_refuses_to_save(self):
+        # no timings -> the router cannot size the slot, so it must not pretend to have saved
+        f = self.fake(stream_n=2, stream_timings=False)
+        r = self.router([f])
+        b"".join(r.stream_completion({"prompt": "x", "stream": True}, doc_id="doc-1"))
+        self.assertNotIn("save", f.actions())
+        st = r.stats()
+        self.assertEqual(st["cache"]["n0"]["entries"], 0)
+        self.assertEqual(st["counters"]["cache_refused"], 1)
+
+    def test_truncated_upstream_does_not_hang_or_leak(self):
+        f = self.fake(stream_n=4, stream_drop_after=2)
+        r = self.router([f])
+        out = b"".join(r.stream_completion({"prompt": "x", "stream": True}, doc_id="doc-1"))
+        self.assertEqual(out.count(b"data: "), 2)          # what arrived, nothing invented
+        self.assertEqual(r.stats()["upstreams"][0]["busy"], 0)
+        self.assertEqual(r.stats()["cache"]["n0"]["entries"], 0)
+
+    def test_sse_headers_and_body_through_the_http_server(self):
+        f = self.fake(stream_n=2)
+        r = self.router([f])
+        port = self.serve(r, beat_s=0.0)
+        status, ctype, body = self.post_stream(port)
+        self.assertEqual(status, 200)
+        self.assertEqual(ctype, "text/event-stream")
+        self.assertEqual(body.count(b"data: "), 3)          # 2 tokens + final
+
+    def test_beats_fill_a_silence_longer_than_the_interval(self):
+        # a 235K prefill is silent for 19 minutes; silence is what kills the client
+        f = self.fake(stream_n=1, stream_stall_s=0.6)
+        r = self.router([f])
+        port = self.serve(r, beat_s=0.1)
+        status, ctype, body = self.post_stream(port)
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(body.count(b": beat"), 2)
+
+    def test_a_dead_client_during_silence_aborts_the_upstream(self):
+        # The bug this covers: with no bytes flowing, only the beat notices the client is
+        # gone -- and closing our socket never tells llama-server to stop prefilling.
+        f = self.fake(stream_n=1, stream_stall_s=1.0)
+        r = self.router([f])
+        port = self.serve(r, beat_s=0.1)
+        body = json.dumps({"prompt": "x", "stream": True}).encode()
+        req = urllib.request.Request("http://127.0.0.1:%d/completion" % port, data=body,
+                                     method="POST",
+                                     headers={"Content-Type": "application/json"})
+        resp = urllib.request.urlopen(req, timeout=10)
+        time.sleep(0.25)          # headers arrived; the fake is still quiet
+        resp.close()              # client vanishes mid-silence
+        deadline = time.time() + 8.0
+        while time.time() < deadline and not f.stream_cut:
+            time.sleep(0.05)
+        self.assertTrue(f.stream_cut)                      # upstream was aborted
+        st = r.stats()
+        self.assertEqual(st["upstreams"][0]["busy"], 0)
+        self.assertEqual(st["counters"]["aborted"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
-
 
 
 

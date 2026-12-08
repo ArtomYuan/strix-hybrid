@@ -4,6 +4,29 @@
 
 ## [Unreleased]
 
+- **Streaming (2026-12-09): a client can finally see a TTFT, gets a frame every 5 s during a long
+  prefill, and a hang-up actually stops the backend.** ADR-0029. Until now the router read the whole
+  response and then returned one JSON: a 235K request meant 19.2 minutes of silence, and a desktop webview
+  has already declared such a request dead at 60 s -- **the backend produced a perfect answer for a client
+  that had left**. A `stream: true` request is now passed through as SSE, byte for byte, with the `data:`
+  lines parsed on the side only for accounting; the response carries no `Content-Length`, uses no chunked
+  framing and ends with `Connection: close`; during a prefill a `: beat` comment goes out every 5 s. The
+  probe (`e3/stream/probe-findings.md`) corrected two assumptions first: this build's `/completion` **does
+  not send `data: [DONE]`** -- its last frame is `{"stop": true, ..., "timings": {...}}` -- and `timings`
+  is available. Cancelling is where this change actually got hard, and it was wrong three times: closing
+  the downstream connection **does not** stop the backend (measured directly: after `resp.close()` it keeps
+  prefilling; `shutdown(2)` stops it in 3.3 s); during silence there is nothing to write, so only the beat
+  can hit the dead connection, which makes "the beat failed" an action rather than a log line; and the
+  exceptions after an abort came in several shapes (`BrokenPipeError` / `ConnectionAbortedError`, then
+  `AttributeError`), so accounting now reads `stream.aborted` in a `finally` and no longer depends on which
+  exception arrives first. Measured: short request TTFT 0.173 s; 31,933 tokens TTFT 62.08 s with 13 beats
+  meanwhile; a hang-up releases the slot and stops the backend in 10.05 s (beat 5 s x 2 + 3.3 s for the
+  backend to react). Incidentally, the backend pings on its own every 30 s with a bare `:` comment -- the
+  5 s beat *tightens* the 60 s client deadline rather than filling a gap in the backend. One JSON line per
+  request goes to stderr and `/stats` gains `counters`. Evidence in `e3/stream/`; ADR-0029 also records the
+  runtime boundary -- when this layer would stop being Python, judged by connection count and routing
+  overhead, neither of which has arrived.
+
 - **The plan now writes the deployment config (2026-12-08): `plan_run --serve-config`, and transcription
   errors have nothing left to transcribe.** ADR-0028 lets the router *verify* a plan at startup, but the
   plan still had to be copied into `serve.json` by hand -- verification caught a typo, it did not remove the
