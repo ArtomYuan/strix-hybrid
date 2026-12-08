@@ -156,8 +156,11 @@ class _Beat:
         self.on_gone = None       # set by _stream: aborts the upstream when a beat fails
 
     def _run(self) -> None:
-        while not self._stop.wait(self._every):
-            if time.time() - self._last < self._every:
+        while not self._stop.is_set():
+            remaining = self._last + self._every - time.time()
+            if remaining > 0:
+                if self._stop.wait(remaining):
+                    return
                 continue
             try:
                 self._write(b": beat\n\n")

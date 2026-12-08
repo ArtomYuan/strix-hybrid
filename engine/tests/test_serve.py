@@ -699,6 +699,20 @@ class StreamTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertGreaterEqual(body.count(b": beat"), 2)
 
+    def test_a_beat_that_is_almost_due_fires_instead_of_waiting_a_whole_cycle(self):
+        # The M1 leg measured a 9.884 s gap against a 5 s beat: a beat that came due a
+        # fraction early was skipped, and the next one waited a full interval. A skipped
+        # beat doubles the silence, which is exactly what the beat exists to prevent.
+        got = []
+        beat = serve_cli._Beat(lambda d: got.append(time.time()), 0.2)
+        beat._last = time.time() - 0.18          # due in 0.02 s
+        start = time.time()
+        beat.start()
+        time.sleep(0.12)
+        beat.stop()
+        self.assertEqual(len(got), 1, "a nearly-due beat must fire, not defer a whole cycle")
+        self.assertLess(got[0] - start, 0.15)
+
     def test_a_dead_client_during_silence_aborts_the_upstream(self):
         # The bug this covers: with no bytes flowing, only the beat notices the client is
         # gone -- and closing our socket never tells llama-server to stop prefilling.
