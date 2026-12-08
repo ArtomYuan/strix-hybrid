@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+- **Q-line quality criterion (2026-12-08): neither `-fa on` nor KV q8_0 loses a level at 262k.**
+  The criterion reuses the L6/ADR-0019 five-level retrieval set (235.9k-token corpus, byte-identical sha per
+  level) and adds two arms on one build (`b1-79c69f4`): Q0 f16+`-fa off` as the baseline, Q1 f16+`-fa on`,
+  Q2 KV q8_0+`-fa on`; all 15 legs exited 0. All three arms are **H1/H2/H4/H5 PASS, H3 FAIL**, and even the
+  H3 failure has the same shape (`A1: NONE`) => **both arms pass**, and the planner is untouched this round.
+  Timing measured alongside: at 235.9k FA is **1.94x** on prefill and **7.6x** on generation (1.7 -> 12.9 t/s);
+  q8_0 leaves prefill alone and drops generation to **0.63x** -- it buys memory, not speed. Correction to an
+  older record: L6's "f16 baseline" was in fact taken with FA in effect (12.9 against 1.7 t/s), so speed
+  numbers must not be mixed across those two builds. "Twice the capacity" still does not hold; it needs a
+  separate fit measurement. [ADR-0026](docs/decisions/0026-q-line-quality.md), evidence in `e3/q-line/`.
+
 - **S4 cross-box fast lane / 512K / slot-pool sizing (2026-12-07)**: a short request behind a long prefill
   takes **43.3 s** on the same box and **0.060 s** across boxes; 512K **starts** with `-fa on` (GTT 81.65 GB,
   ids differ from 256K, still behind `--allow-output-change`); two boxes prefilling 58,928 tokens in parallel
