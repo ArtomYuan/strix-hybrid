@@ -187,19 +187,26 @@ class Router:
 
             cache = {"hit": restored, "slot": slot}
             if store is not None and key is not None and not restored:
-                t0 = time.time()
-                try:
-                    up.save_slot(store.filename(key), slot)
-                    timings = resp.get("timings") or {}
-                    n = int(timings.get("prompt_n") or 0) + int(timings.get("predicted_n") or 0)
-                    store.remember(key, store.filename(key), doc_id, self.fingerprint,
-                                   n_tokens=n, slot=slot)
-                    cache["saved"] = True
-                    cache["evicted"] = store.evict()
-                except Exception as exc:  # noqa: BLE001 - saving is best effort
+                timings = resp.get("timings") or {}
+                n = int(timings.get("prompt_n") or 0) + int(timings.get("predicted_n") or 0)
+                ok, why = store.can_accept(n)
+                if not ok:
+                    # A remote node cannot free a file, so a save beyond its budget would
+                    # leak forever. Refusing is the only honest option (ADR-0022 appendix).
                     cache["saved"] = False
-                    cache["save_error"] = str(exc)
-                cache["save_ms"] = round((time.time() - t0) * 1000.0, 1)
+                    cache["save_refused"] = why
+                else:
+                    t0 = time.time()
+                    try:
+                        up.save_slot(store.filename(key), slot)
+                        store.remember(key, store.filename(key), doc_id, self.fingerprint,
+                                       n_tokens=n, slot=slot)
+                        cache["saved"] = True
+                        cache["evicted"] = store.evict()
+                    except Exception as exc:  # noqa: BLE001 - saving is best effort
+                        cache["saved"] = False
+                        cache["save_error"] = str(exc)
+                    cache["save_ms"] = round((time.time() - t0) * 1000.0, 1)
             if text is not None:
                 self._slot_prompt[up.name][slot] = text
             resp["engine_cache"] = cache

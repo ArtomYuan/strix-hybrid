@@ -18,7 +18,7 @@ import json
 import os
 import time
 from dataclasses import dataclass, asdict
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -113,17 +113,50 @@ class KvDiskStore:
     def total_bytes(self) -> int:
         return sum(e.size_bytes or 0 for e in self._entries.values())
 
+    def over_budget(self) -> bool:
+        return self.total_bytes() > self.budget_bytes
+
+    def projected_bytes(self, n_tokens: Optional[int]) -> int:
+        """What a new slot file would cost. Without a local file, estimate from tokens."""
+        if not n_tokens:
+            return 0
+        return int(n_tokens) * self.kv_bytes_per_token
+
+    def can_accept(self, n_tokens: Optional[int]) -> Tuple[bool, str]:
+        """Would saving this document leave the budget honest?
+
+        A local node is always fine: `evict()` can delete files here, so exceeding the
+        budget is temporary. A remote node cannot delete anything, so once the budget is
+        spent a new file would never be reclaimed -- refuse it instead of letting the disk
+        grow behind an index that has already forgotten the file.
+        """
+        if self.local:
+            return True, ""
+        after = self.total_bytes() + self.projected_bytes(n_tokens)
+        if after > self.budget_bytes:
+            return False, ("remote node cannot evict: %d bytes used + %d for this document "
+                           "would exceed the %d budget"
+                           % (self.total_bytes(), self.projected_bytes(n_tokens),
+                              self.budget_bytes))
+        return True, ""
+
     def evict(self) -> List[str]:
-        """Drop oldest entries until the budget holds; delete files we can see."""
+        """Drop oldest entries until the budget holds; delete files we can see.
+
+        On a remote node nothing can be freed: deleting the index entry would leave the
+        file on that node's disk with no record of it, which is worse than being over
+        budget and saying so. `can_accept()` is what keeps that node inside its budget.
+        """
+        if not self.local:
+            return []
         removed: List[str] = []
         while self.total_bytes() > self.budget_bytes and self._entries:
             oldest = min(self._entries.values(), key=lambda e: e.last_used)
             p = self.path(oldest.key)
-            if self.local:
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+            try:
+                os.remove(p)
+            except OSError:
+                pass
             self._entries.pop(oldest.key, None)
             removed.append(oldest.key)
         if removed:
@@ -136,6 +169,7 @@ class KvDiskStore:
             "entries": len(self._entries),
             "bytes": self.total_bytes(),
             "budget_bytes": self.budget_bytes,
+            "over_budget": self.over_budget(),
             "local": self.local,
             "slots_used": sorted({e.slot for e in self._entries.values()}),
         }

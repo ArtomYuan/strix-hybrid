@@ -4,6 +4,28 @@
 
 ## [Unreleased]
 
+- **Dual-replica serving at long context (2026-12-08) -- the last unmeasured cell of ADR-0022.**
+  Both boxes now hold IQ4_XS (four shards, byte-identical), so three legs went out through
+  `engine/cli/serve.py`: (1) one 256K slot per box, 8 concurrent 31,933-token requests, single box
+  **523.88 s** vs two boxes **260.51 s = 2.011x** (four requests each; 517 of 518 samples had both
+  boxes busy at once), per-request p50 **163.76 s** against **293.29 s** -- almost exactly the 1.995x
+  ADR-0022 measured on olMoE at 4,096 context, because each box has its own bus and length does not
+  change that. (2) Two 235,885-token requests issued together through the router landed on different
+  boxes: **1147.1 / 1137.9 s**, GTT 73.73 GB each (request wall clock, excluding the 150-180 s load;
+  adding it back gives 1323 s, still inside the criterion). (3) Document-level caching at 256K **is
+  economic**: the slot file is **7.61 GB**, saving it takes **2.62 s** (about 2.9 GB/s), and re-asking
+  the same `X-Doc-Id` returns in **2.4 s** with `prompt_n` 235,886 -> **4** (1/482) and byte-identical
+  output -- far better than ADR-0022's 2.4x at 3.6K, and the longer the context the better the trade.
+  Appendix added to ADR-0022, evidence in `e3/dual2/` and `e3/kvcache256/`.
+
+- **A remote node no longer forgets a file it cannot delete (2026-12-08).** One 256K slot file is
+  7.61 GB, so a 64 GiB budget holds eight documents and ADR-0022's known gap -- "eviction on a remote
+  node is not done" -- starts to bite at once: on a `local: false` node `evict()` could not delete
+  anything, yet the old code dropped the index entry, leaving the disk growing behind a ledger that
+  had forgotten the file. A remote node now **refuses a save past its budget**
+  (`engine_cache.save_refused` says why), `evict()` returns nothing there instead of orphaning files,
+  and `/stats` reports `over_budget`. Local (`local: true`) behaviour is unchanged.
+
 - **Deployment config can carry the planner's plan (2026-12-08), and the backend is asked to confirm it
   at startup.** `planner` emits a plan (how many slots, how much context each, whether FA is on) while
   `router` read one integer `slots` out of `serve.json`; nothing tied the two together. That drift has
