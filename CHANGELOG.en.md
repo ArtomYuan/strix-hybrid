@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+- **Overload now has a definite answer (2026-12-09): the queue has a limit, the wait has a timeout, and
+  a request that cannot be served gets 503 with `Retry-After`.** `SlotPool.acquire` had **no timeout**: the
+  N+1-th request simply queued, the client's own timeout fired first, and the server kept holding a
+  connection and a thread while looking dead. `limits` in `serve.json` now carries `queue_max` (default 32)
+  and `queue_timeout_s` (default 30 s); a full queue answers **immediately** and a timeout answers too, both
+  with `Retry-After`, and the body reports `waiting` and `retry_after_s`. The structural detail that matters:
+  **admission must finish before any response byte is written**, and a generator body does not run until the
+  first `next()` -- so `open_stream()` is split into `_prepare()` (takes the slot, may raise) and the frame
+  iterator. Without that split a streamed request's queue timeout could only show up as a 200 that stops
+  mid-body, which the client cannot read as overload. The non-streaming path goes through the same
+  `_prepare`, so it no longer waits forever either. `/stats.counters` gains `rejected_full` and
+  `rejected_timeout`. The known gap is in the ADR: `queue_max` is per backend, so two saturated boxes allow
+  twice the queue. ADR-0029 is now accepted, with an "overload" section appended.
+
 - **Streaming (2026-12-09): a client can finally see a TTFT, gets a frame every 5 s during a long
   prefill, and a hang-up actually stops the backend.** ADR-0029. Until now the router read the whole
   response and then returned one JSON: a 235K request meant 19.2 minutes of silence, and a desktop webview

@@ -22,7 +22,7 @@ import urllib.request
 from engine.cli import plan_run
 from engine.cli import serve as serve_cli
 from engine.serve.kvstore import Fingerprint, KvDiskStore
-from engine.serve.router import Router
+from engine.serve.router import QueueFull, Router, SlotTimeout
 from engine.serve.upstream import Upstream
 
 FP = Fingerprint(model_sha256="m" * 64, build_id="b1-79c69f4", ctx=262144, kv_type="f16")
@@ -719,6 +719,119 @@ class StreamTest(unittest.TestCase):
         st = r.stats()
         self.assertEqual(st["upstreams"][0]["busy"], 0)
         self.assertEqual(st["counters"]["aborted"], 1)
+
+
+class OverloadTest(unittest.TestCase):
+    """A request that cannot be served gets a definite answer, not a hang."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="busy-")
+        self.state = os.path.join(self.tmp, "index.json")
+        self.saves = os.path.join(self.tmp, "slots")
+        os.makedirs(self.saves, exist_ok=True)
+        self.fakes = []
+        self.servers = []
+        self._beat = serve_cli.Handler.beat_s
+        serve_cli.Handler.beat_s = 15.0
+
+    def tearDown(self):
+        serve_cli.Handler.beat_s = self._beat
+        for s in self.servers:
+            s.shutdown()
+            s.server_close()
+        for f in self.fakes:
+            f.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def router(self, work_s=0.8, queue_max=8, queue_timeout_s=0.15):
+        f = FakeLlama(self.saves, work_s=work_s)
+        self.fakes.append(f)
+        up = Upstream(name="n0", base_url=f.url, save_dir=self.saves, local=True, slots=1)
+        store = KvDiskStore("n0", self.saves, self.state, 1 << 30, local=True)
+        return Router(upstreams=[up], fingerprint=FP, stores={"n0": store}, health_ttl_s=0.0,
+                      queue_max=queue_max, queue_timeout_s=queue_timeout_s)
+
+    def hold_the_only_slot(self, r):
+        th = threading.Thread(target=lambda: r.handle_completion({"prompt": "hold"}), daemon=True)
+        th.start()
+        time.sleep(0.15)          # let it take the slot before anyone else asks
+        return th
+
+    def serve(self, router):
+        serve_cli.Handler.router = router
+        serve_cli.Handler.beat_s = 0.0
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), serve_cli.Handler)
+        self.servers.append(httpd)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd.server_address[1]
+
+    def post(self, port, stream):
+        body = json.dumps({"prompt": "second", "stream": stream}).encode()
+        req = urllib.request.Request("http://127.0.0.1:%d/completion" % port, data=body,
+                                     method="POST",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, dict(resp.headers), resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers), exc.read()
+
+    def test_waiting_for_a_slot_ends_in_slot_timeout(self):
+        r = self.router()
+        th = self.hold_the_only_slot(r)
+        with self.assertRaises(SlotTimeout):
+            r.handle_completion({"prompt": "second"})
+        th.join(5)
+        self.assertEqual(r.stats()["counters"]["rejected_timeout"], 1)
+
+    def test_a_full_queue_is_refused_without_waiting(self):
+        r = self.router(queue_max=1, queue_timeout_s=5.0)
+        th = self.hold_the_only_slot(r)
+        waiter = threading.Thread(target=lambda: self._swallow(r), daemon=True)
+        waiter.start()
+        time.sleep(0.1)                       # it is now in the waiting line
+        t0 = time.time()
+        with self.assertRaises(QueueFull):
+            r.handle_completion({"prompt": "third"})
+        self.assertLess(time.time() - t0, 1.0, "a full queue must not wait for the timeout")
+        th.join(5)
+        waiter.join(10)
+        self.assertEqual(r.stats()["counters"]["rejected_full"], 1)
+
+    @staticmethod
+    def _swallow(router):
+        try:
+            router.handle_completion({"prompt": "waiter"})
+        except (QueueFull, SlotTimeout):
+            pass
+
+    def test_stream_answers_503_before_writing_an_sse_header(self):
+        r = self.router()
+        th = self.hold_the_only_slot(r)
+        port = self.serve(r)
+        status, headers, body = self.post(port, stream=True)
+        self.assertEqual(status, 503)
+        self.assertEqual(headers.get("Content-Type"), "application/json")
+        self.assertTrue(headers.get("Retry-After"))
+        self.assertIn(b"retry_after_s", body)
+        th.join(5)
+
+    def test_non_stream_answers_503_with_retry_after(self):
+        r = self.router()
+        th = self.hold_the_only_slot(r)
+        port = self.serve(r)
+        status, headers, body = self.post(port, stream=False)
+        self.assertEqual(status, 503)
+        self.assertEqual(headers.get("Retry-After") or headers.get("retry-after"), "1")
+        th.join(5)
+
+    def test_a_rejection_leaves_no_slot_behind(self):
+        r = self.router()
+        th = self.hold_the_only_slot(r)
+        port = self.serve(r)
+        self.post(port, stream=False)
+        th.join(10)
+        self.assertEqual(r.stats()["upstreams"][0]["busy"], 0)
 
 
 if __name__ == "__main__":
