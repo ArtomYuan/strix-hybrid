@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+- **Documentation debt paid (2026-12-08): three ADRs turn accepted, and the deployment guidance gains the
+  "how many slots per box" paragraph.** ADR-0021 (E5-1 negative result), ADR-0022 (S1: six criteria all
+  passed, plus the appended long-context and cache accounting) and ADR-0028 (plan-driven deployment,
+  merged as PR #45) still carried `proposed` in their status line, which no longer matched the repo --
+  the rule is that the flip happens in the next PR, so this is that PR; the three rows in
+  `docs/decisions/README.md` follow. The deployment section also gains the line it was missing:
+  **one 256K slot per box buys throughput** (8 concurrent 31,933-token requests: single box 523.88 s,
+  two boxes **2.011x**), while **four 256K slots per box buys capacity** (FA required, ADR-0027 and R4) --
+  the two are different purchases, since more slots do not buy throughput (`np=2` decodes each stream at
+  0.77x, `np=4` totals 1.26x, ADR-0024). Documentation only, no new measurements; evidence remains in
+  `e3/dual2/` and `e3/router4/`.
+
 - **Dual-replica serving at long context (2026-12-08) -- the last unmeasured cell of ADR-0022.**
   Both boxes now hold IQ4_XS (four shards, byte-identical), so three legs went out through
   `engine/cli/serve.py`: (1) one 256K slot per box, 8 concurrent 31,933-token requests, single box

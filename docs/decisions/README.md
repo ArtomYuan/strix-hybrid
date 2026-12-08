@@ -38,14 +38,14 @@ Revisit trigger
 | [0018](0018-multirail-roce-transport.md) | Two independent RoCE v2 rails + a self-built multirail transport; no bandwidth-aggregation claim | accepted |
 | [0019](0019-performance-line.md) | Performance line on one box: per-token bytes first, KV quantisation (P1) before expert dedup (P2) and CPU parallelism (P3) | accepted; P1 criteria pre-registered, results in the evidence section |
 | [0020](0020-e1b-output-identity.md) | E1b output identity: moving expert weights off the device buffer changes the sampled token sequence, and the build cannot separate the tier from the compute path | accepted |
-| [0021](0021-e5-dynamic-balancing-break-even.md) | E5-1 dynamic balancing: the break-even computed from recorded E2/E3/E4 numbers leaves no lever | proposed |
-| [0022](0022-serving-router-kvdisk.md) | S1 serving layer: two-replica router with document affinity and a document-keyed KV cache on disk | proposed |
+| [0021](0021-e5-dynamic-balancing-break-even.md) | E5-1 dynamic balancing: the break-even computed from recorded E2/E3/E4 numbers leaves no lever | accepted |
+| [0022](0022-serving-router-kvdisk.md) | S1 serving layer: two-replica router with document affinity and a document-keyed KV cache on disk (long-context retest appended 2026-12-08: 2.011x, 256K cache saves in 2.62 s) | accepted |
 | [0023](0023-s2-config-sweep.md) | S2 config sweep: batch, load mode and FA measured at 8k and 128k; FA is faster but changes ids | accepted |
 | [0024](0024-serving-slots-and-256k.md) | S3 slots: two 256K slots per box work, 512K does not start, slots buy capacity rather than throughput | accepted |
 | [0025](0025-crossbox-fastlane-and-512k.md) | S4: cross-box fast lane (0.060 s vs 43.3 s), 512K starts with FA, and slot pools sized to the request (finished in code 2026-12-08: one request, one slot) | accepted |
 | [0026](0026-q-line-quality.md) | Q line: the five-level retrieval verdict for `-fa on` and KV q8_0 on one build, with a same-build baseline | accepted |
 | [0027](0027-four-slots-at-256k.md) | C line: four 256K slots fit only with FA on (f16 without it dies allocating the pp compute buffer), so the tier sits behind `--slots 4 --allow-output-change` | accepted |
-| [0028](0028-plan-driven-deployment.md) | Deployment config carries the planner's plan, and the backend is asked to confirm it (`/props`) before the router serves | proposed |
+| [0028](0028-plan-driven-deployment.md) | Deployment config carries the planner's plan, and the backend is asked to confirm it (`/props`) before the router serves | accepted |
 
 **Reading order for the first version of the engine:** 0009 → 0010 → 0011 → 0012 → 0013, then 0014 for why
 the history looks the way it does; 0015–0017 are the E3-era records (trace protocol, base/quant re-review,

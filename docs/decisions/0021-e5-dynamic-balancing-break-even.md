@@ -1,7 +1,7 @@
 # ADR-0021 — E5-1 动态均衡：break-even 用现有实测算完，不立项
 
 **Date:** 2026-12-07
-**Status:** proposed（判据预注册于计算之前；合并后转 accepted）
+**Status:** accepted（判据预注册于计算之前；结论为负——不立项，2026-12-08 补转正）
 
 ## Context
 
