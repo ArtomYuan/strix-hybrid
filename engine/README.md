@@ -29,8 +29,8 @@ engine/serve/upstream.py      一个 llama-server 后端：/health、/completion
 engine/serve/kvstore.py       文档级 KV 文件索引：键含模型/构建/ctx/KV 类型版本戳，按字节预算淘汰
 engine/serve/router.py         多槽路由：会话粘性 + 槽内前缀亲和 + 短请求优先；每槽一个在飞请求
 engine/cli/serve.py           命令行：读 serve.json 起 HTTP 服务，POST /completion 透传（S1）
-engine/serve/planner.py       配置表与拒绝规则：槽数×上下文（4×64K / 4×128K / 2×256K / 1×512K）+ 批/FA/装载
-engine/cli/plan_run.py        命令行：给定 ctx 输出槽规划 + 行军 flag；`--allow-output-change` 才给会改 id 的选项
+engine/serve/planner.py       配置表与拒绝规则：槽数×上下文（单请求 1×64K/128K/256K；并发 2×256K、4×64K/128K/256K；1×512K）+ 批/FA/装载
+engine/cli/plan_run.py        命令行：给定 ctx 输出槽规划 + 行军 flag；`--allow-output-change` 才给会改 id 的选项，`--slots N` 才要并发
 engine/tests/                 合成 GGUF + 真件断言（16 E0 + 11 E1 + 14 E3 侧 + 15 KV 侧 + 12 S1 服务层；4 项需真件 env，项数以 `make engine-test` 输出为准）
 ```
 
@@ -434,8 +434,12 @@ OOM kill（15.1 GiB KV + 87.2 GiB 权重）。ngram 自投机 0.92×（id 相同
 | 双机各 58,928 token 并行 | 330 / 318 t/s，墙钟 **187.7 s** 对单机 **182.0 s**（1.03×） |
 
 **槽池按请求大小配**：58,928 token 的预填在池子 262,144 时把两台都弄死，`-c 65536` 通过。
-`plan_run` 的档位因此是 4×64K / 4×128K / 2×256K / 1×512K（FA+RoPE，需 `--allow-output-change`）。
-细节见 [ADR-0025](../docs/decisions/0025-crossbox-fastlane-and-512k.md)，证据 `e3/s-line/s4/`。
+2026-12-08 把这条规则在档位表里补完：`slot_plan` 默认一条请求一个槽（58,928 现在拿到
+`1 × 65_536`，就是量过通过的那个池；235,885 从池 524,288 收到 262,144），并发要显式
+`--slots N`，`4 × 256K` 因此改需 `--slots 4 --allow-output-change` 两个旗。
+池子改小**不**让 235K 的 `-fa off` 装得下——B 线在 `-np 1 -c 262144 -fa off` 上就被 OOM 杀了。
+细节见 [ADR-0025](../docs/decisions/0025-crossbox-fastlane-and-512k.md) 的 2026-12-08 追加节，
+证据 `e3/s-line/s4/`、`e3/b-line/`。
 
 
 ## 下一步

@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+- **Slot pools follow the request (2026-12-08) -- ADR-0025 section 3, finished in code; one request
+  now gets one slot by default.** The rule was decided, but `slot_plan` implemented "as concurrent as
+  possible": the tier table was walked in ascending `ctx_per_slot` and the slot count fell out of it
+  rather than being chosen. The instance is in S4's own data -- a 58,928-token request used to get
+  `4 x 65_536` (pool 262,144), which is exactly the pool that killed both boxes, while the leg that
+  passed (`-c 65536`) is `1 x 65_536` (pool 65,536) in tier form. `slot_plan` now sizes the pool to the
+  single request unless `--slots N` asks for concurrency, and the table gains the measured single-slot
+  tiers `1x64K` / `1x128K` / `1x256K` (`2x64K` and `2x128K` were never measured, so they are not
+  listed). A 235,885-token request therefore drops from a **524,288** pool (2.22x the request) to
+  **262,144** (1.11x); `--allow-output-change` and `--slots` are now separate knobs, and the `4 x 256K`
+  tier needs both. **A smaller pool does not make 235K fit**: B-line's B0-1 ran `-np 1 -c 262144 -fa off`
+  and was OOM-killed, so 235K fails because `-fa off` does not fit -- the long-context constraint is the
+  ~13.5 GiB pp compute buffer (the same number C1 hit). Section appended to
+  [ADR-0025](docs/decisions/0025-crossbox-fastlane-and-512k.md), evidence in `e3/s-line/s4/`, `e3/b-line/`.
+
 - **B line: the 235K dual-box retest (2026-12-08) -- S4's downgraded criterion is met.** One 235,885-token
   request on each box, sent at the same time: host-a **1286.8 s = 1.020x** and host-b **1224.4 s = 0.971x**
   against a same-instrument single-box baseline (1261.3 s), with GTT peaking at **73.73 GB** on all three
@@ -21,8 +36,8 @@
   compute buffer fails with `cudaMalloc failed`; f16 + `-fa on` **starts** and serves four concurrent
   6,413-token requests with a GTT peak of **98.96 GB**; KV q8_0 + `-fa on` also runs at 86.05 GB but is
   **not adopted** (13 GB saved for 37% less decode, and f16+FA already fits). The planner gains a
-  `4 x 256K` tier (with `-fa on`) behind `--allow-output-change`; the default tier for 262,144 stays at
-  two slots. [ADR-0027](docs/decisions/0027-four-slots-at-256k.md), evidence in `e3/c-line/`; ADR-0026
+  `4 x 256K` tier (with `-fa on`) -- now behind both `--slots 4` and `--allow-output-change`, see the
+  entry above. [ADR-0027](docs/decisions/0027-four-slots-at-256k.md), evidence in `e3/c-line/`; ADR-0026
   status flipped to accepted in the same change.
 - **Q-line quality criterion (2026-12-08): neither `-fa on` nor KV q8_0 loses a level at 262k.**
   The criterion reuses the L6/ADR-0019 five-level retrieval set (235.9k-token corpus, byte-identical sha per
