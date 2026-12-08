@@ -460,6 +460,7 @@ still bind our design are already restated in ADR 0009-0013 and in `ARCHIVE.md`.
 | S4 跨机快车道 / 512K / 槽池尺寸 | **3 过 1 已补（2026-12-08）** | 跨机短请求 **0.060 s**（同机 43.3 s）；512K 用 `-fa on` **起得来**（GTT 81.65 GB，id 变）；**槽池按请求配**（`-c 65536` 通过）。235K 双机 2026-12-08 补测满足：两台各 235,885 token 并行，**1.020× / 0.971×** 对单机 1261.3 s，GTT 均 73.73 GB（必须 `-fa on`，`-fa off` 被 OOM 杀三次）。档位按请求配已于 2026-12-08 在 planner 落地：默认一条请求一个槽，并发走 `--slots N`。ADR-0025（含 2026-12-08 追加节）、`e3/s-line/s4/`、`e3/b-line/` |
 | Q 质量判据（`-fa on` / KV q8_0） | **COMPLETE（2026-12-08）：两臂都过** | 15 腿（Q0/Q1/Q2 × H1–H5）全部 rc=0：三臂都是 H1/H2/H4/H5 PASS、H3 FAIL，连错法相同（`A1: NONE`）。FA 在 235.9k 预填 **1.94×**、生成 **7.6×**；q8_0 对 f16+FA 预填不变、生成 0.63×。顺带更正：L6 的「f16 基线」是 FA 生效口径（生成 12.9 对 1.7 t/s）。ADR-0026、`e3/q-line/` |
 | C 容量（4 槽 × 256K） | **COMPLETE（2026-12-08）：只有 FA 生效才装得下** | C1 f16+`-fa off` **起不来**（2 min 18 s，13,817.34 MiB 的 pp compute buffer `cudaMalloc failed`）；C2 f16+`-fa on` **起得来**（4 条并发全完成，GTT **98.96 GB**）；C3 q8_0+FA 86.05 GB 但不引入（多省 13 GB、少 37% decode）。`planner` 增 `4 × 256K` 档（`-fa on`，现需 `--slots 4 --allow-output-change`）；默认改为一条请求一个槽。ADR-0027、`e3/c-line/` |
+| R4 4 槽经 router + 部署接缝 | **COMPLETE（2026-12-08）：四条判据全过，接缝落地** | 4 条 6,413 token 并发经 `engine/cli/serve.py`：4/4 完成、后端 4 槽各 `n_ctx` 262,144、`busy` 到 4、GTT 峰值 **98.96 GB**（与 C2 裸后端同值，前端无可量成本）；相同 prompt 四份也铺满 4 槽。部署配置改由 plan 驱动，启动时用后端 `/props` 核对 `total_slots`/`n_ctx`，不一致拒绝启动、不可达只警告。ADR-0028、`e3/router4/` |
 
 **下一条安全动作**：P 线到此收口，**五条都没有杠杆**——P1（KV 量化换不到速度）、P2（去重换不到字节）、
 P3（CPU 并行更慢）、P3-A（分组路径 −0.45%）、P3-B（旋钮不够大）。留下三条既有事实：
