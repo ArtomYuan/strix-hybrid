@@ -82,8 +82,8 @@ class SlotPlan:
 
 # Pools are sized to the request, not to the model's ceiling: S4 measured that a 58,928-
 # token prefill dies on both boxes when the slot pool is 262,144 (4x what it needs) and
-# succeeds when `-c` matches the prompt. The tiers below keep the pool <= 524,288 while
-# giving each request the context it actually asked for.
+# succeeds when `-c` matches the prompt. So the pool is `slots x ctx_per_slot`, one slot
+# holds one request, and `slot_plan` only spends more slots when the caller asks for them.
 #
 # C (ADR-0027): four 256K slots fit only with FA on. Measured on host-a, 2026-12-08:
 #   * f16 + `-fa off` did NOT start -- the KV pool allocated (GTT climbed to 111.88 GB)
@@ -92,13 +92,21 @@ class SlotPlan:
 #   * q8_0 + `-fa on` started too (86.05 GB) but is not offered: it costs 0.63x decode
 #     (ADR-0026) and this tier already fits without it.
 # The 4x256K tier therefore changes the sampled ids (FA), which is why it sits behind
-# --allow-output-change; the default plan for 262,144 tokens stays 2 slots.
+# --allow-output-change.
+#
+# These are shapes that were run, not a grid: 2 x 64K and 2 x 128K were never measured, so
+# they are not listed and a caller asking for 2 slots at 128K gets the measured 2 x 256K
+# tier rather than a guessed one. The lowest tier is 64K, so a small request still gets a
+# 65,536-token pool -- finer than that would need a new measurement.
 SLOT_PLANS: List[SlotPlan] = [
+    SlotPlan(1, 65_536),
+    SlotPlan(1, 131_072),
+    SlotPlan(1, 262_144),
+    SlotPlan(1, 524_288, rope=True, fa="on"),
+    SlotPlan(2, 262_144),
     SlotPlan(4, 65_536),
     SlotPlan(4, 131_072),
     SlotPlan(4, 262_144, fa="on"),
-    SlotPlan(2, 262_144),
-    SlotPlan(1, 524_288, rope=True, fa="on"),
 ]
 
 # 512K: refused while `-fa off` (S3 A4: SIGKILLed while allocating), accepted with
@@ -108,25 +116,34 @@ SLOT_PLANS: List[SlotPlan] = [
 SLOT_REFUSALS: List[Tuple[SlotPlan, str]] = []
 
 
-def _first_fitting(ctx: int, allow_output_change: bool) -> Optional[SlotPlan]:
-    for p in SLOT_PLANS:
-        if p.ctx_per_slot >= ctx and (allow_output_change or not p.changes_output()):
-            return p
-    return None
+def _pool(p: SlotPlan) -> int:
+    """Tokens of KV the plan allocates: what the box has to pay for."""
+    return p.slots * p.ctx_per_slot
 
 
-def slot_plan(ctx: int, allow_output_change: bool = False) -> Optional[SlotPlan]:
-    """The most concurrent plan that still fits `ctx` per request.
+def _best_fitting(ctx: int, allow_output_change: bool,
+                  slots: Optional[int]) -> Optional[SlotPlan]:
+    limit = 1 if slots is None else slots
+    fitting = [p for p in SLOT_PLANS if p.ctx_per_slot >= ctx and p.slots <= limit]
+    if not fitting:
+        return None
+    keeping_ids = [p for p in fitting if allow_output_change or not p.changes_output()]
+    return min(keeping_ids or fitting, key=lambda p: (-p.slots, _pool(p)))
 
-    Prefers a plan that leaves the sampled ids alone; only when nothing id-preserving
-    fits does it hand back an output-changing one (the 512K tier), and the caller is
-    expected to refuse it unless it was asked for explicitly. C1 measured that the
-    4 x 256K tier does not start without FA, so that tier is output-changing too.
+
+def slot_plan(ctx: int, allow_output_change: bool = False,
+              slots: Optional[int] = None) -> Optional[SlotPlan]:
+    """The plan that holds `ctx` per request in the smallest measured pool.
+
+    `slots` is how many slots the caller wants to run at once. Omit it and the pool is
+    sized to the one request (`slots=1`), which is what ADR-0025 §3 asks for; a request of
+    235,885 tokens therefore gets 1 x 256K (pool 262,144) and not 2 x 256K (524,288).
+    Among the plans that hold `ctx` within `slots`, more slots wins, then the smaller
+    pool. A plan that leaves the sampled ids alone is preferred; an output-changing one
+    comes back only when nothing id-preserving fits (512K's RoPE, and 4 x 256K, which does
+    not start without FA), and the caller is expected to refuse it unless it was asked for.
     """
-    plan = _first_fitting(ctx, allow_output_change)
-    if plan is None and not allow_output_change:
-        plan = _first_fitting(ctx, True)
-    return plan
+    return _best_fitting(ctx, allow_output_change, slots)
 
 
 def slot_refusal(ctx: int) -> Optional[str]:

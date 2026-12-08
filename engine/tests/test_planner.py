@@ -52,6 +52,14 @@ class PlannerTest(unittest.TestCase):
             rc = plan_run.main(["--ctx", "131072"])
         self.assertEqual(rc, 0)
         self.assertTrue(buf.getvalue().startswith(
+            "-np 1 --kv-unified-per-slot 131072 -b 2048 -ub 512 -fa off -lm mmap"))
+
+    def test_cli_honours_explicit_slots(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = plan_run.main(["--ctx", "131072", "--slots", "4"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(buf.getvalue().startswith(
             "-np 4 --kv-unified-per-slot 131072 -b 2048 -ub 512 -fa off -lm mmap"))
 
     def test_cli_json_reports_refusals(self):
@@ -68,12 +76,31 @@ class PlannerTest(unittest.TestCase):
             self.assertEqual(plan_run.main(["--ctx", "300000"]), 2)
 
     # -- S3: slot plans ----------------------------------------------------
-    def test_slot_plans_maximise_concurrency(self):
-        self.assertEqual(planner.slot_plan(131_072).slots, 4)
-        self.assertEqual(planner.slot_plan(262_144).slots, 2)
-        self.assertEqual(planner.slot_plan(8_192).slots, 4)
-        # the pool follows the request: 64K asks for 4x64K, not 4x128K
+    def test_slot_plan_sizes_the_pool_to_the_request(self):
+        # no `slots=` means one request, one slot (ADR-0025 §3); concurrency is opt-in
+        self.assertEqual(planner.slot_plan(131_072).slots, 1)
+        self.assertEqual(planner.slot_plan(262_144).slots, 1)
+        self.assertEqual(planner.slot_plan(8_192).slots, 1)
+        # the pool follows the request: 64K asks for 1x64K, not 4x128K
         self.assertEqual(planner.slot_plan(65_536).ctx_per_slot, 65_536)
+
+    def test_slot_plan_maximises_concurrency_when_asked(self):
+        self.assertEqual(planner.slot_plan(131_072, slots=4).slots, 4)
+        self.assertEqual(planner.slot_plan(8_192, slots=4).slots, 4)
+        self.assertEqual(planner.slot_plan(262_144, slots=4).slots, 2)   # 4x256K needs FA
+        self.assertEqual(planner.slot_plan(65_536, slots=4).ctx_per_slot, 65_536)
+
+    def test_235k_request_gets_one_slot_not_two(self):
+        # B-planner: the pool is the request, 262,144 for 235,885 tokens, not 2.2x that
+        plan = planner.slot_plan(235_885)
+        self.assertEqual((plan.slots, plan.ctx_per_slot), (1, 262_144))
+        self.assertFalse(plan.changes_output())
+        self.assertEqual(planner.slot_plan(235_885, slots=2).slots, 2)
+
+    def test_an_impossible_slot_count_falls_back_instead_of_raising(self):
+        # 99 slots is not in the table: take the most it can give, do not invent a tier
+        self.assertEqual(planner.slot_plan(131_072, slots=99).slots, 4)
+        self.assertEqual(planner.slot_plan(300_000, slots=4).slots, 1)   # only 512K fits
 
     def test_512k_needs_flash_attention_and_says_so(self):
         plan = planner.slot_plan(300_000)
@@ -88,7 +115,7 @@ class PlannerTest(unittest.TestCase):
 
     def test_slot_plan_flags_use_kv_unified_per_slot(self):
         self.assertEqual(planner.slot_plan(262_144).flags(),
-                         ["-np", "2", "--kv-unified-per-slot", "262144"])
+                         ["-np", "1", "--kv-unified-per-slot", "262144"])
 
     def test_cli_refuses_512k_without_the_output_change_flag(self):
         err = io.StringIO()
@@ -108,16 +135,19 @@ class PlannerTest(unittest.TestCase):
         self.assertEqual(out.splitlines()[0].count("-fa "), 1)   # slot plan owns it
 
     # -- C: four 256K slots (ADR-0027) -------------------------------------
-    def test_four_slots_at_256k_are_behind_the_output_change_flag(self):
-        self.assertEqual(planner.slot_plan(262_144).slots, 2)          # default stays
-        plan = planner.slot_plan(262_144, allow_output_change=True)
+    def test_four_slots_at_256k_are_behind_both_flags(self):
+        # ids and concurrency are separate knobs: --allow-output-change permits FA,
+        # --slots 4 is what asks for four of them
+        self.assertEqual(planner.slot_plan(262_144).slots, 1)          # default: one request
+        self.assertEqual(planner.slot_plan(262_144, allow_output_change=True).slots, 1)
+        plan = planner.slot_plan(262_144, allow_output_change=True, slots=4)
         self.assertEqual(plan.slots, 4)
         self.assertEqual(plan.ctx_per_slot, 262_144)
         self.assertEqual(plan.fa, "on")
         self.assertTrue(plan.changes_output())
 
     def test_four_slots_at_256k_flags(self):
-        plan = planner.slot_plan(262_144, allow_output_change=True)
+        plan = planner.slot_plan(262_144, allow_output_change=True, slots=4)
         self.assertEqual(plan.flags(),
                          ["-np", "4", "--kv-unified-per-slot", "262144", "-fa", "on"])
 
@@ -130,18 +160,19 @@ class PlannerTest(unittest.TestCase):
         self.assertEqual(planner.slot_plan(65_536, allow_output_change=True).ctx_per_slot,
                          65_536)
 
-    def test_cli_keeps_two_slots_without_the_flag(self):
+    def test_cli_sizes_the_pool_to_the_request(self):
         buf = io.StringIO()
         with redirect_stdout(buf):
             rc = plan_run.main(["--ctx", "262144", "--json"])
         self.assertEqual(rc, 0)
         payload = json.loads(buf.getvalue())
-        self.assertEqual((payload["slots"], payload["output_identical"]), (2, True))
+        self.assertEqual((payload["slots"], payload["output_identical"]), (1, True))
 
-    def test_cli_offers_four_slots_with_the_flag(self):
+    def test_cli_offers_four_slots_with_both_flags(self):
         buf = io.StringIO()
         with redirect_stdout(buf):
-            rc = plan_run.main(["--ctx", "262144", "--allow-output-change", "--json"])
+            rc = plan_run.main(["--ctx", "262144", "--slots", "4",
+                                "--allow-output-change", "--json"])
         self.assertEqual(rc, 0)
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload["slots"], 4)

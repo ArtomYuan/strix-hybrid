@@ -42,9 +42,9 @@ Revisit trigger
 | [0022](0022-serving-router-kvdisk.md) | S1 serving layer: two-replica router with document affinity and a document-keyed KV cache on disk | proposed |
 | [0023](0023-s2-config-sweep.md) | S2 config sweep: batch, load mode and FA measured at 8k and 128k; FA is faster but changes ids | accepted |
 | [0024](0024-serving-slots-and-256k.md) | S3 slots: two 256K slots per box work, 512K does not start, slots buy capacity rather than throughput | accepted |
-| [0025](0025-crossbox-fastlane-and-512k.md) | S4: cross-box fast lane (0.060 s vs 43.3 s), 512K starts with FA, and slot pools sized to the request | accepted |
+| [0025](0025-crossbox-fastlane-and-512k.md) | S4: cross-box fast lane (0.060 s vs 43.3 s), 512K starts with FA, and slot pools sized to the request (finished in code 2026-12-08: one request, one slot) | accepted |
 | [0026](0026-q-line-quality.md) | Q line: the five-level retrieval verdict for `-fa on` and KV q8_0 on one build, with a same-build baseline | accepted |
-| [0027](0027-four-slots-at-256k.md) | C line: four 256K slots fit only with FA on (f16 without it dies allocating the pp compute buffer), so the tier sits behind `--allow-output-change` | accepted |
+| [0027](0027-four-slots-at-256k.md) | C line: four 256K slots fit only with FA on (f16 without it dies allocating the pp compute buffer), so the tier sits behind `--slots 4 --allow-output-change` | accepted |
 
 **Reading order for the first version of the engine:** 0009 → 0010 → 0011 → 0012 → 0013, then 0014 for why
 the history looks the way it does; 0015–0017 are the E3-era records (trace protocol, base/quant re-review,
