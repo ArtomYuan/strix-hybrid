@@ -15,9 +15,10 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from engine.cli import plan_run
 from engine.cli import serve as serve_cli
 from engine.serve.kvstore import Fingerprint, KvDiskStore
 from engine.serve.router import Router
@@ -455,6 +456,82 @@ class PlanSeamTest(unittest.TestCase):
             rc = serve_cli.main(["--config", path])
         self.assertEqual(rc, 2)              # refuses, and never binds a port
         self.assertIn("plan mismatch", err.getvalue())
+
+    # -- the writer half: plan_run --serve-config (ADR-0028 appendix) ---------
+    def base_file(self, url="http://127.0.0.1:28471", upstreams=1):
+        ups = [{"name": "host-%d" % i, "url": url if i == 0 else "http://127.0.0.1:%d" % (28472 + i),
+                "slots": 2} for i in range(upstreams)]
+        cfg = {"listen": {"host": "127.0.0.1", "port": 28473},
+               "fingerprint": {"model_sha256": "m" * 64, "build_id": "b1-79c69f4",
+                               "ctx": 262144, "kv_type": "f16"},
+               "cache": {}, "upstreams": ups}
+        d = tempfile.mkdtemp(prefix="base-")
+        path = os.path.join(d, "serve.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh)
+        return path, d
+
+    def write_plan(self, base, out, *args):
+        with redirect_stdout(io.StringIO()):
+            return plan_run.main(list(args) + ["--base", base, "--serve-config", out])
+
+    def test_serve_config_carries_the_plan_and_drops_the_bare_slots(self):
+        base, d = self.base_file(upstreams=2)
+        out = os.path.join(d, "out.json")
+        rc = self.write_plan(base, out, "--ctx", "262144", "--slots", "4",
+                             "--allow-output-change")
+        self.assertEqual(rc, 0)
+        with open(out, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        want = {"slots": 4, "ctx_per_slot": 262144, "fa": "on"}
+        for u in cfg["upstreams"]:
+            self.assertNotIn("slots", u)
+            self.assertEqual(u["plan"], want)
+        # the writer's output is exactly what the reader reads
+        r = serve_cli.build_router(cfg)
+        self.assertEqual([u.slots for u in r.upstreams], [4, 4])
+        self.assertEqual([u.plan for u in r.upstreams], [want, want])
+
+    def test_written_config_passes_the_startup_check_when_the_backend_agrees(self):
+        f = self.fake(total_slots=1, n_ctx=262144)
+        base, d = self.base_file(url=f.url)
+        out = os.path.join(d, "out.json")
+        self.assertEqual(self.write_plan(base, out, "--ctx", "235885"), 0)
+        with open(out, encoding="utf-8") as fh:
+            r = serve_cli.build_router(json.load(fh))
+        self.assertEqual(serve_cli.check_plans(r), ([], []))
+
+    def test_written_config_is_refused_when_the_backend_disagrees(self):
+        f = self.fake(total_slots=2, n_ctx=131072)
+        base, d = self.base_file(url=f.url)
+        out = os.path.join(d, "out.json")
+        self.assertEqual(self.write_plan(base, out, "--ctx", "262144", "--slots", "4",
+                                         "--allow-output-change"), 0)
+        with open(out, encoding="utf-8") as fh:
+            r = serve_cli.build_router(json.load(fh))
+        mismatches, unreachable = serve_cli.check_plans(r)
+        self.assertEqual(unreachable, [])
+        self.assertEqual(len(mismatches), 2)
+
+    def test_rope_plan_is_never_written(self):
+        base, d = self.base_file()
+        out = os.path.join(d, "out.json")
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            rc = plan_run.main(["--ctx", "300000", "--allow-output-change",
+                                "--base", base, "--serve-config", out])
+        self.assertEqual(rc, 2)
+        self.assertIn("RoPE", err.getvalue())
+        self.assertFalse(os.path.exists(out))
+
+    def test_base_and_serve_config_must_come_together(self):
+        base, d = self.base_file()
+        out = os.path.join(d, "out.json")
+        with self.assertRaises(SystemExit):
+            plan_run.main(["--ctx", "131072", "--serve-config", out])
+        with self.assertRaises(SystemExit):
+            plan_run.main(["--ctx", "131072", "--base", base])
+        self.assertFalse(os.path.exists(out))
 
 if __name__ == "__main__":
     unittest.main()

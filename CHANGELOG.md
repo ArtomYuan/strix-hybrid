@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+- **计划直接写成部署配置（2026-12-08）——`plan_run --serve-config`，抄错这件事消失。** ADR-0028 让 router
+  能在启动时**核对**计划，但计划仍要有人手抄进 `serve.json`，核对拦住的是抄错、不是抄。现在
+  `plan_run --ctx 262144 --slots 4 --allow-output-change --base serve.json --serve-config out.json`
+  直接把档位写成每个上游的 `plan: {slots, ctx_per_slot, fa}` 并去掉裸 `slots`（一个来源），产出恰好是
+  `serve.py` 启动时会核对的那份数据。`--base` 与 `--serve-config` 成对出现，必需 base 是因为 fingerprint
+  （模型 sha、构建 id、ctx、KV 类型）属于部署数据。两条拒绝：**RoPE 档一律不写**（plan 表达不了
+  `--rope-scale`，而 `check_plans` 只看 `total_slots` 与 `n_ctx`，会把没开 RoPE 的后端当成合规——核对器
+  看不见的，生成器必须自己拒）；`planner.problems()` 非空时不写。ADR-0028 追加节；纯代码 + 文档，无新测量。
+
 - **文档欠账清偿（2026-12-08）——三个 ADR 转 accepted，部署口径补上「每箱几槽」。** ADR-0021（E5-1 负结果）、
   ADR-0022（S1，六条判据全过，并已追加长上下文与缓存账目）、ADR-0028（计划驱动部署，随 PR #45 合入）三份的
   状态行仍写着 `proposed`，与库内实际不符——按「合并后转 accepted 跟在下一次 PR」这条规矩，本次一并转

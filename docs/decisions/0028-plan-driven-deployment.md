@@ -67,3 +67,43 @@ R4（`e3/router4/`）刚把 4 槽 × 256K 经 router 跑通，说明「部署形
 - 需要一份 plan 池（同一台机按请求形状换档）时：现在的模型是"一个后端一份计划"，多计划要重新设计
   上游选择，不能靠这个检查兜。
 - `llama-server` 的 `/props` 开始报 FA 时：把 `fa` 加进核对，并去掉 §Not claimed 的第一条。
+
+## 生成器与核对器同源（2026-12-08）
+
+上面那条 Decision 让 router 能**核对**计划，但计划还得有人手抄进 `serve.json`——核对拦住的是抄错，
+不是抄这件事。这一节补上写的一侧：
+
+```
+plan_run --ctx 262144 --slots 4 --allow-output-change --base serve.json --serve-config out.json
+```
+
+`--base` 与 `--serve-config` 成对出现，缺一个是用法错误。必需 base，因为 fingerprint（模型 sha、构建 id、
+ctx、KV 类型）是部署数据——规划器不该编一个模型哈希出来。
+
+产出 = base 的副本，每个上游加 `plan: {slots, ctx_per_slot, fa}` 并**去掉裸 `slots`**：一个来源，
+不是两个。所有上游拿同一份计划，因为它们是副本。
+
+两条拒绝：
+
+1. **RoPE 一律拒绝**。`serve.json` 的 plan 只有 `slots` / `ctx_per_slot` / `fa`，而 512K 还要
+   `--rope-scale`；`check_plans` 只看 `total_slots` 与 `n_ctx`，会把一个**没开 RoPE 的后端**当成合规。
+   核对器看不见的东西，生成器必须自己拒绝——即使给了 `--allow-output-change`（那只是允许改 id，
+   不是允许丢 flag）。
+2. `planner.problems()` 非空时不写（例如 ctx 超过模型上限而没开 RoPE）。
+
+**Consequences**
+
+- 部署配置变成 `plan_run` 的输出，`serve.json` 里的 plan 与启动核对读的是同一份数据。
+- 「抄错」这个错误类别消失：不是被拦住了，是没有可抄的东西。
+- 代价：`--base` 得先手写一份（或从既有部署拿一份）——fingerprint、listen、cache 仍要人提供。
+
+**Not claimed**
+
+- 不核对 `fa`（`/props` 不报它），也不核对后端实际加载的模型字节。
+- 不生成后端的启动命令：flags 仍然靠 `plan_run` 打印，人拿去过一遍。
+- 不改变「先起后端、再起 router」的顺序——带 plan 时 router 启动会读 `/props`，后端没起就只是警告。
+
+**Revisit trigger**
+
+- `llama-server` 的 `/props` 开始报 RoPE / FA 时：把这两项做成可表达、可核对，并去掉上面第一条拒绝。
+
