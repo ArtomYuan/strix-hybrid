@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+- **C 线容量（2026-12-08）：4 槽 × 256K 只有 FA 生效才装得下。** 三条 fit 腿在 host-a 上各测一遍
+  （`-np 4 --kv-unified-per-slot 262144`，KV 池 1,048,576 token，天花板 128.85 GB）：f16 + `-fa off`
+  **起不来**——KV 池装进去了，2 min 18 s 时 13,817.34 MiB 的 pp compute buffer `cudaMalloc failed`；
+  f16 + `-fa on` **起得来**，4 条并发 6,413 token 请求全完成、GTT 峰值 **98.96 GB**；KV q8_0 + `-fa on`
+  86.05 GB 也能跑，但**不引入**（多省 13 GB、decode 少 37%，而 f16+FA 已经够）。`planner` 增一档
+  `4 × 256K`（带 `-fa on`），挂在 `--allow-output-change` 之后；262,144 的默认档仍是 2 槽。
+  [ADR-0027](docs/decisions/0027-four-slots-at-256k.md)，证据 `e3/c-line/`；顺带把 ADR-0026 的状态转 accepted。
 - **Q 线质量判据（2026-12-08）：`-fa on` 与 KV q8_0 在 262k 五档检索上都掉不了档。** 判据沿用 L6/ADR-0019
   的五档检索（235.9k token 语料，与 L6 逐档同 sha），在同一构建（`b1-79c69f4`）上补两个臂：Q0 f16+`-fa off`
   基线、Q1 f16+`-fa on`、Q2 KV q8_0+`-fa on`，15 腿全部 rc=0。三臂都是 **H1/H2/H4/H5 PASS、H3 FAIL**，

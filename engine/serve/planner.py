@@ -84,9 +84,19 @@ class SlotPlan:
 # token prefill dies on both boxes when the slot pool is 262,144 (4x what it needs) and
 # succeeds when `-c` matches the prompt. The tiers below keep the pool <= 524,288 while
 # giving each request the context it actually asked for.
+#
+# C (ADR-0027): four 256K slots fit only with FA on. Measured on host-a, 2026-12-08:
+#   * f16 + `-fa off` did NOT start -- the KV pool allocated (GTT climbed to 111.88 GB)
+#     and then the 13.5 GiB pp compute buffer failed: "cudaMalloc failed: out of memory".
+#   * f16 + `-fa on` started, served four concurrent requests, GTT peak 98.96 GB.
+#   * q8_0 + `-fa on` started too (86.05 GB) but is not offered: it costs 0.63x decode
+#     (ADR-0026) and this tier already fits without it.
+# The 4x256K tier therefore changes the sampled ids (FA), which is why it sits behind
+# --allow-output-change; the default plan for 262,144 tokens stays 2 slots.
 SLOT_PLANS: List[SlotPlan] = [
     SlotPlan(4, 65_536),
     SlotPlan(4, 131_072),
+    SlotPlan(4, 262_144, fa="on"),
     SlotPlan(2, 262_144),
     SlotPlan(1, 524_288, rope=True, fa="on"),
 ]
@@ -98,12 +108,25 @@ SLOT_PLANS: List[SlotPlan] = [
 SLOT_REFUSALS: List[Tuple[SlotPlan, str]] = []
 
 
-def slot_plan(ctx: int) -> Optional[SlotPlan]:
-    """The most concurrent plan that still fits `ctx` per request."""
+def _first_fitting(ctx: int, allow_output_change: bool) -> Optional[SlotPlan]:
     for p in SLOT_PLANS:
-        if p.ctx_per_slot >= ctx:
+        if p.ctx_per_slot >= ctx and (allow_output_change or not p.changes_output()):
             return p
     return None
+
+
+def slot_plan(ctx: int, allow_output_change: bool = False) -> Optional[SlotPlan]:
+    """The most concurrent plan that still fits `ctx` per request.
+
+    Prefers a plan that leaves the sampled ids alone; only when nothing id-preserving
+    fits does it hand back an output-changing one (the 512K tier), and the caller is
+    expected to refuse it unless it was asked for explicitly. C1 measured that the
+    4 x 256K tier does not start without FA, so that tier is output-changing too.
+    """
+    plan = _first_fitting(ctx, allow_output_change)
+    if plan is None and not allow_output_change:
+        plan = _first_fitting(ctx, True)
+    return plan
 
 
 def slot_refusal(ctx: int) -> Optional[str]:

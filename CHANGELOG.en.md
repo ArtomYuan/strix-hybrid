@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+- **C-line capacity (2026-12-08): four 256K slots fit only with FA on.** Three fit legs on host-a
+  (`-np 4 --kv-unified-per-slot 262144`, a 1,048,576-token KV pool against a 128.85 GB ceiling):
+  f16 + `-fa off` **does not start** -- the KV pool allocates, then at 2 min 18 s the 13,817.34 MiB pp
+  compute buffer fails with `cudaMalloc failed`; f16 + `-fa on` **starts** and serves four concurrent
+  6,413-token requests with a GTT peak of **98.96 GB**; KV q8_0 + `-fa on` also runs at 86.05 GB but is
+  **not adopted** (13 GB saved for 37% less decode, and f16+FA already fits). The planner gains a
+  `4 x 256K` tier (with `-fa on`) behind `--allow-output-change`; the default tier for 262,144 stays at
+  two slots. [ADR-0027](docs/decisions/0027-four-slots-at-256k.md), evidence in `e3/c-line/`; ADR-0026
+  status flipped to accepted in the same change.
 - **Q-line quality criterion (2026-12-08): neither `-fa on` nor KV q8_0 loses a level at 262k.**
   The criterion reuses the L6/ADR-0019 five-level retrieval set (235.9k-token corpus, byte-identical sha per
   level) and adds two arms on one build (`b1-79c69f4`): Q0 f16+`-fa off` as the baseline, Q1 f16+`-fa on`,

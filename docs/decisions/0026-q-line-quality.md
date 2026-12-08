@@ -1,7 +1,7 @@
 # ADR-0026 — Q 线：`-fa on` 与 KV q8_0 在 262k 检索上的质量
 
 **Date:** 2026-12-08
-**Status:** proposed（判据写于起腿之前，见 `e3/q-line/preregistration.md`；结果见 §实测）
+**Status:** accepted（PR #41 已合并；判据写于起腿之前，见 `e3/q-line/preregistration.md`，结果见 §实测）
 
 ## Context
 
