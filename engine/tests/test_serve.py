@@ -248,6 +248,34 @@ class ServeTest(unittest.TestCase):
         self.assertLessEqual(store.total_bytes(), 2048)
         self.assertFalse(os.path.exists(store.path(removed[0])))
 
+    def test_remote_node_refuses_a_save_past_its_budget(self):
+        # 7.61 GB is one 256K slot (e3/kvcache256). A remote node cannot delete files, so a
+        # save it cannot reclaim must be refused rather than left on the disk unreferenced.
+        f = self.fake()
+        r = self.router([f], budget=1024, local=False)
+        resp = r.handle_completion({"prompt": "x"}, doc_id="doc-1")
+        self.assertFalse(resp["engine_cache"]["saved"])
+        self.assertIn("remote node cannot evict", resp["engine_cache"]["save_refused"])
+        self.assertNotIn("save", f.actions())
+        self.assertEqual(r.stats()["cache"]["n0"]["entries"], 0)
+
+    def test_remote_node_still_saves_when_it_fits(self):
+        f = self.fake()
+        r = self.router([f], budget=1 << 30, local=False)
+        resp = r.handle_completion({"prompt": "x"}, doc_id="doc-1")
+        self.assertTrue(resp["engine_cache"]["saved"])
+        self.assertIn("save", f.actions())
+
+    def test_remote_evict_keeps_the_record_instead_of_orphaning_the_file(self):
+        store = KvDiskStore("n0", self.saves, self.state, budget_bytes=1024, local=False)
+        for doc in ("d1", "d2"):
+            key = store.key(FP, doc)
+            store.remember(key, store.filename(key), doc, FP, n_tokens=4096)
+        self.assertTrue(store.over_budget())
+        self.assertEqual(store.evict(), [])              # nothing can be freed remotely
+        self.assertEqual(store.stats()["entries"], 2)   # and the index still knows them
+        self.assertTrue(store.stats()["over_budget"])
+
     def test_stats_report_each_node(self):
         f = self.fake()
         r = self.router([f])
