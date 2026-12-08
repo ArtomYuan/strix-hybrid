@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+- **The plan now writes the deployment config (2026-12-08): `plan_run --serve-config`, and transcription
+  errors have nothing left to transcribe.** ADR-0028 lets the router *verify* a plan at startup, but the
+  plan still had to be copied into `serve.json` by hand -- verification caught a typo, it did not remove the
+  typing. `plan_run --ctx 262144 --slots 4 --allow-output-change --base serve.json --serve-config out.json`
+  now writes the tier into every upstream's `plan: {slots, ctx_per_slot, fa}`, drops the bare `slots` (one
+  source, not two), and the result is exactly what `serve.py` checks at startup. `--base` and
+  `--serve-config` come as a pair; the base is required because the fingerprint (model sha, build id, ctx,
+  KV type) is deployment data. Two refusals: **a RoPE plan is never written** (serve.json cannot carry
+  `--rope-scale`, and `check_plans` only looks at `total_slots` and `n_ctx`, so it would wave an un-RoPE'd
+  backend through -- what the verifier cannot see, the generator must refuse itself), and nothing is
+  written when `planner.problems()` is non-empty. Appendix added to ADR-0028; code and docs only, no new
+  measurements.
+
 - **Documentation debt paid (2026-12-08): three ADRs turn accepted, and the deployment guidance gains the
   "how many slots per box" paragraph.** ADR-0021 (E5-1 negative result), ADR-0022 (S1: six criteria all
   passed, plus the appended long-context and cache accounting) and ADR-0028 (plan-driven deployment,
