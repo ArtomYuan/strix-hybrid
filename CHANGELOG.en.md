@@ -4,6 +4,23 @@
 
 ## [Unreleased]
 
+- **The streaming measurements, and the status board closed out (2026-12-09): one criterion failed first, and the
+  cause was a beat that skipped a cycle.** Through the router, a 235K request: TTFT **1148.5 s** against the
+  backend's own `prompt_ms` of 1,148,422 = **1.0001** (the TTFT *is* the prefill time; a client cannot receive an
+  earlier byte). 2/4/8 concurrent streams against a direct connection: **0.9954 / 1.0002 / 1.0093**, N/N complete
+  every time. A hang-up mid-prefill brings the slot back in **8.2 s**. The largest gap between frames during the
+  prefill was first measured at **9.884 s** against a <=6 s criterion -- not jitter: the beat thread woke, found
+  itself a few milliseconds early and `continue`d, which dropped a whole tick and made the next one wait a full
+  interval. At a 15 s setting that is 30 s of silence, which is exactly where a client that counts to 30 gives up.
+  Waiting for "the moment `_last + every`" instead re-measured at **5.0 s**; the old number is kept in the findings
+  rather than overwritten. Two more things recorded: the backend pings on its own every 30 s with a bare `:`
+  comment, so the 5 s beat *tightens* the deadline rather than filling a gap; and `-t` (CPU threads) is a
+  **negative** at 31,933 tokens (default 16 / `-t 8` / `-t 32` prefill 511.83 / 506.03 / 505.00 t/s, GTT identical
+  byte for byte), the same class as "batching is not a lever". ROADMAP gains three rows and its "next safe action"
+  moves from "two things remain" to "three things that all need a criterion first"; `engine/README` gains
+  "streaming and overload" and "`-t` is not a lever", and its "next steps" section is rewritten. Evidence in
+  `e3/stream/`, `e3/stream2/`, `e3/cputhreads/`.
+
 - **Overload now has a definite answer (2026-12-09): the queue has a limit, the wait has a timeout, and
   a request that cannot be served gets 503 with `Retry-After`.** `SlotPool.acquire` had **no timeout**: the
   N+1-th request simply queued, the client's own timeout fired first, and the server kept holding a
