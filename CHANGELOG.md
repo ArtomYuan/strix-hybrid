@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+- **流式转发（2026-12-09）——客户端第一次能拿到 TTFT，长预填期间每 5 秒有帧，断开能停住后端。** ADR-0029。
+  之前 router 只会把后端响应整段 `read()` 完再吐一个 JSON：一条 235K 的请求要空等 19.2 分钟，而桌面 webview
+  在 60 秒静默后已经把请求判死——**后端给出答案时客户端早就不在了**。现在 `stream: true` 的请求原样透传
+  SSE，`data:` 行只旁路解析记账；响应无 `Content-Length`、不用 chunked、`Connection: close` 定界；预填期间
+  每 5 秒一帧 `: beat` 注释。探测（`e3/stream/probe-findings.md`）先修正了两个假设：这个构建的 `/completion`
+  **不发 `data: [DONE]`**，末帧是 `{"stop": true, ..., "timings": {...}}`；`timings` 拿得到。取消是这一格的
+  真正难点，三处都错过：关闭下游连接**不会**停住后端（直连实测 `resp.close()` 后端继续算，`shutdown(2)`
+  3.3 s 才停）；静默期没有东西可写，只有心跳会撞上死连接，所以「心跳失败」必须是一个动作而非一行日志；
+  abort 之后的异常先后遇到 `BrokenPipeError` / `ConnectionAbortedError` 与 `AttributeError`，记账现在统一在
+  `finally` 里看 `stream.aborted`，不依赖哪条例外先到。实测：短请求 TTFT 0.173 s；31,933 token TTFT 62.08 s、
+  其间 13 帧心跳；取消 10.05 s 停住（beat 5 s × 2 + 后端反应 3.3 s）。顺带发现后端自己每 30 s 发一个裸 `:`
+  注释——5 s 心跳是把 60 s 那条客户端线**收紧**，不是补一个后端缺失的功能。每请求一行 JSON 落 stderr，
+  `/stats` 增加 `counters`。证据 `e3/stream/`；ADR-0029 同时记下运行时边界（这一层什么时候才该换语言，
+  判据是并发连接数与路由开销，两条都没到）。
+
 - **计划直接写成部署配置（2026-12-08）——`plan_run --serve-config`，抄错这件事消失。** ADR-0028 让 router
   能在启动时**核对**计划，但计划仍要有人手抄进 `serve.json`，核对拦住的是抄错、不是抄。现在
   `plan_run --ctx 262144 --slots 4 --allow-output-change --base serve.json --serve-config out.json`
