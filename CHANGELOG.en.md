@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+- **B line: the 235K dual-box retest (2026-12-08) -- S4's downgraded criterion is met.** One 235,885-token
+  request on each box, sent at the same time: host-a **1286.8 s = 1.020x** and host-b **1224.4 s = 0.971x**
+  against a same-instrument single-box baseline (1261.3 s), with GTT peaking at **73.73 GB** on all three
+  legs (ceiling 128.85 GB) => the "each box <= 1.15x" criterion **passes**, and the two boxes do not slow
+  each other down. One precondition has to travel with the result: **`-fa on` is required** -- with `-fa off`
+  three attempts were all killed by the kernel's global OOM killer (`llama-server` finished the prefill and
+  died producing the first token, peak 108.92 GB; `llama-cli` was killed at 571.9 s, peak 111.05 GB) against
+  122.9 GB of managed memory and `Swap: 0`, while the same `-fa on` leg needs only 73.73 GB.
+  [ADR-0025](docs/decisions/0025-crossbox-fastlane-and-512k.md) gains an appended section, evidence in
+  `e3/b-line/`; ADR-0027's status flips to accepted in the same change.
+
 - **C-line capacity (2026-12-08): four 256K slots fit only with FA on.** Three fit legs on host-a
   (`-np 4 --kv-unified-per-slot 262144`, a 1,048,576-token KV pool against a 128.85 GB ceiling):
   f16 + `-fa off` **does not start** -- the KV pool allocates, then at 2 min 18 s the 13,817.34 MiB pp
