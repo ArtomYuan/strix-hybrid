@@ -1,7 +1,7 @@
 # ADR-0028 — 部署配置由计划驱动，启动时向后端核对
 
 **Date:** 2026-12-08
-**Status:** proposed
+**Status:** accepted（随 PR #45 合入，2026-12-08 补转正）
 
 ## Context
 
