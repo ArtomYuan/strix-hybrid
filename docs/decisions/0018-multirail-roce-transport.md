@@ -3581,3 +3581,12 @@ patched sources identical on both ends (`llama-graph.cpp f2d27d7f`, `llama-conte
 `r50-build-{A,B}.txt`, `r50-libs-fold.txt`, `r50-gpu-{A,B}.txt`, `r50-gpu-{A,B}-leg{1,2,3}.{ids,logits}`,
 `r50-run-*.txt`; scripts `e3/scripts/r50_drive.py`, `r50_push.py`, `r50_gpu.sh`, `r50_fold.py`,
 `r50_rel.py`, `r50_commit.py`. Not pushed; no speed line re-opened; no frozen item touched.
+
+
+## 勘误（2026-12-01）— G12 的前置条件
+
+本文 §4 写着 "G12 still waits on a human answer about whether a sixth shard exists (five shards carry
+1042 of the declared 1043 tensors, and the publication-side manifest lists five)"。**这句不成立**：
+第 6 片以 engram 表的形式发布，文件自身声明 `split.no=5`，三份清单各有 7 项且包含它；
+按分片后缀命名后 6/6 在盘、张量合计 1043、加载通过（`size=265,815,340,768`、`params=748,494,643,824`）。
+G12 的卡点不是片源，而是整集 247.57 GiB 对 124 GiB 单机。详见 ADR-0017 勘误。

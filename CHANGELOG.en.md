@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+- **Erratum (a 2026-12-01 conclusion, recorded here on 2026-12-09): GSQ-RCO's sixth shard was never missing, it is a
+  naming mismatch.** Older entries in this file, ADR-0016/0017/0018 and `engine/README.md` all recorded "neither machine
+  has that shard", "the three manifests list only five entries" and "the arithmetic does not close (1042 against a declared
+  1043)". None of the three holds: the shard ships as the engram table (the file itself declares `split.no=5`,
+  `split.count=6`, `split.tensors.count=1043`, `n_tensors=1`), `SHA256SUMS`/`sizes.expected`/`verify.log` **each list seven
+  entries and include it** (sha256 `3dac4c54…`, 110,595,290,816 B, `OK`), and once it carries the `-00006-of-00006` suffix
+  the set is **6/6 on disk with 1043 tensors == the declared 1043**, and llama.cpp loads it with `vocab_only`
+  (`size=265,815,340,768`, `params=748,494,643,824`). The only reason it was skipped is that **its filename carries no shard
+  suffix**, so pattern-based discovery passed over it. What still holds: the whole set is 265.8 GB (247.57 GiB) and does not
+  fit one 124 GiB box, so G12's blocker moves from "no shard source" to "does not fit a single machine". Published sections
+  are not rewritten; the correction lives in dated addenda at the end of ADR-0016/0017/0018, and the GSQ-RCO row and
+  footnote ② in `engine/README.md` are corrected in place. The conclusion was written on 2026-12-01 but only ever existed on
+  a closed branch (`fix/gsqrco-shard6-errata`, PR #18) and never reached the main line.
+
 - **The streaming measurements, and the status board closed out (2026-12-09): one criterion failed first, and the
   cause was a beat that skipped a cycle.** Through the router, a 235K request: TTFT **1148.5 s** against the
   backend's own `prompt_ms` of 1,148,422 = **1.0001** (the TTFT *is* the prefill time; a client cannot receive an
