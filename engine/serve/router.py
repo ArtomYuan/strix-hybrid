@@ -29,6 +29,24 @@ from engine.serve.kvstore import Fingerprint, KvDiskStore
 from engine.serve.upstream import Upstream, UpstreamError
 
 
+class QueueFull(Exception):
+    """The waiting line is at its limit: answering now beats answering never."""
+
+    def __init__(self, waiting: int, limit: int):
+        super().__init__("queue is full: %d waiting, limit %d" % (waiting, limit))
+        self.waiting = waiting
+        self.limit = limit
+
+
+class SlotTimeout(Exception):
+    """No slot came free within the configured wait."""
+
+    def __init__(self, seconds: float, waiting: int):
+        super().__init__("no slot within %.1f s (%d waiting)" % (seconds, waiting))
+        self.seconds = seconds
+        self.waiting = waiting
+
+
 def sse_payload(line: bytes) -> Optional[Dict[str, Any]]:
     """The JSON object on a `data:` line, or None for blanks, comments and `[DONE]`.
 
@@ -142,6 +160,8 @@ class Router:
     sticky: bool = True
     health_ttl_s: float = 2.0
     short_chars: int = 32_000          # ~8K tokens; below this a request may jump the line
+    queue_max: int = 32                # waiting requests allowed before answering 503
+    queue_timeout_s: float = 30.0      # how long a request may wait for a slot
     log_request: Optional[Callable[[Dict[str, Any]], None]] = None  # one dict per request
     _doc_node: Dict[str, str] = field(default_factory=dict, repr=False)
     _pools: Dict[str, SlotPool] = field(default_factory=dict, repr=False)
@@ -155,7 +175,8 @@ class Router:
         self._pools = {u.name: SlotPool(u.slots) for u in self.upstreams}
         self._slot_prompt = {u.name: ["" for _ in range(u.slots)] for u in self.upstreams}
         self._counters = {k: 0 for k in ("requests", "streams", "aborted", "cache_hits",
-                                         "cache_saved", "cache_refused")}
+                                         "cache_saved", "cache_refused", "rejected_full",
+                                         "rejected_timeout")}
 
     # -- accounting -------------------------------------------------------
     def _bump(self, *names: str) -> None:
@@ -224,28 +245,62 @@ class Router:
             return empty      # keep unrelated prompts in separate slots instead of thrashing one
         return best
 
-    # -- request ----------------------------------------------------------
-    def handle_completion(self, payload: Dict[str, Any], doc_id: Optional[str] = None) -> Dict[str, Any]:
+    # -- admission --------------------------------------------------------
+    def _prepare(self, payload: Dict[str, Any], doc_id: Optional[str] = None) -> Dict[str, Any]:
+        """Choose a backend and take a slot, or raise QueueFull / SlotTimeout.
+
+        Admission happens on the caller's thread, before any response bytes exist, because a
+        request that cannot be served has to hear "503" -- not watch a stream that never
+        starts. The wait is bounded by `queue_timeout_s`; without a bound a full pool turns
+        a client timeout into what looks like a hung server.
+        """
         text = payload.get("prompt") if isinstance(payload.get("prompt"), str) else None
         short = text is not None and len(text) <= self.short_chars
         up = self.pick(doc_id, short=short)
         store = self.stores.get(up.name) if doc_id else None
         key = store.key(self.fingerprint, doc_id) if store and doc_id else None
+        pool = self._pools[up.name]
+        waiting = pool.waiting()
+        if waiting >= self.queue_max:
+            self._bump("rejected_full")
+            raise QueueFull(waiting, self.queue_max)
         up.pending += 1
         if not short:
             up.long_pending += 1
-        slot = up.slot
         try:
-            slot = self._pools[up.name].acquire(prefer=self.prefer_slot(up, text), short=short)
-            restored = False
-            if store is not None and key is not None and store.lookup(key, self.fingerprint):
-                try:
-                    up.restore_slot(store.filename(key), slot)
-                    restored = True
-                    store.touch(key)
-                except Exception:  # noqa: BLE001 - a broken cache file is a miss, not an error
-                    store.forget(key)
+            slot = pool.acquire(prefer=self.prefer_slot(up, text), short=short,
+                                timeout=self.queue_timeout_s)
+        except TimeoutError:
+            up.pending -= 1
+            if not short:
+                up.long_pending -= 1
+            self._bump("rejected_timeout")
+            raise SlotTimeout(self.queue_timeout_s, pool.waiting()) from None
+        restored = False
+        if store is not None and key is not None and store.lookup(key, self.fingerprint):
+            try:
+                up.restore_slot(store.filename(key), slot)
+                restored = True
+                store.touch(key)
+                self._bump("cache_hits")
+            except Exception:  # noqa: BLE001 - a broken cache file is a miss, not an error
+                store.forget(key)
+        return {"up": up, "slot": slot, "store": store, "key": key, "restored": restored, "doc_id": doc_id,
+                "short": short, "text": text}
 
+    def _release(self, ctx: Dict[str, Any]) -> None:
+        up = ctx["up"]
+        self._pools[up.name].release(ctx["slot"])
+        up.pending -= 1
+        if not ctx["short"]:
+            up.long_pending -= 1
+
+    # -- request ----------------------------------------------------------
+    def handle_completion(self, payload: Dict[str, Any], doc_id: Optional[str] = None) -> Dict[str, Any]:
+        ctx = self._prepare(payload, doc_id)
+        up, slot, text = ctx["up"], ctx["slot"], ctx["text"]
+        store, key, restored = ctx["store"], ctx["key"], ctx["restored"]
+        try:
             body = dict(payload)
             body["cache_prompt"] = True          # prefix match inside the chosen slot
             body["id_slot"] = slot
@@ -254,8 +309,6 @@ class Router:
             total_ms = round((time.time() - t0) * 1000.0, 1)
 
             cache = {"hit": restored, "slot": slot}
-            if restored:
-                self._bump("cache_hits")
             timings = resp.get("timings") or {}
             if store is not None and key is not None and not restored:
                 self._save_slot(up, store, key, doc_id, slot, timings, cache)
@@ -269,15 +322,27 @@ class Router:
             self._record(rec)
             return resp
         finally:
-            self._pools[up.name].release(slot)
-            up.pending -= 1
-            if not short:
-                up.long_pending -= 1
+            self._release(ctx)
 
     # -- streaming --------------------------------------------------------
+    def open_stream(self, payload: Dict[str, Any], doc_id: Optional[str] = None,
+                    on_upstream: Optional[Callable[[Any], None]] = None) -> Iterator[bytes]:
+        """Take a slot now (may raise QueueFull / SlotTimeout), then return the iterator.
+
+        Split from `stream_completion` for one reason: a generator body does not run until
+        the first `next()`, so admission has to happen outside it for the HTTP layer to be
+        able to answer 503 before it has written a single SSE header.
+        """
+        return self._stream_from(self._prepare(payload, doc_id), payload, on_upstream)
+
     def stream_completion(self, payload: Dict[str, Any], doc_id: Optional[str] = None,
                           on_upstream: Optional[Callable[[Any], None]] = None
                           ) -> Iterator[bytes]:
+        """Same as `open_stream`; kept for callers that do not separate the two steps."""
+        return self.open_stream(payload, doc_id, on_upstream)
+
+    def _stream_from(self, ctx: Dict[str, Any], payload: Dict[str, Any],
+                     on_upstream: Optional[Callable[[Any], None]] = None) -> Iterator[bytes]:
         """Forward one streamed completion, line by line, releasing the slot at the end.
 
         Bytes go out exactly as llama-server wrote them: the router parses the `data:`
@@ -285,35 +350,16 @@ class Router:
         `UpstreamStream` so the caller can abort it when the client disappears -- closing
         our side of the connection does not stop a prefill that is still running.
         """
-        text = payload.get("prompt") if isinstance(payload.get("prompt"), str) else None
-        short = text is not None and len(text) <= self.short_chars
-        up = self.pick(doc_id, short=short)
-        store = self.stores.get(up.name) if doc_id else None
-        key = store.key(self.fingerprint, doc_id) if store and doc_id else None
-        up.pending += 1
-        if not short:
-            up.long_pending += 1
-        slot = up.slot
+        up, slot, text = ctx["up"], ctx["slot"], ctx["text"]
+        store, key, restored = ctx["store"], ctx["key"], ctx["restored"]
         started = time.time()
         ttft_ms: Optional[float] = None
         final: Dict[str, Any] = {}
-        cache: Dict[str, Any] = {"hit": False, "slot": slot}
-        restored = False
+        cache: Dict[str, Any] = {"hit": restored, "slot": slot}
         client_gone = False
         stream = None
         self._bump("streams")
         try:
-            slot = self._pools[up.name].acquire(prefer=self.prefer_slot(up, text), short=short)
-            cache["slot"] = slot
-            if store is not None and key is not None and store.lookup(key, self.fingerprint):
-                try:
-                    up.restore_slot(store.filename(key), slot)
-                    restored = True
-                    store.touch(key)
-                    self._bump("cache_hits")
-                except Exception:  # noqa: BLE001 - a broken cache file is a miss
-                    store.forget(key)
-            cache["hit"] = restored
             body = dict(payload)
             body["cache_prompt"] = True
             body["id_slot"] = slot
@@ -332,8 +378,8 @@ class Router:
                 if text is not None:
                     self._slot_prompt[up.name][slot] = text
                 if store is not None and key is not None and not restored:
-                    self._save_slot(up, store, key, doc_id, slot, final.get("timings") or {},
-                                    cache)
+                    self._save_slot(up, store, key, ctx["doc_id"], slot,
+                                    final.get("timings") or {}, cache)
         except GeneratorExit:
             client_gone = True        # the caller stopped reading: that is a cancel
             raise
@@ -344,17 +390,14 @@ class Router:
         finally:
             if stream is not None and stream.aborted:
                 client_gone = True
-            self._pools[up.name].release(slot)
-            up.pending -= 1
-            if not short:
-                up.long_pending -= 1
             if client_gone:
                 self._bump("aborted")
-            rec = {"node": up.name, "slot": slot, "stream": 1, "doc": bool(doc_id),
+            rec = {"node": up.name, "slot": slot, "stream": 1, "doc": bool(ctx["doc_id"]),
                    "cache": cache_state(cache), "ttft_ms": ttft_ms,
                    "total_ms": round((time.time() - started) * 1000.0, 1),
                    "aborted": 1 if client_gone else 0}
             rec.update(timing_fields(final.get("timings") or {}))
+            self._release(ctx)
             self._record(rec)
 
     # -- cache ------------------------------------------------------------

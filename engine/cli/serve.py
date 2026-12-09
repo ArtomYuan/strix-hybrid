@@ -10,6 +10,7 @@ router's cache state directory:
       "listen": {"host": "127.0.0.1", "port": 8080},
       "fingerprint": {"model_sha256": "...", "build_id": "...", "ctx": 262144, "kv_type": "f16"},
       "cache": {"state_path": "/tmp/engine-serve/index.json", "budget_bytes": 42949672960},
+      "limits": {"queue_max": 32, "queue_timeout_s": 30},
       "upstreams": [
         {"name": "host-a", "url": "http://127.0.0.1:28471", "save_dir": "/tmp/slots", "local": true, "slots": 2},
         {"name": "host-b", "url": "http://10.0.0.2:28471", "save_dir": "/tmp/slots", "local": false,
@@ -31,7 +32,13 @@ which is reported in /stats.
 
 Requests: POST /completion, the body is passed through unchanged except `cache_prompt`,
 which is forced on. Send `X-Doc-Id: <id>` to opt into the disk cache; without it the
-request is a plain least-pending forward.
+request is a plain least-pending forward. `"stream": true` is answered as SSE, with a
+`: beat` comment every `stream.beat_s` seconds so a long prefill cannot look like a hang.
+
+`limits` bounds the waiting line: `queue_max` requests may wait, each for at most
+`queue_timeout_s`. Beyond either bound the answer is **503 with `Retry-After`**, decided
+before a single response byte is written -- for a streamed request that means before the
+SSE header, not a 200 followed by silence (ADR-0029).
 """
 from __future__ import annotations
 
@@ -45,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import List, Optional, Tuple
 
 from engine.serve.kvstore import Fingerprint, KvDiskStore
-from engine.serve.router import Router
+from engine.serve.router import QueueFull, Router, SlotTimeout
 from engine.serve.upstream import Upstream, UpstreamError
 
 
@@ -85,7 +92,10 @@ def build_router(cfg: dict) -> Router:
         if budget and u.save_dir:
             stores[u.name] = KvDiskStore(node=u.name, save_dir=u.save_dir, state_path=state_path,
                                          budget_bytes=budget, local=u.local)
-    return Router(upstreams=ups, fingerprint=fp, stores=stores)
+    limits = cfg.get("limits") or {}
+    return Router(upstreams=ups, fingerprint=fp, stores=stores,
+                  queue_max=int(limits.get("queue_max", 32)),
+                  queue_timeout_s=float(limits.get("queue_timeout_s", 30.0)))
 
 
 def check_plans(router: Router) -> Tuple[List[str], List[str]]:
@@ -146,8 +156,11 @@ class _Beat:
         self.on_gone = None       # set by _stream: aborts the upstream when a beat fails
 
     def _run(self) -> None:
-        while not self._stop.wait(self._every):
-            if time.time() - self._last < self._every:
+        while not self._stop.is_set():
+            remaining = self._last + self._every - time.time()
+            if remaining > 0:
+                if self._stop.wait(remaining):
+                    return
                 continue
             try:
                 self._write(b": beat\n\n")
@@ -180,13 +193,26 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # noqa: D401 - quieter than the default
         sys.stderr.write("serve %s %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
 
-    def _send(self, code: int, payload: dict) -> None:
+    def _send(self, code: int, payload: dict, headers: Optional[dict] = None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
+
+    def _busy(self, exc) -> None:
+        """503 with a Retry-After: the answer a request deserves when it cannot be served.
+
+        Saying "come back in N seconds" is the difference between a queue and a hang -- the
+        client can retry on the same connection budget instead of timing out and guessing.
+        """
+        retry = max(1, int(round(self.router.queue_timeout_s)))
+        return self._send(503, {"error": str(exc), "waiting": getattr(exc, "waiting", None),
+                                "retry_after_s": retry},
+                          headers={"Retry-After": str(retry)})
 
     def do_GET(self):
         if self.path.startswith("/health"):
@@ -209,6 +235,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._stream(payload, doc_id)
         try:
             resp = self.router.handle_completion(payload, doc_id=doc_id)
+        except (QueueFull, SlotTimeout) as exc:
+            return self._busy(exc)
         except UpstreamError as exc:
             return self._send(502, {"error": str(exc)})
         except Exception as exc:  # noqa: BLE001
@@ -217,15 +245,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _stream(self, payload: dict, doc_id) -> None:
         """Forward SSE. No Content-Length and no chunked framing: the body ends when the
-        connection closes, which keeps one hand-rolled protocol detail out of the path."""
-        self.close_connection = True
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("X-Accel-Buffering", "no")
-        self.send_header("Connection", "close")
-        self.end_headers()
+        connection closes, which keeps one hand-rolled protocol detail out of the path.
 
+        Admission happens before any header goes out, so a full pool answers 503 rather than
+        a 200 followed by nothing.
+        """
         lock = threading.Lock()
 
         def write_out(data: bytes) -> None:
@@ -234,9 +258,22 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
 
         beat = _Beat(write_out, self.beat_s)
+        try:
+            gen = self.router.open_stream(
+                payload, doc_id=doc_id,
+                on_upstream=lambda s: setattr(beat, "on_gone", s.abort))
+        except (QueueFull, SlotTimeout) as exc:
+            return self._busy(exc)
+
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
         beat.start()
-        gen = self.router.stream_completion(
-            payload, doc_id=doc_id, on_upstream=lambda s: setattr(beat, "on_gone", s.abort))
         try:
             for chunk in gen:
                 beat.touch()
