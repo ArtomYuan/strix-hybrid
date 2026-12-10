@@ -159,7 +159,7 @@ class Router:
     stores: Dict[str, KvDiskStore] = field(default_factory=dict)  # node name -> store
     sticky: bool = True
     health_ttl_s: float = 2.0
-    short_chars: int = 32_000          # ~8K tokens; below this a request may jump the line
+    short_chars: int = 32_000          # ~32k chars = ~6.5k tokens; below this a request may jump the line
     queue_max: int = 32                # waiting requests allowed before answering 503
     queue_timeout_s: float = 30.0      # how long a request may wait for a slot
     log_request: Optional[Callable[[Dict[str, Any]], None]] = None  # one dict per request

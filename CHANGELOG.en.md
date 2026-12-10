@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+- **Mixed load (2026-12-10): the second box buys queue time, not compute, and the default 30 s timeout starves long
+  requests.** 24 requests in three length bands (2-235K tokens, 621K total), all sent at once, all streamed: dual-box
+  wall clock **1388.4 s** against single-box **2042.0 s**, **1.471x** (each arm run with a cold cache). **Prefill rate is
+  identical across the two arms** (short 618/612, medium 531/530, long 230/233 t/s) -- a single 235K request needs
+  **1134 s** of prefill and cannot be split, so the wall-clock floor is set by the longest request; what the second box
+  removes is queueing (235K: 907.1 -> 230.1 s, medium: 225.5 -> 101.7 s). Pushing to 40 concurrent: **30 got 503, all of
+  them `rejected_timeout`**, `queue_max` never fired, and the 235K request itself was one of the 30 -- `queue_timeout_s`
+  should be sized by the longest prefill, not by short-request patience. One figure corrected: `short_chars` is 32,000
+  **characters**, about 6.5K tokens, so the earlier "~8K tokens" overstates the short lane by one band; true short
+  requests (<=4K tokens) see TTFT p95 of 29.6 s on two boxes and 68.8 s on one. ADR-0029 gains an addendum,
+  `engine/README` gains a "real load" section, and the `short_chars` comment in `router.py` is corrected. Evidence in
+  `e3/loadmix/`.
+
 - **Erratum (a 2026-12-01 conclusion, recorded here on 2026-12-09): GSQ-RCO's sixth shard was never missing, it is a
   naming mismatch.** Older entries in this file, ADR-0016/0017/0018 and `engine/README.md` all recorded "neither machine
   has that shard", "the three manifests list only five entries" and "the arithmetic does not close (1042 against a declared
