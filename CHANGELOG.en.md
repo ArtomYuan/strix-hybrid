@@ -4,6 +4,25 @@
 
 ## [Unreleased]
 
+- **Erratum (2026-12-10): Strata is not only a tiering engine -- it carries a full lower layer, and on the same
+  box its prefill is 4.75x faster.** ADR-0013 characterised Strata as "the tiered single-machine engine"; checking
+  the installation showed that describes only its middle layer. Its build tree holds its own `libstrata_prefill`
+  and `libstrata_kernels`, with `strata-dequant`/`strata-device` targets, and llama.cpp is a vendored dependency
+  rather than the engine. Kernel symbols include block-sparse scoring (`block_scores_multi_kernel`,
+  `qsa_gate_apply_f32_kernel`) and int8 KV decode (`decode_attn_i8_split_kernel`); its log reports hipBLASLt tuned
+  over 90 shapes and `norm + rope in one pass`. Same box, same weights, same prompts -- prefill 32K **524.7 vs
+  1130.8 t/s**, 128K **303.5 vs 1192.6**, 235K (the L6 corpus) **206.1 vs 979-1067**. Fitting our cumulative curve
+  as `1/rate = a + b*position` (a = 1.41 ms/token, b = 2.9e-5) puts 79% of the 235K per-token time in the position
+  term, while Strata stays flat. Both components (a 1.66x floor and roughly 2.8x at long context) live in that
+  lower layer. The knobs on our side are exhausted: 4x larger `-ub` +3.7%, int8 KV -0.6%,
+  `FORCE_CUBLAS=ON` -41%, and llama.cpp already uses 256B WMMA here. ADR-0013 gains an addendum narrowing "the
+  value is in scheduling" to "while the lower layer keeps up". Evidence in `e3/strata/`.
+  **Stage 0 microbenchmark (same day):** rocBLAS fp16 GEMM on the model's real shapes reaches **32.02 TFLOPS**
+  in aggregate, which works out to **0.205 ms/token, a 4,870 t/s ceiling**; Strata sits at about 1,200 (24%)
+  and we sit at 707 (**14.5%**). So the lower layer does have headroom, and it is in the GEMM -- not from
+  "using matrix cores" (llama.cpp already uses 256B WMMA here) but from **packing the 4-bit weights into a
+  GEMM-friendly layout before multiplying**.
+
 - **Mixed load (2026-12-10): the second box buys queue time, not compute, and the default 30 s timeout starves long
   requests.** 24 requests in three length bands (2-235K tokens, 621K total), all sent at once, all streamed: dual-box
   wall clock **1388.4 s** against single-box **2042.0 s**, **1.471x** (each arm run with a cold cache). **Prefill rate is

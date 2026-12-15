@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+- **勘误（2026-12-10）——Strata 不只有分层，它有一整套下层；同机预填差 4.75×。** ADR-0013 原把 Strata
+  定性为"设计中心是单机内资源分层的引擎"，现场核对下来那只描述了它的中层：构建树里有它自己编的
+  `libstrata_prefill`/`libstrata_kernels`、`strata-dequant`/`strata-device` 目标，llama.cpp 只是被 vendor
+  的依赖；kernel 符号里有块稀疏打分（`block_scores_multi_kernel`、`qsa_gate_apply_f32_kernel`）与 int8 KV
+  解码（`decode_attn_i8_split_kernel`）；日志自报 hipBLASLt 按 90 个形状调参与 `norm+rope 一趟`。同机同权重
+  实测预填：32K **524.7 对 1130.8 t/s**、128K **303.5 对 1192.6**、235K（L6 语料）**206.1 对 979–1067**。
+  把我们的曲线拟合成 `1/rate = a + b·position`（a=1.41 ms/token、b=2.9e-5）可知 235K 处 79% 的时间是
+  位置项；Strata 基本不衰减。差距两块（底价 1.66×、长上下文 ~2.8×）都在下层。我们这边可调的旋钮已量完：
+  `-ub` ×4 只 +3.7%、int8 KV −0.6%、`FORCE_CUBLAS=ON` −41%，且 llama.cpp 在本机已在用 256B WMMA。
+  ADR-0013 追加一节，把"价值在调度"的适用条件写成"下层不掉队时"。证据 `e3/strata/`。
+  **Stage 0 微基准（同日）**：模型真实形状上 rocBLAS fp16 GEMM 合计 **32.02 TFLOPS**，折算预填上限
+  **0.205 ms/token = 4,870 t/s**；Strata 约 1,200（24%），我们 707（**14.5%**）。所以下层确实有空间，
+  且空间在 GEMM——不是"换矩阵核心"（llama.cpp 已在用 256B WMMA），而是**把 4-bit 权重打包成 GEMM 友好的
+  布局再算**。
+
 - **混合负载（2026-12-10）——两台机买的是排队不是算力，而默认 30 s 超时会把长请求饿死。**
   24 条三档请求（2–235K token，合计 621K）一次性全发、全流式：双机墙钟 **1388.4 s** 对单机 **2042.0 s**、
   **1.471×**（两条腿各在冷缓存下跑一次）。两臂的**预填速率一致**（短 618/612、中 531/530、长 230/233 t/s）——
